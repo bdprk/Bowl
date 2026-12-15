@@ -534,15 +534,28 @@ func (s *localStore) resolveMetadataLocked(
 	}
 
 	return s.headFlight.doWithHook(ctx, key, onStart, func(flightCtx context.Context) (objectRecord, error) {
+		kl.commitRW.RLock()
+		if kl.gen.Load() != startGen {
+			kl.commitRW.RUnlock()
+			return objectRecord{}, ErrNotFound
+		}
+		if err := flightCtx.Err(); err != nil {
+			kl.commitRW.RUnlock()
+			return objectRecord{}, err
+		}
 		if cached, ok := s.cache.get(key); ok {
+			kl.commitRW.RUnlock()
 			return cached, nil
 		}
 		if existing, err := s.meta.Get(flightCtx, key); err == nil {
 			s.cache.merge(existing)
+			kl.commitRW.RUnlock()
 			return existing, nil
 		} else if !errors.Is(err, ErrNotFound) {
+			kl.commitRW.RUnlock()
 			return objectRecord{}, err
 		}
+		kl.commitRW.RUnlock()
 
 		rm, err := s.opts.Remote.Head(flightCtx, remoteKey)
 		if err != nil {
@@ -686,6 +699,9 @@ func (s *localStore) fetchChunkLocked(
 		if err != nil {
 			return struct{}{}, err
 		}
+		if rc == nil {
+			return struct{}{}, fmt.Errorf("%w: remote GetRange returned nil reader", ErrRemoteUnavailable)
+		}
 
 		chunkData, err := readExactChunk(flightCtx, rc, expectedLen)
 		if err != nil {
@@ -718,6 +734,9 @@ func (s *localStore) fetchChunkLocked(
 }
 
 func readExactChunk(ctx context.Context, rc io.ReadCloser, expectedLen int64) ([]byte, error) {
+	if rc == nil {
+		return nil, fmt.Errorf("%w: remote GetRange returned nil reader", ErrRemoteUnavailable)
+	}
 	buf := make([]byte, expectedLen+1)
 	var total int64
 	zeroReads := 0

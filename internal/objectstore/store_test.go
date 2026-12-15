@@ -686,6 +686,8 @@ func TestReadAtTruncatedAndOversizedStreamDoesNotPoisonBitmap(t *testing.T) {
 				return io.NopCloser(bytes.NewReader(make([]byte, length-100))), nil
 			case 2:
 				return io.NopCloser(bytes.NewReader(make([]byte, length+100))), nil
+			case 3:
+				return nil, nil
 			default:
 				return baseRemote.GetRange(ctx, key, offset, length)
 			}
@@ -724,6 +726,18 @@ func TestReadAtTruncatedAndOversizedStreamDoesNotPoisonBitmap(t *testing.T) {
 	}
 	if meta.CacheState != objectstore.CacheNone || meta.LocalCachedBytes != 0 {
 		t.Fatalf("oversized stream poisoned bitmap: %+v", meta)
+	}
+
+	mode.Store(3)
+	if _, err := st.ReadAt(ctx, key, make([]byte, 1024), 0); !errors.Is(err, objectstore.ErrRemoteUnavailable) {
+		t.Fatalf("nil range reader err = %v, want ErrRemoteUnavailable", err)
+	}
+	meta, err = st.Stat(ctx, key)
+	if err != nil {
+		t.Fatalf("Stat() after nil range reader error = %v", err)
+	}
+	if meta.CacheState != objectstore.CacheNone || meta.LocalCachedBytes != 0 {
+		t.Fatalf("nil range reader poisoned bitmap: %+v", meta)
 	}
 
 	mode.Store(0)
@@ -1019,6 +1033,9 @@ func TestConcurrentReadAtAndDeleteStress(t *testing.T) {
 	for _, k := range keys {
 		if err := st.Delete(context.Background(), k); err != nil {
 			t.Fatalf("final Delete(%s) error = %v", k, err)
+		}
+		if _, err := st.Stat(context.Background(), k); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("live store Stat(%s) after final Delete = %v, want ErrNotFound", k, err)
 		}
 	}
 	if err := st.Close(); err != nil {

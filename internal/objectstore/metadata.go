@@ -167,7 +167,7 @@ func (m *metadataStore) Close() error {
 	return m.closeErr
 }
 
-func (m *metadataStore) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+func (m *metadataStore) withWriteTx(ctx context.Context, fn func(ctx context.Context, conn *sql.Conn) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -188,7 +188,7 @@ func (m *metadataStore) withWriteTx(ctx context.Context, fn func(conn *sql.Conn)
 		}
 	}()
 
-	if err := fn(conn); err != nil {
+	if err := fn(ctx, conn); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -275,7 +275,7 @@ func (m *metadataStore) PutNew(ctx context.Context, rec objectRecord) error {
 		hasRemote = 1
 	}
 
-	return m.withWriteTx(ctx, func(conn *sql.Conn) error {
+	return m.withWriteTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		_, err := conn.ExecContext(
 			ctx,
 			`INSERT INTO objects (key, size, chunk_size, sha256, etag, has_remote, bitmap, cached_bytes, created_at)
@@ -308,7 +308,7 @@ func (m *metadataStore) InsertIfAbsent(ctx context.Context, rec objectRecord) (o
 	}
 
 	var stored objectRecord
-	err := m.withWriteTx(ctx, func(conn *sql.Conn) error {
+	err := m.withWriteTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		if _, err := conn.ExecContext(
 			ctx,
 			`INSERT OR IGNORE INTO objects (key, size, chunk_size, sha256, etag, has_remote, bitmap, cached_bytes, created_at)
@@ -339,7 +339,7 @@ func (m *metadataStore) InsertIfAbsent(ctx context.Context, rec objectRecord) (o
 
 func (m *metadataStore) MarkChunkCached(ctx context.Context, key ObjectKey, chunkIdx int) (objectRecord, error) {
 	var updated objectRecord
-	err := m.withWriteTx(ctx, func(conn *sql.Conn) error {
+	err := m.withWriteTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		row := conn.QueryRowContext(ctx, selectObjectSQL, string(key))
 		rec, err := scanObjectRecord(row)
 		if err != nil {
@@ -370,7 +370,7 @@ func (m *metadataStore) MarkChunkCached(ctx context.Context, key ObjectKey, chun
 }
 
 func (m *metadataStore) Delete(ctx context.Context, key ObjectKey) error {
-	return m.withWriteTx(ctx, func(conn *sql.Conn) error {
+	return m.withWriteTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `DELETE FROM objects WHERE key = ?`, string(key))
 		return err
 	})

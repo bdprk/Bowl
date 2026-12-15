@@ -188,3 +188,100 @@ func TestKeyLockTableNoLeak(t *testing.T) {
 		t.Fatalf("keyLocks leaked %d entries, want 0", got)
 	}
 }
+
+func TestPutCleansLocalFileWhenMetadataCommitFails(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(Options{
+		DataDir:     dir,
+		ChunkSize:   MinChunkSize,
+		SyncOnWrite: BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer st.Close()
+
+	ls := st.(*localStore)
+	if _, err := ls.meta.writeDB.ExecContext(context.Background(), "DROP TABLE objects"); err != nil {
+		t.Fatalf("DROP TABLE objects error = %v", err)
+	}
+
+	if _, err := st.Put(context.Background(), bytes.NewReader(bytes.Repeat([]byte("z"), 4096))); err == nil {
+		t.Fatal("Put() succeeded despite missing objects table, want error")
+	}
+
+	var leftoverFiles []string
+	walkErr := filepath.WalkDir(filepath.Join(dir, "objects"), func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			leftoverFiles = append(leftoverFiles, path)
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("WalkDir(objects) error = %v", walkErr)
+	}
+	if len(leftoverFiles) != 0 {
+		t.Fatalf("Put left orphan local files after metadata commit failure: %v", leftoverFiles)
+	}
+
+	tmpEntries, err := os.ReadDir(filepath.Join(dir, "tmp"))
+	if err != nil {
+		t.Fatalf("ReadDir(tmp) error = %v", err)
+	}
+	if len(tmpEntries) != 0 {
+		t.Fatalf("Put left temp files after metadata commit failure: %d", len(tmpEntries))
+	}
+}
+
+func TestMetadataStoreNilContext(t *testing.T) {
+	ms, err := openMetadataStore(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatalf("openMetadataStore() error = %v", err)
+	}
+	defer ms.Close()
+
+	bm1, err := newFullChunkBitmap(1024, MinChunkSize)
+	if err != nil {
+		t.Fatalf("newFullChunkBitmap() error = %v", err)
+	}
+	rec1 := objectRecord{
+		Key:       "nil-ctx-put",
+		Size:      1024,
+		ChunkSize: MinChunkSize,
+		Bitmap:    bm1,
+	}
+	if err := ms.PutNew(nil, rec1); err != nil {
+		t.Fatalf("PutNew(nil) error = %v", err)
+	}
+	if _, err := ms.Get(nil, rec1.Key); err != nil {
+		t.Fatalf("Get(nil) error = %v", err)
+	}
+
+	bm2, err := newEmptyChunkBitmap(MinChunkSize, MinChunkSize)
+	if err != nil {
+		t.Fatalf("newEmptyChunkBitmap() error = %v", err)
+	}
+	rec2 := objectRecord{
+		Key:       "nil-ctx-insert",
+		Size:      MinChunkSize,
+		ChunkSize: MinChunkSize,
+		HasRemote: true,
+		Bitmap:    bm2,
+	}
+	if _, err := ms.InsertIfAbsent(nil, rec2); err != nil {
+		t.Fatalf("InsertIfAbsent(nil) error = %v", err)
+	}
+	updated, err := ms.MarkChunkCached(nil, rec2.Key, 0)
+	if err != nil {
+		t.Fatalf("MarkChunkCached(nil) error = %v", err)
+	}
+	if !updated.Bitmap.IsFull() {
+		t.Fatalf("MarkChunkCached(nil) did not mark chunk 0")
+	}
+	if err := ms.Delete(nil, rec1.Key); err != nil {
+		t.Fatalf("Delete(nil) error = %v", err)
+	}
+}
