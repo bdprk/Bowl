@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+rule_file=".githooks/nocomments.yml"
+if [[ ! -f "$rule_file" ]]; then
+  echo "error: missing ast-grep rule file $rule_file" >&2
+  exit 1
+fi
+
+scan_all=0
+staged_go=()
+while IFS= read -r -d '' path; do
+  if [[ "$path" == "$rule_file" ]]; then
+    scan_all=1
+  elif [[ "$path" == *.go && -f "$path" ]]; then
+    staged_go+=("$path")
+  fi
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+if [[ "$scan_all" -eq 0 && "${#staged_go[@]}" -eq 0 ]]; then
+  exit 0
+fi
+
+if ! command -v ast-grep >/dev/null 2>&1; then
+  echo "error: ast-grep is required by .githooks/pre-commit to enforce zero comments in Go files" >&2
+  exit 1
+fi
+
+if [[ "$scan_all" -eq 1 ]]; then
+  exec ast-grep scan --report-style short -r "$rule_file" .
+fi
+
+exec ast-grep scan --report-style short -r "$rule_file" "${staged_go[@]}"
