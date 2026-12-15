@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/oss"
 )
@@ -1677,4 +1679,280 @@ func TestBackendConcurrentRace(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+}
+
+func TestStoreWithOSSBackend(t *testing.T) {
+	ctx := context.Background()
+	const chunkSize int64 = 64 << 10
+
+	srv := newFakeS3Server("")
+	defer srv.Close()
+
+	var (
+		reqMu       sync.Mutex
+		headCount   int
+		getCount    int
+		putCount    int
+		deleteCount int
+		rangeHdrs   []string
+	)
+	resetCounters := func() {
+		reqMu.Lock()
+		headCount = 0
+		getCount = 0
+		putCount = 0
+		deleteCount = 0
+		rangeHdrs = nil
+		reqMu.Unlock()
+	}
+	snapshotCounters := func() (int, int, int, int, []string) {
+		reqMu.Lock()
+		defer reqMu.Unlock()
+		cp := append([]string(nil), rangeHdrs...)
+		return headCount, getCount, putCount, deleteCount, cp
+	}
+
+	srv.mu.Lock()
+	srv.onRequest = func(w http.ResponseWriter, r *http.Request) bool {
+		reqMu.Lock()
+		switch r.Method {
+		case http.MethodHead:
+			headCount++
+		case http.MethodGet:
+			getCount++
+			if rng := r.Header.Get("Range"); rng != "" {
+				rangeHdrs = append(rangeHdrs, rng)
+			}
+		case http.MethodPut, http.MethodPost:
+			putCount++
+		case http.MethodDelete:
+			deleteCount++
+		}
+		reqMu.Unlock()
+		return false
+	}
+	srv.mu.Unlock()
+
+	ossBackend, err := oss.New(oss.Config{
+		Endpoint:        srv.URL(),
+		Region:          "cn-hangzhou",
+		Bucket:          "integration-bucket",
+		Prefix:          "bowl-e2e",
+		UsePathStyle:    true,
+		AccessKeyID:     "ak-e2e",
+		SecretAccessKey: "sk-e2e",
+	})
+	if err != nil {
+		t.Fatalf("oss.New() error = %v", err)
+	}
+
+	store, err := objectstore.Open(objectstore.Options{
+		DataDir:     t.TempDir(),
+		Remote:      ossBackend,
+		ChunkSize:   chunkSize,
+		SyncOnWrite: objectstore.BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("objectstore.Open() error = %v", err)
+	}
+	defer func() {
+		_ = store.Close()
+	}()
+
+	remoteObjKey := objectstore.ObjectKey("e2e-remote-object-01")
+	s3Key, err := objectstore.RemoteObjectKey(remoteObjKey)
+	if err != nil {
+		t.Fatalf("RemoteObjectKey() error = %v", err)
+	}
+	remotePayload := deterministicPayload(int(4*chunkSize + 12345))
+	remoteDigest := sha256Hex(remotePayload)
+	if err := ossBackend.Put(
+		ctx,
+		s3Key,
+		bytes.NewReader(remotePayload),
+		int64(len(remotePayload)),
+		map[string]string{objectstore.RemoteMetaSHA256Key: remoteDigest},
+	); err != nil {
+		t.Fatalf("ossBackend.Put() error = %v", err)
+	}
+
+	resetCounters()
+
+	obj, err := store.Open(ctx, remoteObjKey)
+	if err != nil {
+		t.Fatalf("store.Open(remote) error = %v", err)
+	}
+	defer obj.Close()
+
+	h, g, p, d, _ := snapshotCounters()
+	if h != 1 || g != 0 || p != 0 || d != 0 {
+		t.Fatalf("Open(remote) HTTP counts = (HEAD=%d GET=%d PUT=%d DEL=%d), want (1,0,0,0)", h, g, p, d)
+	}
+
+	meta, err := obj.Stat()
+	if err != nil {
+		t.Fatalf("obj.Stat() error = %v", err)
+	}
+	if meta.Size != int64(len(remotePayload)) || meta.SHA256 != remoteDigest || meta.CacheState != objectstore.CacheNone || meta.LocalCachedBytes != 0 {
+		t.Fatalf("initial obj.Stat() = %+v", meta)
+	}
+
+	chunk3Off := 3*chunkSize + 100
+	chunk3Buf := make([]byte, 4096)
+	n, err := obj.ReadAt(chunk3Buf, chunk3Off)
+	if err != nil || n != len(chunk3Buf) || !bytes.Equal(chunk3Buf, remotePayload[chunk3Off:chunk3Off+int64(len(chunk3Buf))]) {
+		t.Fatalf("obj.ReadAt(chunk3) = (%d, %v), match=%v", n, err, bytes.Equal(chunk3Buf, remotePayload[chunk3Off:chunk3Off+int64(len(chunk3Buf))]))
+	}
+
+	h, g, _, _, ranges := snapshotCounters()
+	wantChunk3Range := fmt.Sprintf("bytes=%d-%d", 3*chunkSize, 4*chunkSize-1)
+	if h != 1 || g != 1 || len(ranges) != 1 || ranges[0] != wantChunk3Range {
+		t.Fatalf("after chunk3 read: HEAD=%d GET=%d ranges=%v, want HEAD=1 GET=1 ranges=[%s]", h, g, ranges, wantChunk3Range)
+	}
+
+	meta, err = obj.Stat()
+	if err != nil {
+		t.Fatalf("obj.Stat() after chunk3 error = %v", err)
+	}
+	if meta.CacheState != objectstore.CachePartial || meta.LocalCachedBytes != chunkSize {
+		t.Fatalf("obj.Stat() after chunk3 = %+v, want PARTIAL/%d", meta, chunkSize)
+	}
+
+	if pos, err := obj.Seek(chunk3Off, io.SeekStart); err != nil || pos != chunk3Off {
+		t.Fatalf("obj.Seek(chunk3Off) = (%d, %v)", pos, err)
+	}
+	seekReadBuf := make([]byte, 4096)
+	if _, err := io.ReadFull(obj, seekReadBuf); err != nil || !bytes.Equal(seekReadBuf, chunk3Buf) {
+		t.Fatalf("second read via Seek+Read mismatch: err=%v", err)
+	}
+
+	fsys := objectstore.AsFS(ctx, store)
+	fsFile, err := fsys.Open(string(remoteObjKey))
+	if err != nil {
+		t.Fatalf("AsFS.Open() error = %v", err)
+	}
+	defer fsFile.Close()
+
+	fsChunk3 := make([]byte, 4096)
+	if _, err := fsFile.(io.ReaderAt).ReadAt(fsChunk3, chunk3Off); err != nil || !bytes.Equal(fsChunk3, chunk3Buf) {
+		t.Fatalf("second read via AsFS.ReadAt mismatch: err=%v", err)
+	}
+
+	h, g, _, _, _ = snapshotCounters()
+	if h != 1 || g != 1 {
+		t.Fatalf("cached chunk3 re-read triggered extra HTTP requests: HEAD=%d GET=%d, want 1/1", h, g)
+	}
+
+	chunk0Buf := make([]byte, 512)
+	if _, err := fsFile.(io.ReaderAt).ReadAt(chunk0Buf, 0); err != nil || !bytes.Equal(chunk0Buf, remotePayload[:512]) {
+		t.Fatalf("AsFS.ReadAt(chunk0) error = %v", err)
+	}
+	chunk4Off := int64(len(remotePayload) - 512)
+	chunk4Buf := make([]byte, 512)
+	if _, err := fsFile.(io.ReaderAt).ReadAt(chunk4Buf, chunk4Off); err != nil || !bytes.Equal(chunk4Buf, remotePayload[chunk4Off:]) {
+		t.Fatalf("AsFS.ReadAt(chunk4) error = %v", err)
+	}
+
+	_, g, _, _, ranges = snapshotCounters()
+	if g != 3 || len(ranges) != 3 {
+		t.Fatalf("after chunk0+chunk4 reads: GET=%d ranges=%v, want 3", g, ranges)
+	}
+	wantChunk0Range := fmt.Sprintf("bytes=0-%d", chunkSize-1)
+	wantChunk4Range := fmt.Sprintf("bytes=%d-%d", 4*chunkSize, len(remotePayload)-1)
+	if ranges[1] != wantChunk0Range || ranges[2] != wantChunk4Range {
+		t.Fatalf("unexpected fetched ranges = %v, want [%s %s %s]", ranges, wantChunk3Range, wantChunk0Range, wantChunk4Range)
+	}
+
+	fullRead, err := fs.ReadFile(fsys, string(remoteObjKey))
+	if err != nil || !bytes.Equal(fullRead, remotePayload) {
+		t.Fatalf("fs.ReadFile(remote) len=%d err=%v, want len=%d", len(fullRead), err, len(remotePayload))
+	}
+	_, g, _, _, _ = snapshotCounters()
+	if g != 5 {
+		t.Fatalf("full read total GET count = %d, want 5 (1 per chunk)", g)
+	}
+
+	fullRead2, err := fs.ReadFile(fsys, string(remoteObjKey))
+	if err != nil || !bytes.Equal(fullRead2, remotePayload) {
+		t.Fatalf("second fs.ReadFile(remote) len=%d err=%v", len(fullRead2), err)
+	}
+	_, g, _, _, _ = snapshotCounters()
+	if g != 5 {
+		t.Fatalf("cached full re-read triggered extra GETs: got %d, want 5", g)
+	}
+
+	resetCounters()
+	localPayload := deterministicPayload(int(2*chunkSize + 999))
+	localKey, err := store.Put(ctx, bytes.NewReader(localPayload))
+	if err != nil {
+		t.Fatalf("store.Put(local) error = %v", err)
+	}
+	parsedUUID, err := uuid.Parse(string(localKey))
+	if err != nil || parsedUUID.Version() != 7 {
+		t.Fatalf("store.Put() key = %q (err=%v, ver=%v), want valid UUIDv7", localKey, err, parsedUUID.Version())
+	}
+
+	h, g, p, d, _ = snapshotCounters()
+	if h != 0 || g != 0 || p != 0 || d != 0 {
+		t.Fatalf("store.Put() made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
+	}
+
+	localObj, err := store.Open(ctx, localKey)
+	if err != nil {
+		t.Fatalf("store.Open(local) error = %v", err)
+	}
+	gotLocalOpen, err := io.ReadAll(localObj)
+	_ = localObj.Close()
+	if err != nil || !bytes.Equal(gotLocalOpen, localPayload) {
+		t.Fatalf("Open+ReadAll(local) len=%d err=%v", len(gotLocalOpen), err)
+	}
+
+	localSlice := make([]byte, 1024)
+	if n, err := store.ReadAt(ctx, localKey, localSlice, chunkSize-200); err != nil || n != len(localSlice) || !bytes.Equal(localSlice, localPayload[chunkSize-200:chunkSize+824]) {
+		t.Fatalf("ReadAt(local) = (%d, %v)", n, err)
+	}
+
+	gotLocalFS, err := fs.ReadFile(fsys, string(localKey))
+	if err != nil || !bytes.Equal(gotLocalFS, localPayload) {
+		t.Fatalf("AsFS.ReadFile(local) len=%d err=%v", len(gotLocalFS), err)
+	}
+
+	h, g, p, d, _ = snapshotCounters()
+	if h != 0 || g != 0 || p != 0 || d != 0 {
+		t.Fatalf("reading local object made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
+	}
+
+	resetCounters()
+	if err := store.Delete(ctx, localKey); err != nil {
+		t.Fatalf("store.Delete(local) error = %v", err)
+	}
+	h, g, p, d, _ = snapshotCounters()
+	if h != 0 || g != 0 || p != 0 || d != 0 {
+		t.Fatalf("deleting local-only object made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
+	}
+	if _, err := store.Stat(ctx, localKey); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("store.Stat(deleted local) = %v, want ErrNotFound", err)
+	}
+
+	resetCounters()
+	if err := store.Delete(ctx, remoteObjKey); err != nil {
+		t.Fatalf("store.Delete(remote) error = %v", err)
+	}
+	h, g, p, d, _ = snapshotCounters()
+	if d != 1 || h != 0 || g != 0 || p != 0 {
+		t.Fatalf("deleting remote-backed object HTTP counts = (HEAD=%d GET=%d PUT=%d DEL=%d), want (0,0,0,1)", h, g, p, d)
+	}
+	if _, err := store.Stat(ctx, remoteObjKey); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("store.Stat(deleted remote) = %v, want ErrNotFound", err)
+	}
+	if _, err := ossBackend.Head(ctx, s3Key); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("ossBackend.Head(deleted remote) = %v, want ErrNotFound", err)
+	}
+
+	srv.mu.Lock()
+	violations := append([]string(nil), srv.headerViolations...)
+	srv.mu.Unlock()
+	if len(violations) > 0 {
+		t.Fatalf("unexpected S3 header violations: %v", violations)
+	}
 }

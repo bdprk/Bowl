@@ -5,24 +5,43 @@ import (
 	"io"
 )
 
-type ObjectWriter interface {
-	Put(ctx context.Context, payload io.Reader) (ObjectKey, error)
+type FS interface {
+	Open(ctx context.Context, key ObjectKey) (Object, error)
 }
 
-type ObjectReader interface {
+type Object interface {
+	Stat() (ObjectMeta, error)
+	io.Reader
+	io.ReaderAt
+	io.Seeker
+	io.Closer
+}
+
+type StatFS interface {
+	FS
 	Stat(ctx context.Context, key ObjectKey) (ObjectMeta, error)
+}
+
+type ReadAtFS interface {
+	FS
 	ReadAt(ctx context.Context, key ObjectKey, dst []byte, off int64) (int, error)
 }
 
-type ObjectDeleter interface {
+type WriteFS interface {
+	Put(ctx context.Context, payload io.Reader) (ObjectKey, error)
+}
+
+type DeleteFS interface {
 	Delete(ctx context.Context, key ObjectKey) error
 }
 
 type Store interface {
-	ObjectWriter
-	ObjectReader
-	ObjectDeleter
-	Close() error
+	FS
+	StatFS
+	ReadAtFS
+	WriteFS
+	DeleteFS
+	io.Closer
 }
 
 type RemoteBackend interface {

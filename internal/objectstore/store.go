@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,7 +14,10 @@ import (
 	"time"
 )
 
-var _ Store = (*localStore)(nil)
+var (
+	_ Store  = (*localStore)(nil)
+	_ Object = (*storeObject)(nil)
+)
 
 type chunkFlightKey struct {
 	key ObjectKey
@@ -306,6 +310,22 @@ func (s *localStore) Put(ctx context.Context, payload io.Reader) (ObjectKey, err
 
 	s.cache.put(rec)
 	return key, nil
+}
+
+func (s *localStore) Open(ctx context.Context, key ObjectKey) (Object, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	meta, err := s.Stat(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return &storeObject{
+		store: s,
+		ctx:   ctx,
+		key:   key,
+		size:  meta.Size,
+	}, nil
 }
 
 func (s *localStore) Stat(ctx context.Context, key ObjectKey) (ObjectMeta, error) {
@@ -779,4 +799,91 @@ func readExactChunk(ctx context.Context, rc io.ReadCloser, expectedLen int64) ([
 		)
 	}
 	return buf[:expectedLen], nil
+}
+
+type storeObject struct {
+	store  *localStore
+	ctx    context.Context
+	key    ObjectKey
+	size   int64
+	mu     sync.Mutex
+	offset int64
+	closed atomic.Bool
+}
+
+func (o *storeObject) Stat() (ObjectMeta, error) {
+	if o.closed.Load() {
+		return ObjectMeta{}, ErrClosed
+	}
+	return o.store.Stat(o.ctx, o.key)
+}
+
+func (o *storeObject) Read(p []byte) (int, error) {
+	if o.closed.Load() {
+		return 0, ErrClosed
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed.Load() {
+		return 0, ErrClosed
+	}
+	n, err := o.store.ReadAt(o.ctx, o.key, p, o.offset)
+	if n > 0 {
+		o.offset += int64(n)
+	}
+	return n, err
+}
+
+func (o *storeObject) ReadAt(p []byte, off int64) (int, error) {
+	if o.closed.Load() {
+		return 0, ErrClosed
+	}
+	return o.store.ReadAt(o.ctx, o.key, p, off)
+}
+
+func (o *storeObject) Seek(offset int64, whence int) (int64, error) {
+	if o.closed.Load() || o.store.isClosed() {
+		return 0, ErrClosed
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed.Load() || o.store.isClosed() {
+		return 0, ErrClosed
+	}
+
+	var (
+		target int64
+		ok     bool
+	)
+	switch whence {
+	case io.SeekStart:
+		target = offset
+		ok = true
+	case io.SeekCurrent:
+		target, ok = addInt64Checked(o.offset, offset)
+	case io.SeekEnd:
+		target, ok = addInt64Checked(o.size, offset)
+	default:
+		return 0, fmt.Errorf("%w: invalid seek whence %d", ErrInvalidInput, whence)
+	}
+	if !ok || target < 0 {
+		return 0, fmt.Errorf("%w: seek offset out of range", ErrOutOfRange)
+	}
+	o.offset = target
+	return target, nil
+}
+
+func (o *storeObject) Close() error {
+	o.closed.Store(true)
+	return nil
+}
+
+func addInt64Checked(base, delta int64) (int64, bool) {
+	if delta > 0 && base > math.MaxInt64-delta {
+		return 0, false
+	}
+	if delta < 0 && base < math.MinInt64-delta {
+		return 0, false
+	}
+	return base + delta, true
 }
