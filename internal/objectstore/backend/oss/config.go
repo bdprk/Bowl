@@ -14,7 +14,7 @@ import (
 const (
 	DefaultPartSize              int64 = 8 << 20
 	MinPartSize                  int64 = 5 << 20
-	DefaultMultipartThreshold    int64 = 16 << 20
+	DefaultMultipartThreshold    int64 = 100 << 20
 	DefaultUploadConcurrency           = 4
 	DefaultDialTimeout                 = 15 * time.Second
 	DefaultTLSHandshakeTimeout         = 10 * time.Second

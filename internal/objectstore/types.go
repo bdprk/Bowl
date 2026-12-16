@@ -18,6 +18,7 @@ type ObjectMeta struct {
 	SHA256           string
 	CacheState       CacheState
 	LocalCachedBytes int64
+	Sealed           bool
 }
 
 var (
@@ -27,4 +28,6 @@ var (
 	ErrRemoteUnavailable = errors.New("objectstore: remote backend unavailable")
 	ErrIntegrityMismatch = errors.New("objectstore: integrity mismatch")
 	ErrClosed            = errors.New("objectstore: store closed")
+	ErrImmutable         = errors.New("objectstore: object is immutable")
+	ErrObjectTooLarge    = errors.New("objectstore: object exceeds max size")
 )

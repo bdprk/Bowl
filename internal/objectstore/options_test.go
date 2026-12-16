@@ -36,6 +36,9 @@ func TestOptionsNormalize(t *testing.T) {
 		if norm.ChunkSize != objectstore.DefaultChunkSize {
 			t.Fatalf("ChunkSize = %d, want %d", norm.ChunkSize, objectstore.DefaultChunkSize)
 		}
+		if norm.MaxObjectSize != objectstore.DefaultMaxObjectSize {
+			t.Fatalf("MaxObjectSize = %d, want %d", norm.MaxObjectSize, objectstore.DefaultMaxObjectSize)
+		}
 		if norm.MaxReadConcurrency != objectstore.DefaultMaxReadConcurrency {
 			t.Fatalf("MaxReadConcurrency = %d, want %d", norm.MaxReadConcurrency, objectstore.DefaultMaxReadConcurrency)
 		}
@@ -52,6 +55,7 @@ func TestOptionsNormalize(t *testing.T) {
 		norm, err := (objectstore.Options{
 			DataDir:            "/tmp/bowl-store",
 			ChunkSize:          objectstore.MinChunkSize,
+			MaxObjectSize:      8 << 20,
 			MaxReadConcurrency: 16,
 			MaxOpenFiles:       256,
 			SyncOnWrite:        &syncFlag,
@@ -62,6 +66,9 @@ func TestOptionsNormalize(t *testing.T) {
 		syncFlag = true
 		if norm.ChunkSize != objectstore.MinChunkSize {
 			t.Fatalf("ChunkSize = %d, want %d", norm.ChunkSize, objectstore.MinChunkSize)
+		}
+		if norm.MaxObjectSize != 8<<20 {
+			t.Fatalf("MaxObjectSize = %d, want %d", norm.MaxObjectSize, 8<<20)
 		}
 		if norm.MaxReadConcurrency != 16 {
 			t.Fatalf("MaxReadConcurrency = %d, want 16", norm.MaxReadConcurrency)
@@ -94,6 +101,7 @@ func TestOptionsNormalize(t *testing.T) {
 		{name: "negative_chunk_size", opts: objectstore.Options{DataDir: "/tmp/x", ChunkSize: -1}},
 		{name: "chunk_size_below_min", opts: objectstore.Options{DataDir: "/tmp/x", ChunkSize: objectstore.MinChunkSize - 1}},
 		{name: "chunk_size_above_max", opts: objectstore.Options{DataDir: "/tmp/x", ChunkSize: objectstore.MaxChunkSize + 1}},
+		{name: "negative_max_object_size", opts: objectstore.Options{DataDir: "/tmp/x", MaxObjectSize: -1}},
 		{name: "negative_max_read_concurrency", opts: objectstore.Options{DataDir: "/tmp/x", MaxReadConcurrency: -1}},
 		{name: "negative_max_open_files", opts: objectstore.Options{DataDir: "/tmp/x", MaxOpenFiles: -1}},
 	}

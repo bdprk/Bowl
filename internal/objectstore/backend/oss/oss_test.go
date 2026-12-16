@@ -526,7 +526,7 @@ func sha256Hex(data []byte) string {
 func TestConfigValidationAndNormalization(t *testing.T) {
 	if oss.DefaultPartSize != 8<<20 ||
 		oss.MinPartSize != 5<<20 ||
-		oss.DefaultMultipartThreshold != 16<<20 ||
+		oss.DefaultMultipartThreshold != 100<<20 ||
 		oss.DefaultUploadConcurrency != 4 ||
 		oss.DefaultDialTimeout != 15*time.Second ||
 		oss.DefaultTLSHandshakeTimeout != 10*time.Second ||
@@ -1945,5 +1945,67 @@ func TestStoreWithOSSBackend(t *testing.T) {
 	srv.mu.Unlock()
 	if len(violations) > 0 {
 		t.Fatalf("unexpected S3 header violations: %v", violations)
+	}
+}
+
+func TestPut64MiBUsesSinglePutWithDefaultThreshold(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeS3Server("")
+	defer srv.Close()
+
+	b, err := oss.New(oss.Config{
+		Endpoint:        srv.URL(),
+		Region:          "cn-hangzhou",
+		Bucket:          "single-64m-bucket",
+		UsePathStyle:    true,
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+	})
+	if err != nil {
+		t.Fatalf("oss.New() error = %v", err)
+	}
+
+	const payloadSize = objectstore.DefaultMaxObjectSize
+	payload := make([]byte, payloadSize)
+	copy(payload[:16], []byte("bowl-64m-header!"))
+	copy(payload[payloadSize/2:payloadSize/2+16], []byte("bowl-64m-middle!"))
+	copy(payload[payloadSize-16:], []byte("bowl-64m-footer!"))
+
+	if err := b.Put(ctx, "obj-64m", bytes.NewReader(payload), payloadSize, nil); err != nil {
+		t.Fatalf("Put(64MiB) error = %v", err)
+	}
+
+	srv.mu.Lock()
+	singlePuts := srv.singlePutCount
+	multiparts := srv.createMultipartCnt
+	violations := append([]string(nil), srv.headerViolations...)
+	srv.mu.Unlock()
+
+	if singlePuts != 1 || multiparts != 0 {
+		t.Fatalf("singlePutCount=%d createMultipartCnt=%d, want 1 and 0", singlePuts, multiparts)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("forbidden upload headers detected: %v", violations)
+	}
+
+	meta, err := b.Head(ctx, "obj-64m")
+	if err != nil {
+		t.Fatalf("Head(64MiB) error = %v", err)
+	}
+	if meta.Size != payloadSize {
+		t.Fatalf("Head(64MiB).Size = %d, want %d", meta.Size, payloadSize)
+	}
+
+	rc, err := b.GetRange(ctx, "obj-64m", payloadSize-16, 16)
+	if err != nil {
+		t.Fatalf("GetRange(tail) error = %v", err)
+	}
+	tail, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll(tail) error = %v", err)
+	}
+	if !bytes.Equal(tail, []byte("bowl-64m-footer!")) {
+		t.Fatalf("tail = %q, want %q", tail, "bowl-64m-footer!")
 	}
 }

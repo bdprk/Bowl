@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -283,5 +284,220 @@ func TestMetadataStoreNilContext(t *testing.T) {
 	}
 	if err := ms.Delete(nil, rec1.Key); err != nil {
 		t.Fatalf("Delete(nil) error = %v", err)
+	}
+}
+
+func TestMetaCacheMergePreservesSealedAndMonotonicSize(t *testing.T) {
+	cache := newMetaCache(16)
+	key := ObjectKey("merge-monotonic-key")
+
+	bm100, err := newFullChunkBitmap(100, MinChunkSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm200, err := newFullChunkBitmap(200, MinChunkSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cache.put(objectRecord{
+		Key:         key,
+		Size:        200,
+		ChunkSize:   MinChunkSize,
+		Sealed:      false,
+		Bitmap:      bm200,
+		CachedBytes: 200,
+	})
+	cache.merge(objectRecord{
+		Key:         key,
+		Size:        100,
+		ChunkSize:   MinChunkSize,
+		Sealed:      false,
+		Bitmap:      bm100,
+		CachedBytes: 100,
+	})
+	got, ok := cache.get(key)
+	if !ok || got.Size != 200 || got.Sealed {
+		t.Fatalf("after stale unsealed merge: ok=%v rec=%+v, want size=200 sealed=false", ok, got)
+	}
+
+	cache.merge(objectRecord{
+		Key:         key,
+		Size:        200,
+		ChunkSize:   MinChunkSize,
+		SHA256:      "sealed-sha",
+		Sealed:      true,
+		Bitmap:      bm200,
+		CachedBytes: 200,
+	})
+	got, ok = cache.get(key)
+	if !ok || !got.Sealed || got.SHA256 != "sealed-sha" {
+		t.Fatalf("after sealed upgrade merge: ok=%v rec=%+v, want sealed=true", ok, got)
+	}
+
+	cache.merge(objectRecord{
+		Key:         key,
+		Size:        200,
+		ChunkSize:   MinChunkSize,
+		Sealed:      false,
+		Bitmap:      bm200,
+		CachedBytes: 200,
+	})
+	got, ok = cache.get(key)
+	if !ok || !got.Sealed || got.SHA256 != "sealed-sha" {
+		t.Fatalf("after stale unsealed merge over sealed: ok=%v rec=%+v, want sealed=true", ok, got)
+	}
+}
+
+func TestKeyLockTableNoLeakAppendableLifecycle(t *testing.T) {
+	st, err := Open(Options{
+		DataDir:     t.TempDir(),
+		ChunkSize:   MinChunkSize,
+		SyncOnWrite: BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer st.Close()
+
+	ls := st.(*localStore)
+	ctx := context.Background()
+
+	key, err := st.CreateAppendable(ctx)
+	if err != nil {
+		t.Fatalf("CreateAppendable() error = %v", err)
+	}
+	if _, err := st.Append(ctx, key, []byte("hello")); err != nil {
+		t.Fatalf("Append() error = %v", err)
+	}
+	if _, err := st.Seal(ctx, key); err != nil {
+		t.Fatalf("Seal() error = %v", err)
+	}
+	if err := st.Delete(ctx, key); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+
+	if got := ls.keyLocks.len(); got != 0 {
+		t.Fatalf("keyLocks leaked %d entries, want 0", got)
+	}
+}
+
+func TestAppendAndConcurrentReadUnderCacheEviction(t *testing.T) {
+	st, err := Open(Options{
+		DataDir:     t.TempDir(),
+		ChunkSize:   MinChunkSize,
+		SyncOnWrite: BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer st.Close()
+
+	ls := st.(*localStore)
+	ctx := context.Background()
+
+	key, err := st.CreateAppendable(ctx)
+	if err != nil {
+		t.Fatalf("CreateAppendable() error = %v", err)
+	}
+
+	const chunks = 48
+	const chunkSize = 2048
+	expected := make([]byte, chunks*chunkSize)
+	for i := range expected {
+		expected[i] = byte((i*17 + i/131 + 5) & 0xff)
+	}
+
+	done := make(chan struct{})
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	recordErr := func(e error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		errMu.Unlock()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				ls.cache.clear()
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 4096)
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					meta, err := st.Stat(ctx, key)
+					if err != nil {
+						recordErr(err)
+						return
+					}
+					if meta.Size == 0 {
+						continue
+					}
+					off := max(int64(0), meta.Size-int64(len(buf)))
+					n, err := st.ReadAt(ctx, key, buf, off)
+					if err != nil && !errors.Is(err, io.EOF) {
+						recordErr(err)
+						return
+					}
+					if n > 0 && !bytes.Equal(buf[:n], expected[off:off+int64(n)]) {
+						recordErr(errors.New("mismatched bytes during cache eviction"))
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	var wantOff int64
+	for i := range chunks {
+		part := expected[i*chunkSize : (i+1)*chunkSize]
+		off, err := st.Append(ctx, key, part)
+		if err != nil {
+			close(done)
+			wg.Wait()
+			t.Fatalf("Append(%d) error = %v", i, err)
+		}
+		if off != wantOff {
+			close(done)
+			wg.Wait()
+			t.Fatalf("Append(%d) off = %d, want %d", i, off, wantOff)
+		}
+		wantOff += int64(len(part))
+	}
+
+	close(done)
+	wg.Wait()
+
+	if firstErr != nil {
+		t.Fatalf("concurrent reader failed: %v", firstErr)
+	}
+
+	meta, err := st.Seal(ctx, key)
+	if err != nil {
+		t.Fatalf("Seal() error = %v", err)
+	}
+	if meta.Size != int64(len(expected)) || !meta.Sealed {
+		t.Fatalf("Seal() = %+v, want size=%d sealed=true", meta, len(expected))
 	}
 }

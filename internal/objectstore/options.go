@@ -9,17 +9,19 @@ import (
 )
 
 const (
-	DefaultChunkSize          = 4 << 20
-	MinChunkSize              = 64 << 10
-	MaxChunkSize              = 64 << 20
-	DefaultMaxReadConcurrency = 8
-	DefaultMaxOpenFiles       = 128
+	DefaultChunkSize                = 4 << 20
+	MinChunkSize                    = 64 << 10
+	MaxChunkSize                    = 64 << 20
+	DefaultMaxObjectSize      int64 = 64 << 20
+	DefaultMaxReadConcurrency       = 8
+	DefaultMaxOpenFiles             = 128
 )
 
 type Options struct {
 	DataDir            string
 	Backend            backend.Backend
 	ChunkSize          int64
+	MaxObjectSize      int64
 	MaxReadConcurrency int
 	MaxOpenFiles       int
 	SyncOnWrite        *bool
@@ -44,6 +46,16 @@ func (o Options) Normalize() (Options, error) {
 			o.ChunkSize,
 			MinChunkSize,
 			MaxChunkSize,
+		)
+	}
+
+	if o.MaxObjectSize == 0 {
+		o.MaxObjectSize = DefaultMaxObjectSize
+	} else if o.MaxObjectSize < 0 {
+		return Options{}, fmt.Errorf(
+			"%w: MaxObjectSize %d must be non-negative",
+			ErrInvalidInput,
+			o.MaxObjectSize,
 		)
 	}
 
