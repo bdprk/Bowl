@@ -13,6 +13,9 @@ const (
 	MinChunkSize                    = 64 << 10
 	MaxChunkSize                    = 64 << 20
 	DefaultMaxObjectSize      int64 = 64 << 20
+	MinObjectSize             int64 = MinChunkSize
+	DefaultWriteBufferSize    int64 = 4 << 20
+	MinWriteBufferSize        int64 = MinChunkSize
 	DefaultMaxReadConcurrency       = 8
 	DefaultMaxOpenFiles             = 128
 )
@@ -22,9 +25,30 @@ type Options struct {
 	Backend            backend.Backend
 	ChunkSize          int64
 	MaxObjectSize      int64
+	WriteBufferSize    int64
 	MaxReadConcurrency int
 	MaxOpenFiles       int
 	SyncOnWrite        *bool
+}
+
+type putOptions struct {
+	newObject bool
+}
+
+func WithNewObject() PutOption {
+	return func(o *putOptions) {
+		o.newObject = true
+	}
+}
+
+func resolvePutOptions(opts []PutOption) putOptions {
+	var resolved putOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&resolved)
+		}
+	}
+	return resolved
 }
 
 func BoolPtr(v bool) *bool {
@@ -51,10 +75,23 @@ func (o Options) Normalize() (Options, error) {
 
 	if o.MaxObjectSize == 0 {
 		o.MaxObjectSize = DefaultMaxObjectSize
-	} else if o.MaxObjectSize < 0 {
+	} else if o.MaxObjectSize < MinObjectSize {
 		return Options{}, fmt.Errorf(
-			"%w: MaxObjectSize %d must be non-negative",
+			"%w: MaxObjectSize %d must be at least %d",
 			ErrInvalidInput,
+			o.MaxObjectSize,
+			MinObjectSize,
+		)
+	}
+
+	if o.WriteBufferSize == 0 {
+		o.WriteBufferSize = min(DefaultWriteBufferSize, o.MaxObjectSize)
+	} else if o.WriteBufferSize < MinWriteBufferSize || o.WriteBufferSize > o.MaxObjectSize {
+		return Options{}, fmt.Errorf(
+			"%w: WriteBufferSize %d must be in [%d, %d]",
+			ErrInvalidInput,
+			o.WriteBufferSize,
+			MinWriteBufferSize,
 			o.MaxObjectSize,
 		)
 	}

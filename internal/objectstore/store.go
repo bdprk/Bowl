@@ -3,8 +3,11 @@ package objectstore
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,10 +18,7 @@ import (
 	"github.com/starsrc/bowl/internal/objectstore/backend"
 )
 
-var (
-	_ Store  = (*localStore)(nil)
-	_ Writer = (*storeWriter)(nil)
-)
+var _ Store = (*localStore)(nil)
 
 type chunkFlightKey struct {
 	key ObjectKey
@@ -26,7 +26,6 @@ type chunkFlightKey struct {
 }
 
 type keyLockEntry struct {
-	appendMu       sync.Mutex
 	rw             sync.RWMutex
 	commitRW       sync.RWMutex
 	gen            atomic.Uint64
@@ -143,18 +142,18 @@ func (c *metaCache) mergeIf(rec objectRecord, cond func() bool) {
 		return
 	}
 	if e, ok := c.entries[rec.Key]; ok {
-		if e.rec.Sealed && !rec.Sealed {
+		if !e.rec.Active && rec.Active {
 			c.lru.MoveToFront(e.elem)
 			return
 		}
-		if !e.rec.Sealed && !rec.Sealed {
+		if e.rec.Active && rec.Active {
 			if rec.Size > e.rec.Size {
 				e.rec = rec.clone()
 			}
 			c.lru.MoveToFront(e.elem)
 			return
 		}
-		if !e.rec.Sealed && rec.Sealed {
+		if e.rec.Active && !rec.Active {
 			e.rec = rec.clone()
 			c.lru.MoveToFront(e.elem)
 			return
@@ -212,6 +211,12 @@ func (c *metaCache) clear() {
 	c.mu.Unlock()
 }
 
+type activeObject struct {
+	rec    objectRecord
+	kl     *keyLockEntry
+	hasher hash.Hash
+}
+
 type localStore struct {
 	opts        Options
 	meta        *metadataStore
@@ -221,6 +226,10 @@ type localStore struct {
 	readSem     chan struct{}
 	headFlight  flightGroup[ObjectKey, objectRecord]
 	chunkFlight flightGroup[chunkFlightKey, struct{}]
+	bufPool     sync.Pool
+
+	activeMu sync.Mutex
+	active   *activeObject
 
 	closeMu sync.RWMutex
 	closed  bool
@@ -232,9 +241,6 @@ func Open(opts Options) (Store, error) {
 		return nil, err
 	}
 
-	if err := os.MkdirAll(filepath.Join(norm.DataDir, "tmp"), 0o755); err != nil {
-		return nil, fmt.Errorf("objectstore: create tmp dir: %w", err)
-	}
 	if err := os.MkdirAll(filepath.Join(norm.DataDir, "objects"), 0o755); err != nil {
 		return nil, fmt.Errorf("objectstore: create objects dir: %w", err)
 	}
@@ -247,14 +253,105 @@ func Open(opts Options) (Store, error) {
 	local := newLocalDataStore(norm.DataDir, norm.MaxOpenFiles)
 	cacheCap := max(1024, norm.MaxOpenFiles*16)
 
-	return &localStore{
+	s := &localStore{
 		opts:     norm,
 		meta:     meta,
 		local:    local,
 		cache:    newMetaCache(cacheCap),
 		keyLocks: newKeyLockTable(),
 		readSem:  make(chan struct{}, norm.MaxReadConcurrency),
-	}, nil
+		bufPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, norm.WriteBufferSize)
+				return &b
+			},
+		},
+	}
+
+	if err := s.recoverActiveObjects(context.Background()); err != nil {
+		if s.active != nil {
+			s.keyLocks.release(s.active.rec.Key, s.active.kl)
+			s.active = nil
+		}
+		_ = local.Close()
+		_ = meta.Close()
+		return nil, err
+	}
+
+	return s, nil
+}
+
+func (s *localStore) recoverActiveObjects(ctx context.Context) error {
+	records, err := s.meta.ListActive(ctx)
+	if err != nil {
+		return err
+	}
+	if len(records) == 0 {
+		return nil
+	}
+
+	lastIdx := len(records) - 1
+	for i, rec := range records {
+		realSize, err := s.local.StatSize(rec.Key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+
+		if i < lastIdx || realSize >= s.opts.MaxObjectSize {
+			sha256Hex, err := s.local.SyncAndHash(ctx, rec.Key, realSize, *s.opts.SyncOnWrite)
+			if err != nil {
+				return err
+			}
+			bm, err := newFullChunkBitmap(realSize, rec.ChunkSize)
+			if err != nil {
+				return err
+			}
+			finalizedRec := objectRecord{
+				Key:         rec.Key,
+				Size:        realSize,
+				ChunkSize:   rec.ChunkSize,
+				SHA256:      sha256Hex,
+				ETag:        rec.ETag,
+				HasRemote:   rec.HasRemote,
+				Active:      false,
+				Bitmap:      bm,
+				CachedBytes: realSize,
+				CreatedAt:   rec.CreatedAt,
+			}
+			if err := s.meta.FinalizeActive(ctx, finalizedRec); err != nil {
+				return err
+			}
+			s.cache.put(finalizedRec)
+			continue
+		}
+
+		hasher, err := s.local.HashPrefix(ctx, rec.Key, realSize)
+		if err != nil {
+			return err
+		}
+		bm, err := newFullChunkBitmap(realSize, rec.ChunkSize)
+		if err != nil {
+			return err
+		}
+		activeRec := rec
+		activeRec.Size = realSize
+		activeRec.Active = true
+		activeRec.Bitmap = bm
+		activeRec.CachedBytes = realSize
+
+		s.cache.put(activeRec)
+		kl := s.keyLocks.acquire(activeRec.Key)
+		s.active = &activeObject{
+			rec:    activeRec,
+			kl:     kl,
+			hasher: hasher,
+		}
+	}
+
+	return nil
 }
 
 func (s *localStore) isClosed() bool {
@@ -275,57 +372,138 @@ func (s *localStore) checkOpenAndAcquireKeyLock(key ObjectKey) (*keyLockEntry, e
 	return kl, nil
 }
 
-func (s *localStore) Put(ctx context.Context, payload io.Reader) (ObjectKey, error) {
+func readBuffer(ctx context.Context, r io.Reader, buf []byte) (int, bool, error) {
+	total := 0
+	zeroReads := 0
+	for total < len(buf) {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		n, err := r.Read(buf[total:])
+		if n > 0 {
+			total += n
+			zeroReads = 0
+		}
+		if err == io.EOF {
+			return total, true, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		if n == 0 {
+			zeroReads++
+			if zeroReads >= 100 {
+				return 0, false, io.ErrNoProgress
+			}
+		}
+	}
+	return total, false, nil
+}
+
+func appendExtent(extents []Extent, next Extent) []Extent {
+	if next.Length == 0 {
+		return extents
+	}
+	if n := len(extents); n > 0 {
+		last := &extents[n-1]
+		if last.Key == next.Key && last.Offset+last.Length == next.Offset {
+			last.Length += next.Length
+			return extents
+		}
+	}
+	return append(extents, next)
+}
+
+func (s *localStore) Put(ctx context.Context, payload io.Reader, opts ...PutOption) ([]Extent, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if s.isClosed() {
-		return "", ErrClosed
+		return nil, ErrClosed
 	}
 	if payload == nil {
-		return "", fmt.Errorf("%w: payload must not be nil", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: payload must not be nil", ErrInvalidInput)
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
 
-	w, err := s.Create(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		_ = w.Close()
-	}()
+	po := resolvePutOptions(opts)
 
-	buf := make([]byte, putStreamBufSize)
+	bufPtr := s.bufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer s.bufPool.Put(bufPtr)
+
+	var (
+		extents  []Extent
+		wroteAny bool
+	)
+
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return nil, err
 		}
-		n, readErr := payload.Read(buf)
-		if n > 0 {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			if err := writeAll(w, buf[:n]); err != nil {
-				return "", err
-			}
+
+		n, eof, err := readBuffer(ctx, payload, buf)
+		if err != nil {
+			return nil, err
 		}
-		if readErr == io.EOF {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		if n == 0 {
+			if eof {
+				if !wroteAny {
+					if po.newObject {
+						s.activeMu.Lock()
+						if s.isClosed() {
+							s.activeMu.Unlock()
+							return nil, ErrClosed
+						}
+						if err := ctx.Err(); err != nil {
+							s.activeMu.Unlock()
+							return nil, err
+						}
+						err := s.finalizeActiveLocked(ctx)
+						s.activeMu.Unlock()
+						if err != nil {
+							return nil, err
+						}
+					} else if s.isClosed() {
+						return nil, ErrClosed
+					}
+					return nil, nil
+				}
+				break
+			}
+			continue
+		}
+
+		var writeErr error
+		extents, writeErr = s.writeBuffer(ctx, buf[:n], &po, extents)
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		wroteAny = true
+
+		if eof {
 			break
 		}
-		if readErr != nil {
-			return "", readErr
-		}
 	}
 
-	return w.Commit()
+	return extents, nil
 }
 
-func (s *localStore) Create(ctx context.Context) (Writer, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+func (s *localStore) writeBuffer(
+	ctx context.Context,
+	pending []byte,
+	po *putOptions,
+	extents []Extent,
+) ([]Extent, error) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+
 	if s.isClosed() {
 		return nil, ErrClosed
 	}
@@ -333,60 +511,85 @@ func (s *localStore) Create(ctx context.Context) (Writer, error) {
 		return nil, err
 	}
 
-	sf, err := s.local.newStagedFile(s.opts.MaxObjectSize)
-	if err != nil {
-		return nil, err
+	if po.newObject {
+		if s.active != nil {
+			if err := s.finalizeActiveLocked(ctx); err != nil {
+				return nil, err
+			}
+		}
+		po.newObject = false
 	}
-	return &storeWriter{
-		store:  s,
-		ctx:    ctx,
-		staged: sf,
-	}, nil
+
+	for len(pending) > 0 {
+		if s.active == nil {
+			if err := s.createActiveLocked(ctx); err != nil {
+				return nil, err
+			}
+		}
+
+		avail := s.opts.MaxObjectSize - s.active.rec.Size
+		if avail <= 0 {
+			if err := s.finalizeActiveLocked(ctx); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		take := min(int64(len(pending)), avail)
+		key, off, err := s.appendActiveLocked(pending[:take])
+		if err != nil {
+			return nil, err
+		}
+
+		extents = appendExtent(extents, Extent{
+			Key:    key,
+			Offset: off,
+			Length: take,
+		})
+		pending = pending[take:]
+
+		if s.active.rec.Size >= s.opts.MaxObjectSize {
+			if err := s.finalizeActiveLocked(ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return extents, nil
 }
 
-func (s *localStore) CreateAppendable(ctx context.Context) (ObjectKey, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if s.isClosed() {
-		return "", ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-
+func (s *localStore) createActiveLocked(ctx context.Context) error {
 	key, err := GenerateObjectKey()
 	if err != nil {
-		return "", err
+		return err
 	}
 
-	kl, err := s.checkOpenAndAcquireKeyLock(key)
-	if err != nil {
-		return "", err
-	}
-	defer s.keyLocks.release(key, kl)
-
-	kl.appendMu.Lock()
-	defer kl.appendMu.Unlock()
-
+	kl := s.keyLocks.acquire(key)
 	kl.rw.Lock()
-	defer kl.rw.Unlock()
 
 	if s.isClosed() {
-		return "", ErrClosed
+		kl.rw.Unlock()
+		s.keyLocks.release(key, kl)
+		return ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		kl.rw.Unlock()
+		s.keyLocks.release(key, kl)
+		return err
 	}
 
 	if err := s.local.CreateEmpty(key, *s.opts.SyncOnWrite); err != nil {
-		return "", err
+		kl.rw.Unlock()
+		s.keyLocks.release(key, kl)
+		return err
 	}
 
 	bm, err := newFullChunkBitmap(0, s.opts.ChunkSize)
 	if err != nil {
 		_ = s.local.Remove(key)
-		return "", err
+		kl.rw.Unlock()
+		s.keyLocks.release(key, kl)
+		return err
 	}
 
 	rec := objectRecord{
@@ -396,7 +599,7 @@ func (s *localStore) CreateAppendable(ctx context.Context) (ObjectKey, error) {
 		SHA256:      "",
 		ETag:        "",
 		HasRemote:   false,
-		Sealed:      false,
+		Active:      true,
 		Bitmap:      bm,
 		CachedBytes: 0,
 		CreatedAt:   time.Now().UnixNano(),
@@ -404,170 +607,117 @@ func (s *localStore) CreateAppendable(ctx context.Context) (ObjectKey, error) {
 
 	if err := s.meta.PutNew(ctx, rec); err != nil {
 		_ = s.local.Remove(key)
-		return "", err
+		kl.rw.Unlock()
+		s.keyLocks.release(key, kl)
+		return err
 	}
 
 	s.cache.put(rec)
-	return key, nil
+	kl.rw.Unlock()
+
+	s.active = &activeObject{
+		rec:    rec,
+		kl:     kl,
+		hasher: sha256.New(),
+	}
+	return nil
 }
 
-func (s *localStore) Append(ctx context.Context, key ObjectKey, data []byte) (int64, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if s.isClosed() {
-		return 0, ErrClosed
-	}
-	if err := ValidateKey(key); err != nil {
-		return 0, err
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	kl, err := s.checkOpenAndAcquireKeyLock(key)
-	if err != nil {
-		return 0, err
-	}
-	defer s.keyLocks.release(key, kl)
-
-	kl.appendMu.Lock()
-	defer kl.appendMu.Unlock()
+func (s *localStore) appendActiveLocked(data []byte) (ObjectKey, int64, error) {
+	act := s.active
+	kl := act.kl
+	key := act.rec.Key
 
 	kl.rw.RLock()
 	defer kl.rw.RUnlock()
 
 	if s.isClosed() {
-		return 0, ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
+		return "", 0, ErrClosed
 	}
 
-	rec, err := s.resolveMetadataLocked(ctx, key, kl)
-	if err != nil {
-		return 0, err
-	}
-	if rec.Sealed {
-		return 0, fmt.Errorf("%w: %s", ErrImmutable, key)
-	}
-	if len(data) == 0 {
-		return rec.Size, nil
-	}
-	if int64(len(data)) > s.opts.MaxObjectSize-rec.Size {
-		return 0, fmt.Errorf(
-			"%w: append of %d bytes at size %d exceeds max %d",
-			ErrObjectTooLarge,
-			len(data),
-			rec.Size,
-			s.opts.MaxObjectSize,
-		)
-	}
-
-	off := rec.Size
+	off := act.rec.Size
 	newSize := off + int64(len(data))
-	bm, err := newFullChunkBitmap(newSize, rec.ChunkSize)
+	bm, err := newFullChunkBitmap(newSize, act.rec.ChunkSize)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 
 	kl.appendBaseSize.Store(off)
 	kl.appendGen.Add(1)
-	if err := s.local.AppendAt(key, off, data); err != nil {
+	if err := s.local.AppendAt(key, off, data, *s.opts.SyncOnWrite); err != nil {
 		kl.appendGen.Add(1)
-		return 0, err
+		return "", 0, err
 	}
 
-	rec.Size = newSize
-	rec.Bitmap = bm
-	rec.CachedBytes = newSize
-	s.cache.put(rec)
+	_, _ = act.hasher.Write(data)
+	act.rec.Size = newSize
+	act.rec.Bitmap = bm
+	act.rec.CachedBytes = newSize
+	s.cache.put(act.rec)
 	kl.appendGen.Add(1)
 
-	return off, nil
+	return key, off, nil
 }
 
-func (s *localStore) Seal(ctx context.Context, key ObjectKey) (ObjectMeta, error) {
-	if ctx == nil {
-		ctx = context.Background()
+func (s *localStore) finalizeActiveLocked(ctx context.Context) error {
+	if s.active == nil {
+		return nil
 	}
 	if s.isClosed() {
-		return ObjectMeta{}, ErrClosed
-	}
-	if err := ValidateKey(key); err != nil {
-		return ObjectMeta{}, err
+		return ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return ObjectMeta{}, err
+		return err
 	}
 
-	kl, err := s.checkOpenAndAcquireKeyLock(key)
+	act := s.active
+	if *s.opts.SyncOnWrite {
+		if err := s.local.SyncFile(act.rec.Key); err != nil {
+			return err
+		}
+	}
+
+	sha256Hex := hex.EncodeToString(act.hasher.Sum(nil))
+	bm, err := newFullChunkBitmap(act.rec.Size, act.rec.ChunkSize)
 	if err != nil {
-		return ObjectMeta{}, err
-	}
-	defer s.keyLocks.release(key, kl)
-
-	kl.appendMu.Lock()
-	defer kl.appendMu.Unlock()
-
-	kl.rw.RLock()
-	if s.isClosed() {
-		kl.rw.RUnlock()
-		return ObjectMeta{}, ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		kl.rw.RUnlock()
-		return ObjectMeta{}, err
-	}
-	rec, err := s.resolveMetadataLocked(ctx, key, kl)
-	kl.rw.RUnlock()
-	if err != nil {
-		return ObjectMeta{}, err
-	}
-	if rec.Sealed {
-		return rec.toObjectMeta(), nil
+		return err
 	}
 
-	finalSize := rec.Size
-	sha256Hex, err := s.local.SyncAndHash(ctx, key, finalSize, *s.opts.SyncOnWrite)
-	if err != nil {
-		return ObjectMeta{}, err
-	}
-
-	bm, err := newFullChunkBitmap(finalSize, rec.ChunkSize)
-	if err != nil {
-		return ObjectMeta{}, err
-	}
-
+	kl := act.kl
 	kl.rw.Lock()
-	defer kl.rw.Unlock()
-
 	if s.isClosed() {
-		return ObjectMeta{}, ErrClosed
+		kl.rw.Unlock()
+		return ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return ObjectMeta{}, err
+		kl.rw.Unlock()
+		return err
 	}
 
-	sealedRec := objectRecord{
-		Key:         rec.Key,
-		Size:        finalSize,
-		ChunkSize:   rec.ChunkSize,
+	finalizedRec := objectRecord{
+		Key:         act.rec.Key,
+		Size:        act.rec.Size,
+		ChunkSize:   act.rec.ChunkSize,
 		SHA256:      sha256Hex,
-		ETag:        "",
-		HasRemote:   false,
-		Sealed:      true,
+		ETag:        act.rec.ETag,
+		HasRemote:   act.rec.HasRemote,
+		Active:      false,
 		Bitmap:      bm,
-		CachedBytes: finalSize,
-		CreatedAt:   rec.CreatedAt,
+		CachedBytes: act.rec.Size,
+		CreatedAt:   act.rec.CreatedAt,
 	}
 
-	if err := s.meta.Seal(ctx, sealedRec); err != nil {
-		return ObjectMeta{}, err
+	if err := s.meta.FinalizeActive(ctx, finalizedRec); err != nil {
+		kl.rw.Unlock()
+		return err
 	}
 
-	s.cache.put(sealedRec)
-	return sealedRec.toObjectMeta(), nil
+	s.cache.put(finalizedRec)
+	kl.rw.Unlock()
+
+	s.keyLocks.release(act.rec.Key, kl)
+	s.active = nil
+	return nil
 }
 
 func (s *localStore) Stat(ctx context.Context, key ObjectKey) (ObjectMeta, error) {
@@ -694,14 +844,30 @@ func (s *localStore) Delete(ctx context.Context, key ObjectKey) error {
 		return err
 	}
 
-	kl, err := s.checkOpenAndAcquireKeyLock(key)
-	if err != nil {
+	var kl *keyLockEntry
+	s.activeMu.Lock()
+	if s.isClosed() {
+		s.activeMu.Unlock()
+		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		s.activeMu.Unlock()
 		return err
 	}
-	defer s.keyLocks.release(key, kl)
+	if s.active != nil && s.active.rec.Key == key {
+		kl = s.active.kl
+		s.active = nil
+	}
+	s.activeMu.Unlock()
 
-	kl.appendMu.Lock()
-	defer kl.appendMu.Unlock()
+	if kl == nil {
+		var err error
+		kl, err = s.checkOpenAndAcquireKeyLock(key)
+		if err != nil {
+			return err
+		}
+	}
+	defer s.keyLocks.release(key, kl)
 
 	kl.rw.Lock()
 	defer kl.rw.Unlock()
@@ -759,10 +925,21 @@ func (s *localStore) Close() error {
 	s.closed = true
 	s.closeMu.Unlock()
 
+	var syncErr error
+	s.activeMu.Lock()
+	if s.active != nil {
+		if s.active.rec.Size > 0 && *s.opts.SyncOnWrite {
+			syncErr = s.local.SyncFile(s.active.rec.Key)
+		}
+		s.keyLocks.release(s.active.rec.Key, s.active.kl)
+		s.active = nil
+	}
+	s.activeMu.Unlock()
+
 	localErr := s.local.Close()
 	metaErr := s.meta.Close()
 	s.cache.clear()
-	return errors.Join(localErr, metaErr)
+	return errors.Join(syncErr, localErr, metaErr)
 }
 
 func (s *localStore) resolveMetadataLocked(
@@ -775,8 +952,8 @@ func (s *localStore) resolveMetadataLocked(
 	}
 	rec, err := s.meta.Get(ctx, key)
 	if err == nil {
-		if !rec.Sealed {
-			return s.reconcileUnsealedRecordLocked(key, rec, kl)
+		if rec.Active {
+			return s.reconcileActiveRecordLocked(key, rec, kl)
 		}
 		s.cache.merge(rec)
 		return rec, nil
@@ -816,8 +993,8 @@ func (s *localStore) resolveMetadataLocked(
 			return cached, nil
 		}
 		if existing, err := s.meta.Get(flightCtx, key); err == nil {
-			if !existing.Sealed {
-				reconciled, recErr := s.reconcileUnsealedRecordLocked(key, existing, kl)
+			if existing.Active {
+				reconciled, recErr := s.reconcileActiveRecordLocked(key, existing, kl)
 				kl.commitRW.RUnlock()
 				return reconciled, recErr
 			}
@@ -850,7 +1027,7 @@ func (s *localStore) resolveMetadataLocked(
 			SHA256:      rm.SHA256,
 			ETag:        rm.ETag,
 			HasRemote:   true,
-			Sealed:      true,
+			Active:      false,
 			Bitmap:      bm,
 			CachedBytes: 0,
 			CreatedAt:   time.Now().UnixNano(),
@@ -876,7 +1053,7 @@ func (s *localStore) resolveMetadataLocked(
 	})
 }
 
-func (s *localStore) reconcileUnsealedRecordLocked(
+func (s *localStore) reconcileActiveRecordLocked(
 	key ObjectKey,
 	rec objectRecord,
 	kl *keyLockEntry,
@@ -905,7 +1082,7 @@ func (s *localStore) reconcileUnsealedRecordLocked(
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return objectRecord{}, fmt.Errorf(
-					"%w: missing local data file for unsealed object %s: %w",
+					"%w: missing local data file for active object %s: %w",
 					ErrIntegrityMismatch,
 					key,
 					err,
@@ -1108,140 +1285,6 @@ func readExactChunk(ctx context.Context, rc io.ReadCloser, expectedLen int64) ([
 		)
 	}
 	return buf[:expectedLen], nil
-}
-
-type storeWriter struct {
-	store     *localStore
-	ctx       context.Context
-	mu        sync.Mutex
-	staged    *stagedFile
-	committed bool
-	closed    bool
-}
-
-func (w *storeWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed || w.committed || w.store.isClosed() {
-		return 0, ErrClosed
-	}
-	if err := w.ctx.Err(); err != nil {
-		return 0, err
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	n, err := w.staged.Write(p)
-	if errors.Is(err, ErrObjectTooLarge) {
-		w.closed = true
-		if w.staged != nil {
-			_ = w.staged.Abort()
-		}
-		return 0, err
-	}
-	return n, err
-}
-
-func (w *storeWriter) Commit() (ObjectKey, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed || w.committed {
-		return "", ErrClosed
-	}
-
-	abort := func() {
-		w.closed = true
-		if w.staged != nil {
-			_ = w.staged.Abort()
-		}
-	}
-
-	if w.store.isClosed() {
-		abort()
-		return "", ErrClosed
-	}
-	if err := w.ctx.Err(); err != nil {
-		abort()
-		return "", err
-	}
-
-	key, err := GenerateObjectKey()
-	if err != nil {
-		abort()
-		return "", err
-	}
-
-	kl, err := w.store.checkOpenAndAcquireKeyLock(key)
-	if err != nil {
-		abort()
-		return "", err
-	}
-	defer w.store.keyLocks.release(key, kl)
-
-	kl.appendMu.Lock()
-	defer kl.appendMu.Unlock()
-
-	kl.rw.Lock()
-	defer kl.rw.Unlock()
-
-	if w.store.isClosed() {
-		abort()
-		return "", ErrClosed
-	}
-	if err := w.ctx.Err(); err != nil {
-		abort()
-		return "", err
-	}
-
-	size, sha256Hex, err := w.staged.Commit(key, *w.store.opts.SyncOnWrite)
-	if err != nil {
-		w.closed = true
-		return "", err
-	}
-
-	bm, err := newFullChunkBitmap(size, w.store.opts.ChunkSize)
-	if err != nil {
-		_ = w.store.local.Remove(key)
-		w.closed = true
-		return "", err
-	}
-
-	rec := objectRecord{
-		Key:         key,
-		Size:        size,
-		ChunkSize:   w.store.opts.ChunkSize,
-		SHA256:      sha256Hex,
-		ETag:        "",
-		HasRemote:   false,
-		Sealed:      true,
-		Bitmap:      bm,
-		CachedBytes: size,
-		CreatedAt:   time.Now().UnixNano(),
-	}
-
-	if err := w.store.meta.PutNew(w.ctx, rec); err != nil {
-		_ = w.store.local.Remove(key)
-		w.closed = true
-		return "", err
-	}
-
-	w.store.cache.put(rec)
-	w.committed = true
-	w.closed = true
-	return key, nil
-}
-
-func (w *storeWriter) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed {
-		return nil
-	}
-	w.closed = true
-	if w.staged == nil {
-		return nil
-	}
-	return w.staged.Abort()
 }
 
 func mapBackendErr(err error) error {

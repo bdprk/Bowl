@@ -3,14 +3,40 @@ package objectstore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
+
+func testSHA256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func openRawSQLiteDB(t *testing.T, dbPath string) *sql.DB {
+	t.Helper()
+	slashPath := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	dbURI := (&url.URL{Scheme: "file", Path: slashPath}).String()
+	db, err := sql.Open("sqlite", dbURI)
+	if err != nil {
+		t.Fatalf("sql.Open(%q) error = %v", dbPath, err)
+	}
+	return db
+}
 
 func TestMetadataStoreConcurrentMarkChunkCachedAndInsertIfAbsent(t *testing.T) {
 	dir := t.TempDir()
@@ -49,6 +75,7 @@ func TestMetadataStoreConcurrentMarkChunkCachedAndInsertIfAbsent(t *testing.T) {
 				ChunkSize: chunkSize,
 				ETag:      "etag",
 				HasRemote: true,
+				Active:    false,
 				Bitmap:    bm,
 				CreatedAt: int64(1000 + idx),
 			}
@@ -90,8 +117,8 @@ func TestMetadataStoreConcurrentMarkChunkCachedAndInsertIfAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get() error = %v", err)
 	}
-	if !got.Bitmap.IsFull() || got.Bitmap.CacheState() != CacheFull || got.CachedBytes != objSize {
-		t.Fatalf("after concurrent MarkChunkCached: state=%q cached=%d want=%d", got.Bitmap.CacheState(), got.CachedBytes, objSize)
+	if !got.Bitmap.IsFull() || got.Bitmap.CacheState() != CacheFull || got.CachedBytes != objSize || got.Active {
+		t.Fatalf("after concurrent MarkChunkCached: state=%q cached=%d active=%v want=%d", got.Bitmap.CacheState(), got.CachedBytes, got.Active, objSize)
 	}
 
 	if _, err := ms.MarkChunkCached(ctx, "missing-key", 0); !errors.Is(err, ErrNotFound) {
@@ -99,11 +126,220 @@ func TestMetadataStoreConcurrentMarkChunkCachedAndInsertIfAbsent(t *testing.T) {
 	}
 }
 
-func TestLocalDataStoreRefcountedEvictionAndRemove(t *testing.T) {
+func TestMetadataStoreListActiveFinalizeAndMigration(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("list_active_and_finalize", func(t *testing.T) {
+		ms, err := openMetadataStore(filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatalf("openMetadataStore() error = %v", err)
+		}
+		defer ms.Close()
+
+		bmEmpty, err := newFullChunkBitmap(0, MinChunkSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bmFinal, err := newFullChunkBitmap(512, MinChunkSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		records := []objectRecord{
+			{Key: "active-b", Size: 0, ChunkSize: MinChunkSize, Active: true, Bitmap: bmEmpty, CreatedAt: 200},
+			{Key: "active-a", Size: 0, ChunkSize: MinChunkSize, Active: true, Bitmap: bmEmpty, CreatedAt: 200},
+			{Key: "active-early", Size: 0, ChunkSize: MinChunkSize, Active: true, Bitmap: bmEmpty, CreatedAt: 100},
+			{Key: "finalized-obj", Size: 512, ChunkSize: MinChunkSize, SHA256: "sha-done", Active: false, Bitmap: bmFinal, CachedBytes: 512, CreatedAt: 50},
+		}
+		for _, rec := range records {
+			if err := ms.PutNew(ctx, rec); err != nil {
+				t.Fatalf("PutNew(%q) error = %v", rec.Key, err)
+			}
+		}
+
+		activeList, err := ms.ListActive(ctx)
+		if err != nil {
+			t.Fatalf("ListActive() error = %v", err)
+		}
+		wantOrder := []ObjectKey{"active-early", "active-a", "active-b"}
+		if len(activeList) != len(wantOrder) {
+			t.Fatalf("ListActive() len = %d, want %d", len(activeList), len(wantOrder))
+		}
+		for i, wantKey := range wantOrder {
+			if activeList[i].Key != wantKey || !activeList[i].Active {
+				t.Fatalf("ListActive()[%d] = %+v, want key=%q active=true", i, activeList[i], wantKey)
+			}
+		}
+
+		bmFin, err := newFullChunkBitmap(2048, MinChunkSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finRec := objectRecord{
+			Key:         "active-a",
+			Size:        2048,
+			ChunkSize:   MinChunkSize,
+			SHA256:      "finalized-sha256",
+			ETag:        "finalized-etag",
+			HasRemote:   true,
+			Active:      false,
+			Bitmap:      bmFin,
+			CachedBytes: 2048,
+		}
+		if err := ms.FinalizeActive(ctx, finRec); err != nil {
+			t.Fatalf("FinalizeActive(active-a) error = %v", err)
+		}
+
+		got, err := ms.Get(ctx, "active-a")
+		if err != nil {
+			t.Fatalf("Get(active-a) error = %v", err)
+		}
+		if got.Active || got.Size != 2048 || got.SHA256 != "finalized-sha256" || got.ETag != "finalized-etag" || !got.HasRemote || got.CachedBytes != 2048 {
+			t.Fatalf("Get(active-a) after FinalizeActive = %+v", got)
+		}
+
+		remaining, err := ms.ListActive(ctx)
+		if err != nil {
+			t.Fatalf("ListActive(after finalize) error = %v", err)
+		}
+		if len(remaining) != 2 || remaining[0].Key != "active-early" || remaining[1].Key != "active-b" {
+			t.Fatalf("ListActive(after finalize) = %+v, want [active-early active-b]", remaining)
+		}
+
+		missingRec := finRec
+		missingRec.Key = "non-existent"
+		if err := ms.FinalizeActive(ctx, missingRec); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("FinalizeActive(missing) error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("migrate_legacy_without_sealed_or_active", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "meta.db")
+		rawDB := openRawSQLiteDB(t, dbPath)
+		const legacySQL = `
+CREATE TABLE objects (
+	key          TEXT PRIMARY KEY,
+	size         INTEGER NOT NULL,
+	chunk_size   INTEGER NOT NULL,
+	sha256       TEXT NOT NULL DEFAULT '',
+	etag         TEXT NOT NULL DEFAULT '',
+	has_remote   INTEGER NOT NULL DEFAULT 0,
+	bitmap       BLOB NOT NULL,
+	cached_bytes INTEGER NOT NULL DEFAULT 0,
+	created_at   INTEGER NOT NULL
+);`
+		if _, err := rawDB.ExecContext(ctx, legacySQL); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("create legacy table error = %v", err)
+		}
+		if _, err := rawDB.ExecContext(
+			ctx,
+			`INSERT INTO objects (key, size, chunk_size, sha256, etag, has_remote, bitmap, cached_bytes, created_at)
+			 VALUES ('legacy-v0', 128, ?, 'sha-v0', '', 0, ?, 128, 100)`,
+			MinChunkSize,
+			[]byte{0x01},
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("insert legacy row error = %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("rawDB.Close() error = %v", err)
+		}
+
+		ms, err := openMetadataStore(dbPath)
+		if err != nil {
+			t.Fatalf("openMetadataStore(legacy v0) error = %v", err)
+		}
+		defer ms.Close()
+
+		got, err := ms.Get(ctx, "legacy-v0")
+		if err != nil {
+			t.Fatalf("Get(legacy-v0) error = %v", err)
+		}
+		if got.Active || got.Size != 128 || got.SHA256 != "sha-v0" {
+			t.Fatalf("Get(legacy-v0) = %+v, want Active=false Size=128", got)
+		}
+		active, err := ms.ListActive(ctx)
+		if err != nil {
+			t.Fatalf("ListActive() error = %v", err)
+		}
+		if len(active) != 0 {
+			t.Fatalf("ListActive() = %+v, want empty", active)
+		}
+	})
+
+	t.Run("migrate_legacy_sealed_column_to_active", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "meta.db")
+		rawDB := openRawSQLiteDB(t, dbPath)
+		const sealedSchemaSQL = `
+CREATE TABLE objects (
+	key          TEXT PRIMARY KEY,
+	size         INTEGER NOT NULL,
+	chunk_size   INTEGER NOT NULL,
+	sha256       TEXT NOT NULL DEFAULT '',
+	etag         TEXT NOT NULL DEFAULT '',
+	has_remote   INTEGER NOT NULL DEFAULT 0,
+	sealed       INTEGER NOT NULL DEFAULT 1,
+	bitmap       BLOB NOT NULL,
+	cached_bytes INTEGER NOT NULL DEFAULT 0,
+	created_at   INTEGER NOT NULL
+);`
+		if _, err := rawDB.ExecContext(ctx, sealedSchemaSQL); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("create sealed table error = %v", err)
+		}
+		if _, err := rawDB.ExecContext(
+			ctx,
+			`INSERT INTO objects (key, size, chunk_size, sha256, etag, has_remote, sealed, bitmap, cached_bytes, created_at)
+			 VALUES
+			 ('was-sealed', 256, ?, 'sha-sealed', '', 0, 1, ?, 256, 100),
+			 ('was-unsealed', 0, ?, '', '', 0, 0, ?, 0, 200)`,
+			MinChunkSize,
+			[]byte{0x01},
+			MinChunkSize,
+			[]byte{},
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("insert sealed rows error = %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("rawDB.Close() error = %v", err)
+		}
+
+		ms, err := openMetadataStore(dbPath)
+		if err != nil {
+			t.Fatalf("openMetadataStore(sealed migration) error = %v", err)
+		}
+		defer ms.Close()
+
+		sealedRec, err := ms.Get(ctx, "was-sealed")
+		if err != nil {
+			t.Fatalf("Get(was-sealed) error = %v", err)
+		}
+		if sealedRec.Active || sealedRec.Size != 256 || sealedRec.SHA256 != "sha-sealed" {
+			t.Fatalf("Get(was-sealed) = %+v, want Active=false", sealedRec)
+		}
+
+		unsealedRec, err := ms.Get(ctx, "was-unsealed")
+		if err != nil {
+			t.Fatalf("Get(was-unsealed) error = %v", err)
+		}
+		if !unsealedRec.Active {
+			t.Fatalf("Get(was-unsealed) = %+v, want Active=true", unsealedRec)
+		}
+
+		active, err := ms.ListActive(ctx)
+		if err != nil {
+			t.Fatalf("ListActive() error = %v", err)
+		}
+		if len(active) != 1 || active[0].Key != "was-unsealed" {
+			t.Fatalf("ListActive() = %+v, want [was-unsealed]", active)
+		}
+	})
+}
+
+func TestLocalDataStoreRefcountedEvictionAndHashPrefix(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "tmp"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.MkdirAll(filepath.Join(dir, "objects"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -151,13 +387,69 @@ func TestLocalDataStoreRefcountedEvictionAndRemove(t *testing.T) {
 	if _, err := lds.ReadAt(k1, buf, 0); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("ReadAt(removed k1) error = %v, want ErrNotFound", err)
 	}
+
+	k4 := ObjectKey("hash-prefix-obj")
+	if err := lds.CreateEmpty(k4, false); err != nil {
+		t.Fatalf("CreateEmpty(k4) error = %v", err)
+	}
+	partA := bytes.Repeat([]byte("X"), 40000)
+	partB := bytes.Repeat([]byte("Y"), 25000)
+	if err := lds.AppendAt(k4, 0, partA, false); err != nil {
+		t.Fatalf("AppendAt(partA) error = %v", err)
+	}
+	if err := lds.AppendAt(k4, int64(len(partA)), partB, true); err != nil {
+		t.Fatalf("AppendAt(partB) error = %v", err)
+	}
+	if err := lds.SyncFile(k4); err != nil {
+		t.Fatalf("SyncFile(k4) error = %v", err)
+	}
+
+	ctx := context.Background()
+	h0, err := lds.HashPrefix(ctx, k4, 0)
+	if err != nil {
+		t.Fatalf("HashPrefix(0) error = %v", err)
+	}
+	if got := hex.EncodeToString(h0.Sum(nil)); got != testSHA256Hex(nil) {
+		t.Fatalf("HashPrefix(0) = %s, want %s", got, testSHA256Hex(nil))
+	}
+
+	hPart, err := lds.HashPrefix(ctx, k4, int64(len(partA)))
+	if err != nil {
+		t.Fatalf("HashPrefix(partA) error = %v", err)
+	}
+	if got := hex.EncodeToString(hPart.Sum(nil)); got != testSHA256Hex(partA) {
+		t.Fatalf("HashPrefix(partA) = %s, want %s", got, testSHA256Hex(partA))
+	}
+
+	full := append(append([]byte(nil), partA...), partB...)
+	hFull, err := lds.HashPrefix(ctx, k4, int64(len(full)))
+	if err != nil {
+		t.Fatalf("HashPrefix(full) error = %v", err)
+	}
+	if got := hex.EncodeToString(hFull.Sum(nil)); got != testSHA256Hex(full) {
+		t.Fatalf("HashPrefix(full) = %s, want %s", got, testSHA256Hex(full))
+	}
+
+	if _, err := lds.HashPrefix(ctx, k4, int64(len(full))+1); !errors.Is(err, ErrIntegrityMismatch) {
+		t.Fatalf("HashPrefix(too large) error = %v, want ErrIntegrityMismatch", err)
+	}
+	if _, err := lds.HashPrefix(ctx, k4, -1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("HashPrefix(-1) error = %v, want ErrInvalidInput", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := lds.HashPrefix(canceledCtx, k4, int64(len(full))); !errors.Is(err, context.Canceled) {
+		t.Fatalf("HashPrefix(canceled) error = %v, want context.Canceled", err)
+	}
 }
 
 func TestKeyLockTableNoLeak(t *testing.T) {
 	st, err := Open(Options{
-		DataDir:     t.TempDir(),
-		ChunkSize:   MinChunkSize,
-		SyncOnWrite: BoolPtr(false),
+		DataDir:       t.TempDir(),
+		ChunkSize:     MinChunkSize,
+		MaxObjectSize: MinObjectSize,
+		SyncOnWrite:   BoolPtr(false),
 	})
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
@@ -167,26 +459,76 @@ func TestKeyLockTableNoLeak(t *testing.T) {
 	ls := st.(*localStore)
 	ctx := context.Background()
 
-	key, err := st.Put(ctx, bytes.NewReader([]byte("hello world")))
-	if err != nil {
-		t.Fatalf("Put() error = %v", err)
-	}
-	if _, err := st.Stat(ctx, key); err != nil {
-		t.Fatalf("Stat() error = %v", err)
-	}
-	if _, err := st.ReadAt(ctx, key, make([]byte, 5), 0); err != nil {
-		t.Fatalf("ReadAt() error = %v", err)
-	}
-	if err := st.Delete(ctx, key); err != nil {
-		t.Fatalf("Delete() error = %v", err)
+	if got := ls.keyLocks.len(); got != 0 {
+		t.Fatalf("initial keyLocks = %d, want 0", got)
 	}
 
-	deadline := time.Now().Add(time.Second)
-	for ls.keyLocks.len() != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	ext1, err := st.Put(ctx, bytes.NewReader([]byte("hello world")))
+	if err != nil {
+		t.Fatalf("Put(1) error = %v", err)
+	}
+	if len(ext1) != 1 {
+		t.Fatalf("Put(1) extents = %+v, want 1", ext1)
+	}
+	key1 := ext1[0].Key
+	if got := ls.keyLocks.len(); got != 1 {
+		t.Fatalf("keyLocks with active object = %d, want 1", got)
+	}
+
+	if _, err := st.Stat(ctx, key1); err != nil {
+		t.Fatalf("Stat() error = %v", err)
+	}
+	if _, err := st.ReadAt(ctx, key1, make([]byte, 5), 0); err != nil {
+		t.Fatalf("ReadAt() error = %v", err)
+	}
+	if got := ls.keyLocks.len(); got != 1 {
+		t.Fatalf("keyLocks after Stat/ReadAt = %d, want 1", got)
+	}
+
+	ext2, err := st.Put(ctx, bytes.NewReader([]byte("second-obj")), WithNewObject())
+	if err != nil {
+		t.Fatalf("Put(WithNewObject) error = %v", err)
+	}
+	if len(ext2) != 1 || ext2[0].Key == key1 {
+		t.Fatalf("Put(WithNewObject) = %+v, want new key != %q", ext2, key1)
+	}
+	if got := ls.keyLocks.len(); got != 1 {
+		t.Fatalf("keyLocks after switching active = %d, want 1", got)
+	}
+
+	fillRem := make([]byte, int(MinObjectSize)-int(ext2[0].Length))
+	if _, err := st.Put(ctx, bytes.NewReader(fillRem)); err != nil {
+		t.Fatalf("Put(fill active to max) error = %v", err)
 	}
 	if got := ls.keyLocks.len(); got != 0 {
-		t.Fatalf("keyLocks leaked %d entries, want 0", got)
+		t.Fatalf("keyLocks after active auto-finalized = %d, want 0", got)
+	}
+
+	ext3, err := st.Put(ctx, bytes.NewReader([]byte("delete-while-active")))
+	if err != nil {
+		t.Fatalf("Put(3) error = %v", err)
+	}
+	if got := ls.keyLocks.len(); got != 1 {
+		t.Fatalf("keyLocks before Delete(active) = %d, want 1", got)
+	}
+	if err := st.Delete(ctx, ext3[0].Key); err != nil {
+		t.Fatalf("Delete(active) error = %v", err)
+	}
+	if got := ls.keyLocks.len(); got != 0 {
+		t.Fatalf("keyLocks after Delete(active) = %d, want 0", got)
+	}
+
+	if _, err := st.Put(ctx, bytes.NewReader([]byte("hold-until-close"))); err != nil {
+		t.Fatalf("Put(4) error = %v", err)
+	}
+	if got := ls.keyLocks.len(); got != 1 {
+		t.Fatalf("keyLocks before Close = %d, want 1", got)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if got := ls.keyLocks.len(); got != 0 {
+		t.Fatalf("keyLocks after Close = %d, want 0", got)
 	}
 }
 
@@ -228,12 +570,11 @@ func TestPutCleansLocalFileWhenMetadataCommitFails(t *testing.T) {
 		t.Fatalf("Put left orphan local files after metadata commit failure: %v", leftoverFiles)
 	}
 
-	tmpEntries, err := os.ReadDir(filepath.Join(dir, "tmp"))
-	if err != nil {
-		t.Fatalf("ReadDir(tmp) error = %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected tmp dir exists: err=%v", err)
 	}
-	if len(tmpEntries) != 0 {
-		t.Fatalf("Put left temp files after metadata commit failure: %d", len(tmpEntries))
+	if got := ls.keyLocks.len(); got != 0 {
+		t.Fatalf("keyLocks leaked %d entries after metadata commit failure, want 0", got)
 	}
 }
 
@@ -252,6 +593,7 @@ func TestMetadataStoreNilContext(t *testing.T) {
 		Key:       "nil-ctx-put",
 		Size:      1024,
 		ChunkSize: MinChunkSize,
+		Active:    true,
 		Bitmap:    bm1,
 	}
 	if err := ms.PutNew(nil, rec1); err != nil {
@@ -259,6 +601,16 @@ func TestMetadataStoreNilContext(t *testing.T) {
 	}
 	if _, err := ms.Get(nil, rec1.Key); err != nil {
 		t.Fatalf("Get(nil) error = %v", err)
+	}
+	active, err := ms.ListActive(nil)
+	if err != nil || len(active) != 1 || active[0].Key != rec1.Key {
+		t.Fatalf("ListActive(nil) = (%+v, %v), want [%q]", active, err, rec1.Key)
+	}
+	rec1.Active = false
+	rec1.SHA256 = "done-sha"
+	rec1.CachedBytes = 1024
+	if err := ms.FinalizeActive(nil, rec1); err != nil {
+		t.Fatalf("FinalizeActive(nil) error = %v", err)
 	}
 
 	bm2, err := newEmptyChunkBitmap(MinChunkSize, MinChunkSize)
@@ -270,6 +622,7 @@ func TestMetadataStoreNilContext(t *testing.T) {
 		Size:      MinChunkSize,
 		ChunkSize: MinChunkSize,
 		HasRemote: true,
+		Active:    false,
 		Bitmap:    bm2,
 	}
 	if _, err := ms.InsertIfAbsent(nil, rec2); err != nil {
@@ -287,7 +640,7 @@ func TestMetadataStoreNilContext(t *testing.T) {
 	}
 }
 
-func TestMetaCacheMergePreservesSealedAndMonotonicSize(t *testing.T) {
+func TestMetaCacheMergePreservesFinalizedAndMonotonicSize(t *testing.T) {
 	cache := newMetaCache(16)
 	key := ObjectKey("merge-monotonic-key")
 
@@ -299,94 +652,121 @@ func TestMetaCacheMergePreservesSealedAndMonotonicSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	bm250, err := newFullChunkBitmap(250, MinChunkSize)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cache.put(objectRecord{
 		Key:         key,
 		Size:        200,
 		ChunkSize:   MinChunkSize,
-		Sealed:      false,
+		Active:      true,
 		Bitmap:      bm200,
 		CachedBytes: 200,
 	})
-	cache.merge(objectRecord{
+	cache.mergeIf(objectRecord{
 		Key:         key,
 		Size:        100,
 		ChunkSize:   MinChunkSize,
-		Sealed:      false,
+		Active:      true,
 		Bitmap:      bm100,
 		CachedBytes: 100,
-	})
+	}, nil)
 	got, ok := cache.get(key)
-	if !ok || got.Size != 200 || got.Sealed {
-		t.Fatalf("after stale unsealed merge: ok=%v rec=%+v, want size=200 sealed=false", ok, got)
+	if !ok || got.Size != 200 || !got.Active {
+		t.Fatalf("after stale active merge: ok=%v rec=%+v, want size=200 active=true", ok, got)
 	}
 
-	cache.merge(objectRecord{
+	cache.mergeIf(objectRecord{
 		Key:         key,
-		Size:        200,
+		Size:        250,
 		ChunkSize:   MinChunkSize,
-		SHA256:      "sealed-sha",
-		Sealed:      true,
-		Bitmap:      bm200,
-		CachedBytes: 200,
-	})
+		Active:      true,
+		Bitmap:      bm250,
+		CachedBytes: 250,
+	}, nil)
 	got, ok = cache.get(key)
-	if !ok || !got.Sealed || got.SHA256 != "sealed-sha" {
-		t.Fatalf("after sealed upgrade merge: ok=%v rec=%+v, want sealed=true", ok, got)
+	if !ok || got.Size != 250 || !got.Active {
+		t.Fatalf("after larger active merge: ok=%v rec=%+v, want size=250 active=true", ok, got)
 	}
 
-	cache.merge(objectRecord{
+	cache.mergeIf(objectRecord{
 		Key:         key,
-		Size:        200,
+		Size:        250,
 		ChunkSize:   MinChunkSize,
-		Sealed:      false,
-		Bitmap:      bm200,
-		CachedBytes: 200,
-	})
+		SHA256:      "finalized-sha",
+		Active:      false,
+		Bitmap:      bm250,
+		CachedBytes: 250,
+	}, nil)
 	got, ok = cache.get(key)
-	if !ok || !got.Sealed || got.SHA256 != "sealed-sha" {
-		t.Fatalf("after stale unsealed merge over sealed: ok=%v rec=%+v, want sealed=true", ok, got)
+	if !ok || got.Active || got.SHA256 != "finalized-sha" {
+		t.Fatalf("after finalized upgrade merge: ok=%v rec=%+v, want active=false", ok, got)
+	}
+
+	cache.mergeIf(objectRecord{
+		Key:         key,
+		Size:        300,
+		ChunkSize:   MinChunkSize,
+		Active:      true,
+		Bitmap:      bm250,
+		CachedBytes: 250,
+	}, nil)
+	got, ok = cache.get(key)
+	if !ok || got.Active || got.Size != 250 || got.SHA256 != "finalized-sha" {
+		t.Fatalf("after stale active merge over finalized: ok=%v rec=%+v, want active=false size=250", ok, got)
+	}
+
+	cache.mergeIf(objectRecord{
+		Key:         key,
+		Size:        250,
+		ChunkSize:   MinChunkSize,
+		ETag:        "etag-1",
+		HasRemote:   true,
+		Active:      false,
+		Bitmap:      bm250,
+		CachedBytes: 250,
+	}, func() bool { return false })
+	got, ok = cache.get(key)
+	if !ok || got.ETag != "" || got.HasRemote {
+		t.Fatalf("mergeIf with false cond unexpectedly mutated cache: %+v", got)
+	}
+
+	cache.mergeIf(objectRecord{
+		Key:         key,
+		Size:        250,
+		ChunkSize:   MinChunkSize,
+		ETag:        "etag-1",
+		HasRemote:   true,
+		Active:      false,
+		Bitmap:      bm250,
+		CachedBytes: 250,
+	}, func() bool { return true })
+	got, ok = cache.get(key)
+	if !ok || got.Active || got.SHA256 != "finalized-sha" || got.ETag != "etag-1" || !got.HasRemote {
+		t.Fatalf("mergeIf finalized enrichment = %+v", got)
 	}
 }
 
-func TestKeyLockTableNoLeakAppendableLifecycle(t *testing.T) {
-	st, err := Open(Options{
-		DataDir:     t.TempDir(),
-		ChunkSize:   MinChunkSize,
-		SyncOnWrite: BoolPtr(false),
-	})
-	if err != nil {
-		t.Fatalf("Open() error = %v", err)
+func TestResolvePutOptions(t *testing.T) {
+	if po := resolvePutOptions(nil); po.newObject {
+		t.Fatalf("resolvePutOptions(nil) = %+v, want newObject=false", po)
 	}
-	defer st.Close()
-
-	ls := st.(*localStore)
-	ctx := context.Background()
-
-	key, err := st.CreateAppendable(ctx)
-	if err != nil {
-		t.Fatalf("CreateAppendable() error = %v", err)
+	if po := resolvePutOptions([]PutOption{nil, nil}); po.newObject {
+		t.Fatalf("resolvePutOptions(nils) = %+v, want newObject=false", po)
 	}
-	if _, err := st.Append(ctx, key, []byte("hello")); err != nil {
-		t.Fatalf("Append() error = %v", err)
-	}
-	if _, err := st.Seal(ctx, key); err != nil {
-		t.Fatalf("Seal() error = %v", err)
-	}
-	if err := st.Delete(ctx, key); err != nil {
-		t.Fatalf("Delete() error = %v", err)
-	}
-
-	if got := ls.keyLocks.len(); got != 0 {
-		t.Fatalf("keyLocks leaked %d entries, want 0", got)
+	if po := resolvePutOptions([]PutOption{nil, WithNewObject(), nil}); !po.newObject {
+		t.Fatalf("resolvePutOptions(WithNewObject) = %+v, want newObject=true", po)
 	}
 }
 
 func TestAppendAndConcurrentReadUnderCacheEviction(t *testing.T) {
 	st, err := Open(Options{
-		DataDir:     t.TempDir(),
-		ChunkSize:   MinChunkSize,
-		SyncOnWrite: BoolPtr(false),
+		DataDir:       t.TempDir(),
+		ChunkSize:     MinChunkSize,
+		MaxObjectSize: 256 << 10,
+		SyncOnWrite:   BoolPtr(false),
 	})
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
@@ -395,11 +775,6 @@ func TestAppendAndConcurrentReadUnderCacheEviction(t *testing.T) {
 
 	ls := st.(*localStore)
 	ctx := context.Background()
-
-	key, err := st.CreateAppendable(ctx)
-	if err != nil {
-		t.Fatalf("CreateAppendable() error = %v", err)
-	}
 
 	const chunks = 48
 	const chunkSize = 2048
@@ -407,6 +782,15 @@ func TestAppendAndConcurrentReadUnderCacheEviction(t *testing.T) {
 	for i := range expected {
 		expected[i] = byte((i*17 + i/131 + 5) & 0xff)
 	}
+
+	firstExt, err := st.Put(ctx, bytes.NewReader(expected[:chunkSize]))
+	if err != nil {
+		t.Fatalf("Put(0) error = %v", err)
+	}
+	if len(firstExt) != 1 || firstExt[0].Offset != 0 || firstExt[0].Length != chunkSize {
+		t.Fatalf("Put(0) = %+v, want single extent [0,%d)", firstExt, chunkSize)
+	}
+	key := firstExt[0].Key
 
 	done := make(chan struct{})
 	var (
@@ -469,19 +853,19 @@ func TestAppendAndConcurrentReadUnderCacheEviction(t *testing.T) {
 		}()
 	}
 
-	var wantOff int64
-	for i := range chunks {
+	wantOff := int64(chunkSize)
+	for i := 1; i < chunks; i++ {
 		part := expected[i*chunkSize : (i+1)*chunkSize]
-		off, err := st.Append(ctx, key, part)
+		exts, err := st.Put(ctx, bytes.NewReader(part))
 		if err != nil {
 			close(done)
 			wg.Wait()
-			t.Fatalf("Append(%d) error = %v", i, err)
+			t.Fatalf("Put(%d) error = %v", i, err)
 		}
-		if off != wantOff {
+		if len(exts) != 1 || exts[0].Key != key || exts[0].Offset != wantOff || exts[0].Length != int64(len(part)) {
 			close(done)
 			wg.Wait()
-			t.Fatalf("Append(%d) off = %d, want %d", i, off, wantOff)
+			t.Fatalf("Put(%d) = %+v, want key=%q off=%d len=%d", i, exts, key, wantOff, len(part))
 		}
 		wantOff += int64(len(part))
 	}
@@ -493,11 +877,16 @@ func TestAppendAndConcurrentReadUnderCacheEviction(t *testing.T) {
 		t.Fatalf("concurrent reader failed: %v", firstErr)
 	}
 
-	meta, err := st.Seal(ctx, key)
-	if err != nil {
-		t.Fatalf("Seal() error = %v", err)
+	if exts, err := st.Put(ctx, bytes.NewReader(nil), WithNewObject()); err != nil || len(exts) != 0 {
+		t.Fatalf("Put(0, WithNewObject) = (%+v, %v), want (nil, nil)", exts, err)
 	}
-	if meta.Size != int64(len(expected)) || !meta.Sealed {
-		t.Fatalf("Seal() = %+v, want size=%d sealed=true", meta, len(expected))
+
+	meta, err := st.Stat(ctx, key)
+	if err != nil {
+		t.Fatalf("Stat() error = %v", err)
+	}
+	wantSHA := testSHA256Hex(expected)
+	if meta.Size != int64(len(expected)) || meta.SHA256 != wantSHA || meta.CacheState != CacheFull || meta.LocalCachedBytes != int64(len(expected)) {
+		t.Fatalf("Stat() = %+v, want size=%d sha=%s FULL", meta, len(expected), wantSHA)
 	}
 }

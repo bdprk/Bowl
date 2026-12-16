@@ -122,6 +122,12 @@ func TestOpenInvalidOptions(t *testing.T) {
 	if _, err := objectstore.Open(objectstore.Options{DataDir: t.TempDir(), ChunkSize: 1024}); !errors.Is(err, objectstore.ErrInvalidInput) {
 		t.Fatalf("Open(small ChunkSize) error = %v, want ErrInvalidInput", err)
 	}
+	if _, err := objectstore.Open(objectstore.Options{DataDir: t.TempDir(), MaxObjectSize: 1024}); !errors.Is(err, objectstore.ErrInvalidInput) {
+		t.Fatalf("Open(small MaxObjectSize) error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := objectstore.Open(objectstore.Options{DataDir: t.TempDir(), WriteBufferSize: 1024}); !errors.Is(err, objectstore.ErrInvalidInput) {
+		t.Fatalf("Open(small WriteBufferSize) error = %v, want ErrInvalidInput", err)
+	}
 }
 
 func TestOpenWithSpecialCharsInDataDir(t *testing.T) {
@@ -130,14 +136,17 @@ func TestOpenWithSpecialCharsInDataDir(t *testing.T) {
 	ctx := context.Background()
 
 	payload := makePattern(4096, 7)
-	key, err := st.Put(ctx, bytes.NewReader(payload))
+	exts, err := st.Put(ctx, bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("Put() error = %v", err)
 	}
+	if len(exts) != 1 || exts[0].Offset != 0 || exts[0].Length != int64(len(payload)) {
+		t.Fatalf("Put() extents = %+v, want single extent [0,%d)", exts, len(payload))
+	}
 	buf := make([]byte, len(payload))
-	n, err := st.ReadAt(ctx, key, buf, 0)
+	n, err := objectstore.ReadExtents(ctx, st, exts, buf, 0)
 	if err != nil || n != len(payload) || !bytes.Equal(buf, payload) {
-		t.Fatalf("ReadAt() = (%d, %v), match=%v", n, err, bytes.Equal(buf, payload))
+		t.Fatalf("ReadExtents() = (%d, %v), match=%v", n, err, bytes.Equal(buf, payload))
 	}
 }
 
@@ -156,11 +165,26 @@ func TestPutVariantsAndZeroRemoteCalls(t *testing.T) {
 		t.Fatalf("Put(nil) error = %v, want ErrInvalidInput", err)
 	}
 
+	t.Run("zero_byte", func(t *testing.T) {
+		exts, err := st.Put(ctx, bytes.NewReader(nil))
+		if err != nil || len(exts) != 0 {
+			t.Fatalf("Put(zero_byte) = (%+v, %v), want (nil, nil)", exts, err)
+		}
+		got := make([]byte, 8)
+		n, err := objectstore.ReadExtents(ctx, st, exts, got, 0)
+		if n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("ReadExtents(empty) = (%d, %v), want (0, io.EOF)", n, err)
+		}
+		n, err = objectstore.ReadExtents(ctx, st, exts, nil, 0)
+		if n != 0 || err != nil {
+			t.Fatalf("ReadExtents(empty, nil dst) = (%d, %v), want (0, nil)", n, err)
+		}
+	})
+
 	cases := []struct {
 		name string
 		data []byte
 	}{
-		{name: "zero_byte", data: []byte{}},
 		{name: "small", data: makePattern(1234, 1)},
 		{name: "exact_one_chunk", data: makePattern(objectstore.MinChunkSize, 2)},
 		{name: "multi_chunk_with_tail", data: makePattern(objectstore.MinChunkSize*3+9876, 3)},
@@ -168,10 +192,14 @@ func TestPutVariantsAndZeroRemoteCalls(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			key, err := st.Put(ctx, bytes.NewReader(tc.data))
+			exts, err := st.Put(ctx, bytes.NewReader(tc.data), objectstore.WithNewObject())
 			if err != nil {
 				t.Fatalf("Put() error = %v", err)
 			}
+			if len(exts) != 1 || exts[0].Offset != 0 || exts[0].Length != int64(len(tc.data)) {
+				t.Fatalf("Put() extents = %+v, want single extent [0,%d)", exts, len(tc.data))
+			}
+			key := exts[0].Key
 			if err := objectstore.ValidateKey(key); err != nil {
 				t.Fatalf("Put() returned invalid key %q: %v", key, err)
 			}
@@ -180,31 +208,31 @@ func TestPutVariantsAndZeroRemoteCalls(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stat() error = %v", err)
 			}
-			wantSHA := sha256Hex(tc.data)
-			if meta.Key != key || meta.Size != int64(len(tc.data)) || meta.SHA256 != wantSHA ||
+			if meta.Key != key || meta.Size != int64(len(tc.data)) ||
 				meta.CacheState != objectstore.CacheFull || meta.LocalCachedBytes != int64(len(tc.data)) {
-				t.Fatalf("Stat() = %+v, want size=%d sha=%s state=FULL", meta, len(tc.data), wantSHA)
+				t.Fatalf("Stat(active) = %+v, want size=%d state=FULL", meta, len(tc.data))
 			}
 
-			if len(tc.data) == 0 {
-				buf := make([]byte, 8)
-				n, err := st.ReadAt(ctx, key, buf, 0)
-				if n != 0 || !errors.Is(err, io.EOF) {
-					t.Fatalf("ReadAt(zero-byte) = (%d, %v), want (0, io.EOF)", n, err)
-				}
-				n, err = st.ReadAt(ctx, key, nil, 0)
-				if n != 0 || err != nil {
-					t.Fatalf("ReadAt(zero-byte, empty dst) = (%d, %v), want (0, nil)", n, err)
-				}
-			} else {
-				got := make([]byte, len(tc.data))
-				n, err := st.ReadAt(ctx, key, got, 0)
-				if err != nil || n != len(tc.data) {
-					t.Fatalf("ReadAt() = (%d, %v), want (%d, nil)", n, err, len(tc.data))
-				}
-				if !bytes.Equal(got, tc.data) {
-					t.Fatal("ReadAt() payload mismatch")
-				}
+			got := make([]byte, len(tc.data))
+			n, err := objectstore.ReadExtents(ctx, st, exts, got, 0)
+			if err != nil || n != len(tc.data) {
+				t.Fatalf("ReadExtents() = (%d, %v), want (%d, nil)", n, err, len(tc.data))
+			}
+			if !bytes.Equal(got, tc.data) {
+				t.Fatal("ReadExtents() payload mismatch")
+			}
+
+			if finExts, err := st.Put(ctx, bytes.NewReader(nil), objectstore.WithNewObject()); err != nil || len(finExts) != 0 {
+				t.Fatalf("Put(0, WithNewObject) = (%+v, %v), want (nil, nil)", finExts, err)
+			}
+			finMeta, err := st.Stat(ctx, key)
+			if err != nil {
+				t.Fatalf("Stat(finalized) error = %v", err)
+			}
+			wantSHA := sha256Hex(tc.data)
+			if finMeta.Size != int64(len(tc.data)) || finMeta.SHA256 != wantSHA ||
+				finMeta.CacheState != objectstore.CacheFull || finMeta.LocalCachedBytes != int64(len(tc.data)) {
+				t.Fatalf("Stat(finalized) = %+v, want size=%d sha=%s state=FULL", finMeta, len(tc.data), wantSHA)
 			}
 		})
 	}
@@ -215,7 +243,7 @@ func TestPutVariantsAndZeroRemoteCalls(t *testing.T) {
 	}
 }
 
-func TestPutCancelledCleansTempFile(t *testing.T) {
+func TestPutCancelledLeavesStoreHealthyAndNoTmpDir(t *testing.T) {
 	dir := t.TempDir()
 	st := openTestStore(t, objectstore.Options{DataDir: dir})
 
@@ -235,12 +263,18 @@ func TestPutCancelledCleansTempFile(t *testing.T) {
 		t.Fatalf("Put(mid-cancelled) error = %v, want context.Canceled", err)
 	}
 
-	tmpEntries, err := os.ReadDir(filepath.Join(dir, "tmp"))
-	if err != nil {
-		t.Fatalf("ReadDir(tmp) error = %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected tmp directory exists: err=%v", err)
 	}
-	if len(tmpEntries) != 0 {
-		t.Fatalf("leftover temp files after cancelled Put: %d", len(tmpEntries))
+
+	payload := makePattern(4096, 10)
+	exts, err := st.Put(context.Background(), bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Put(after cancel) error = %v", err)
+	}
+	got := make([]byte, len(payload))
+	if n, err := objectstore.ReadExtents(context.Background(), st, exts, got, 0); err != nil || n != len(payload) || !bytes.Equal(got, payload) {
+		t.Fatalf("ReadExtents(after cancel) = (%d, %v), match=%v", n, err, bytes.Equal(got, payload))
 	}
 }
 
@@ -768,10 +802,14 @@ func TestPersistenceAcrossRestartAndChunkSizeChange(t *testing.T) {
 	}
 
 	localPayload := makePattern(oldChunkSize*2+777, 61)
-	localKey, err := st1.Put(ctx, bytes.NewReader(localPayload))
+	localExts, err := st1.Put(ctx, bytes.NewReader(localPayload))
 	if err != nil {
 		t.Fatalf("Put() error = %v", err)
 	}
+	if len(localExts) != 1 || localExts[0].Offset != 0 || localExts[0].Length != int64(len(localPayload)) {
+		t.Fatalf("Put() extents = %+v", localExts)
+	}
+	localKey := localExts[0].Key
 
 	partialKey := objectstore.ObjectKey("persisted-partial-obj")
 	partialPayload := makePattern(oldChunkSize*4+3333, 62)
@@ -877,10 +915,14 @@ func TestDeleteSemanticsAndErrorPropagation(t *testing.T) {
 		t.Fatalf("Delete(invalid) error = %v, want ErrInvalidInput", err)
 	}
 
-	localKey, err := st.Put(ctx, bytes.NewReader(makePattern(1024, 70)))
+	localExts, err := st.Put(ctx, bytes.NewReader(makePattern(1024, 70)))
 	if err != nil {
 		t.Fatalf("Put() error = %v", err)
 	}
+	if len(localExts) != 1 {
+		t.Fatalf("Put() extents = %+v", localExts)
+	}
+	localKey := localExts[0].Key
 	remote.ResetStats()
 
 	if err := st.Delete(ctx, localKey); err != nil {
@@ -1093,11 +1135,14 @@ func TestOfflineModeBoundedFDCacheAndPostClose(t *testing.T) {
 	payloads := make([][]byte, count)
 	for i := range count {
 		payloads[i] = makePattern(8192+i*137, byte(80+i))
-		k, err := st.Put(ctx, bytes.NewReader(payloads[i]))
+		exts, err := st.Put(ctx, bytes.NewReader(payloads[i]), objectstore.WithNewObject())
 		if err != nil {
 			t.Fatalf("Put(%d) error = %v", i, err)
 		}
-		keys[i] = k
+		if len(exts) != 1 || exts[0].Offset != 0 || exts[0].Length != int64(len(payloads[i])) {
+			t.Fatalf("Put(%d) extents = %+v", i, exts)
+		}
+		keys[i] = exts[0].Key
 	}
 
 	var wg sync.WaitGroup

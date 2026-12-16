@@ -1862,37 +1862,41 @@ func TestStoreWithOSSBackend(t *testing.T) {
 
 	resetCounters()
 	localPayload := deterministicPayload(int(2*chunkSize + 999))
-	localKey, err := store.Put(ctx, bytes.NewReader(localPayload))
+	localExts, err := store.Put(ctx, bytes.NewReader(localPayload))
 	if err != nil {
 		t.Fatalf("store.Put(local) error = %v", err)
 	}
+	if len(localExts) != 1 || localExts[0].Offset != 0 || localExts[0].Length != int64(len(localPayload)) {
+		t.Fatalf("store.Put(local) extents = %+v, want single extent [0,%d)", localExts, len(localPayload))
+	}
+	localKey := localExts[0].Key
 	parsedUUID, err := uuid.Parse(string(localKey))
 	if err != nil || parsedUUID.Version() != 7 {
 		t.Fatalf("store.Put() key = %q (err=%v, ver=%v), want valid UUIDv7", localKey, err, parsedUUID.Version())
 	}
 
-	createdPayload := deterministicPayload(int(chunkSize + 777))
-	w, err := store.Create(ctx)
+	packedPayload := deterministicPayload(int(chunkSize + 777))
+	packedExts, err := store.Put(ctx, bytes.NewReader(packedPayload))
 	if err != nil {
-		t.Fatalf("store.Create() error = %v", err)
+		t.Fatalf("store.Put(packed) error = %v", err)
 	}
-	if _, err := w.Write(createdPayload[:1000]); err != nil {
-		t.Fatalf("writer.Write(part1) error = %v", err)
+	if len(packedExts) != 1 || packedExts[0].Key != localKey || packedExts[0].Offset != int64(len(localPayload)) || packedExts[0].Length != int64(len(packedPayload)) {
+		t.Fatalf("store.Put(packed) extents = %+v, want packed into %q at offset %d", packedExts, localKey, len(localPayload))
 	}
-	if _, err := w.Write(createdPayload[1000:]); err != nil {
-		t.Fatalf("writer.Write(part2) error = %v", err)
-	}
-	createdKey, err := w.Commit()
+
+	isolatedPayload := deterministicPayload(int(chunkSize + 333))
+	isolatedExts, err := store.Put(ctx, bytes.NewReader(isolatedPayload), objectstore.WithNewObject())
 	if err != nil {
-		t.Fatalf("writer.Commit() error = %v", err)
+		t.Fatalf("store.Put(isolated) error = %v", err)
 	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("writer.Close() after Commit error = %v", err)
+	if len(isolatedExts) != 1 || isolatedExts[0].Key == localKey || isolatedExts[0].Offset != 0 || isolatedExts[0].Length != int64(len(isolatedPayload)) {
+		t.Fatalf("store.Put(isolated) extents = %+v, want fresh object", isolatedExts)
 	}
+	isolatedKey := isolatedExts[0].Key
 
 	h, g, p, d, _ = snapshotCounters()
 	if h != 0 || g != 0 || p != 0 || d != 0 {
-		t.Fatalf("store.Put()/Create() made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
+		t.Fatalf("store.Put() made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
 	}
 
 	localSlice := make([]byte, 1024)
@@ -1900,9 +1904,14 @@ func TestStoreWithOSSBackend(t *testing.T) {
 		t.Fatalf("ReadAt(local) = (%d, %v)", n, err)
 	}
 
-	gotCreated := make([]byte, len(createdPayload))
-	if n, err := store.ReadAt(ctx, createdKey, gotCreated, 0); err != nil || n != len(createdPayload) || !bytes.Equal(gotCreated, createdPayload) {
-		t.Fatalf("ReadAt(created) = (%d, %v)", n, err)
+	gotPacked := make([]byte, len(packedPayload))
+	if n, err := objectstore.ReadExtents(ctx, store, packedExts, gotPacked, 0); err != nil || n != len(packedPayload) || !bytes.Equal(gotPacked, packedPayload) {
+		t.Fatalf("ReadExtents(packed) = (%d, %v)", n, err)
+	}
+
+	gotIsolated := make([]byte, len(isolatedPayload))
+	if n, err := objectstore.ReadExtents(ctx, store, isolatedExts, gotIsolated, 0); err != nil || n != len(isolatedPayload) || !bytes.Equal(gotIsolated, isolatedPayload) {
+		t.Fatalf("ReadExtents(isolated) = (%d, %v)", n, err)
 	}
 
 	h, g, p, d, _ = snapshotCounters()
@@ -1914,8 +1923,8 @@ func TestStoreWithOSSBackend(t *testing.T) {
 	if err := store.Delete(ctx, localKey); err != nil {
 		t.Fatalf("store.Delete(local) error = %v", err)
 	}
-	if err := store.Delete(ctx, createdKey); err != nil {
-		t.Fatalf("store.Delete(created) error = %v", err)
+	if err := store.Delete(ctx, isolatedKey); err != nil {
+		t.Fatalf("store.Delete(isolated) error = %v", err)
 	}
 	h, g, p, d, _ = snapshotCounters()
 	if h != 0 || g != 0 || p != 0 || d != 0 {
@@ -1923,6 +1932,9 @@ func TestStoreWithOSSBackend(t *testing.T) {
 	}
 	if _, err := store.Stat(ctx, localKey); !errors.Is(err, objectstore.ErrNotFound) {
 		t.Fatalf("store.Stat(deleted local) = %v, want ErrNotFound", err)
+	}
+	if _, err := store.Stat(ctx, isolatedKey); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("store.Stat(deleted isolated) = %v, want ErrNotFound", err)
 	}
 
 	resetCounters()

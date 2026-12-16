@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS objects (
 	sha256       TEXT NOT NULL DEFAULT '',
 	etag         TEXT NOT NULL DEFAULT '',
 	has_remote   INTEGER NOT NULL DEFAULT 0,
-	sealed       INTEGER NOT NULL DEFAULT 1,
+	active       INTEGER NOT NULL DEFAULT 0,
 	bitmap       BLOB NOT NULL,
 	cached_bytes INTEGER NOT NULL DEFAULT 0,
 	created_at   INTEGER NOT NULL
@@ -36,7 +36,7 @@ type objectRecord struct {
 	SHA256      string
 	ETag        string
 	HasRemote   bool
-	Sealed      bool
+	Active      bool
 	Bitmap      *chunkBitmap
 	CachedBytes int64
 	CreatedAt   int64
@@ -58,7 +58,6 @@ func (r objectRecord) toObjectMeta() ObjectMeta {
 		SHA256:           r.SHA256,
 		CacheState:       r.Bitmap.CacheState(),
 		LocalCachedBytes: r.Bitmap.CachedBytes(),
-		Sealed:           r.Sealed,
 	}
 }
 
@@ -153,17 +152,18 @@ func initWriteDB(db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, createObjectsTableSQL); err != nil {
 		return fmt.Errorf("objectstore: create objects table: %w", err)
 	}
-	if err := ensureSealedColumn(ctx, db); err != nil {
+	if err := ensureActiveColumn(ctx, db); err != nil {
 		return err
 	}
 	return nil
 }
 
-func ensureSealedColumn(ctx context.Context, db *sql.DB) error {
+func ensureActiveColumn(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, "PRAGMA table_info(objects);")
 	if err != nil {
 		return fmt.Errorf("objectstore: inspect objects schema: %w", err)
 	}
+	hasActive := false
 	hasSealed := false
 	for rows.Next() {
 		var (
@@ -178,6 +178,9 @@ func ensureSealedColumn(ctx context.Context, db *sql.DB) error {
 			_ = rows.Close()
 			return fmt.Errorf("objectstore: scan objects schema: %w", err)
 		}
+		if strings.EqualFold(name, "active") {
+			hasActive = true
+		}
 		if strings.EqualFold(name, "sealed") {
 			hasSealed = true
 		}
@@ -189,9 +192,23 @@ func ensureSealedColumn(ctx context.Context, db *sql.DB) error {
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("objectstore: close objects schema rows: %w", err)
 	}
-	if !hasSealed {
-		if _, err := db.ExecContext(ctx, "ALTER TABLE objects ADD COLUMN sealed INTEGER NOT NULL DEFAULT 1;"); err != nil {
-			return fmt.Errorf("objectstore: add sealed column: %w", err)
+	if !hasActive {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("objectstore: begin active column migration: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE objects ADD COLUMN active INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("objectstore: add active column: %w", err)
+		}
+		if hasSealed {
+			if _, err := tx.ExecContext(ctx, "UPDATE objects SET active = 1 WHERE sealed = 0;"); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("objectstore: migrate sealed column to active: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("objectstore: commit active column migration: %w", err)
 		}
 	}
 	return nil
@@ -254,7 +271,7 @@ func scanObjectRecord(row rowScanner) (objectRecord, error) {
 		sha256Hex   string
 		etag        string
 		hasRemote   int
-		sealed      int
+		active      int
 		rawBitmap   []byte
 		cachedBytes int64
 		createdAt   int64
@@ -266,7 +283,7 @@ func scanObjectRecord(row rowScanner) (objectRecord, error) {
 		&sha256Hex,
 		&etag,
 		&hasRemote,
-		&sealed,
+		&active,
 		&rawBitmap,
 		&cachedBytes,
 		&createdAt,
@@ -289,7 +306,7 @@ func scanObjectRecord(row rowScanner) (objectRecord, error) {
 		SHA256:      sha256Hex,
 		ETag:        etag,
 		HasRemote:   hasRemote != 0,
-		Sealed:      sealed != 0,
+		Active:      active != 0,
 		Bitmap:      bm,
 		CachedBytes: bm.CachedBytes(),
 		CreatedAt:   createdAt,
@@ -297,9 +314,15 @@ func scanObjectRecord(row rowScanner) (objectRecord, error) {
 }
 
 const selectObjectSQL = `
-SELECT key, size, chunk_size, sha256, etag, has_remote, sealed, bitmap, cached_bytes, created_at
+SELECT key, size, chunk_size, sha256, etag, has_remote, active, bitmap, cached_bytes, created_at
 FROM objects
 WHERE key = ?`
+
+const selectActiveObjectsSQL = `
+SELECT key, size, chunk_size, sha256, etag, has_remote, active, bitmap, cached_bytes, created_at
+FROM objects
+WHERE active = 1
+ORDER BY created_at ASC, key ASC`
 
 func (m *metadataStore) Get(ctx context.Context, key ObjectKey) (objectRecord, error) {
 	if ctx == nil {
@@ -307,6 +330,30 @@ func (m *metadataStore) Get(ctx context.Context, key ObjectKey) (objectRecord, e
 	}
 	row := m.readDB.QueryRowContext(ctx, selectObjectSQL, string(key))
 	return scanObjectRecord(row)
+}
+
+func (m *metadataStore) ListActive(ctx context.Context) ([]objectRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := m.readDB.QueryContext(ctx, selectActiveObjectsSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var records []objectRecord
+	for rows.Next() {
+		rec, err := scanObjectRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return records, nil
 }
 
 func (m *metadataStore) PutNew(ctx context.Context, rec objectRecord) error {
@@ -321,15 +368,15 @@ func (m *metadataStore) PutNew(ctx context.Context, rec objectRecord) error {
 	if rec.HasRemote {
 		hasRemote = 1
 	}
-	sealed := 0
-	if rec.Sealed {
-		sealed = 1
+	active := 0
+	if rec.Active {
+		active = 1
 	}
 
 	return m.withWriteTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		_, err := conn.ExecContext(
 			ctx,
-			`INSERT INTO objects (key, size, chunk_size, sha256, etag, has_remote, sealed, bitmap, cached_bytes, created_at)
+			`INSERT INTO objects (key, size, chunk_size, sha256, etag, has_remote, active, bitmap, cached_bytes, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			string(rec.Key),
 			rec.Size,
@@ -337,7 +384,7 @@ func (m *metadataStore) PutNew(ctx context.Context, rec objectRecord) error {
 			rec.SHA256,
 			rec.ETag,
 			hasRemote,
-			sealed,
+			active,
 			rec.Bitmap.Bytes(),
 			rec.Bitmap.CachedBytes(),
 			createdAt,
@@ -358,16 +405,16 @@ func (m *metadataStore) InsertIfAbsent(ctx context.Context, rec objectRecord) (o
 	if rec.HasRemote {
 		hasRemote = 1
 	}
-	sealed := 0
-	if rec.Sealed {
-		sealed = 1
+	active := 0
+	if rec.Active {
+		active = 1
 	}
 
 	var stored objectRecord
 	err := m.withWriteTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		if _, err := conn.ExecContext(
 			ctx,
-			`INSERT OR IGNORE INTO objects (key, size, chunk_size, sha256, etag, has_remote, sealed, bitmap, cached_bytes, created_at)
+			`INSERT OR IGNORE INTO objects (key, size, chunk_size, sha256, etag, has_remote, active, bitmap, cached_bytes, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			string(rec.Key),
 			rec.Size,
@@ -375,7 +422,7 @@ func (m *metadataStore) InsertIfAbsent(ctx context.Context, rec objectRecord) (o
 			rec.SHA256,
 			rec.ETag,
 			hasRemote,
-			sealed,
+			active,
 			rec.Bitmap.Bytes(),
 			rec.Bitmap.CachedBytes(),
 			createdAt,
@@ -394,7 +441,7 @@ func (m *metadataStore) InsertIfAbsent(ctx context.Context, rec objectRecord) (o
 	return stored, nil
 }
 
-func (m *metadataStore) Seal(ctx context.Context, rec objectRecord) error {
+func (m *metadataStore) FinalizeActive(ctx context.Context, rec objectRecord) error {
 	if rec.Bitmap == nil {
 		return fmt.Errorf("%w: record bitmap must not be nil", ErrInvalidInput)
 	}
@@ -406,7 +453,7 @@ func (m *metadataStore) Seal(ctx context.Context, rec objectRecord) error {
 		res, err := conn.ExecContext(
 			ctx,
 			`UPDATE objects
-			 SET size = ?, chunk_size = ?, sha256 = ?, etag = ?, has_remote = ?, sealed = 1, bitmap = ?, cached_bytes = ?
+			 SET size = ?, chunk_size = ?, sha256 = ?, etag = ?, has_remote = ?, active = 0, bitmap = ?, cached_bytes = ?
 			 WHERE key = ?`,
 			rec.Size,
 			rec.ChunkSize,

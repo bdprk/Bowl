@@ -12,11 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-
-	"github.com/google/uuid"
 )
 
-const putStreamBufSize = 32 << 10
+const hashStreamBufSize = 32 << 10
 
 type fdEntry struct {
 	key     ObjectKey
@@ -29,7 +27,6 @@ type fdEntry struct {
 
 type localDataStore struct {
 	dataDir  string
-	tmpDir   string
 	maxFiles int
 
 	mu      sync.Mutex
@@ -44,7 +41,6 @@ func newLocalDataStore(dataDir string, maxOpenFiles int) *localDataStore {
 	}
 	return &localDataStore{
 		dataDir:  dataDir,
-		tmpDir:   filepath.Join(dataDir, "tmp"),
 		maxFiles: maxOpenFiles,
 		entries:  make(map[ObjectKey]*fdEntry),
 		lru:      list.New(),
@@ -64,151 +60,6 @@ func (l *localDataStore) isClosed() bool {
 	closed := l.closed
 	l.mu.Unlock()
 	return closed
-}
-
-type stagedFile struct {
-	store     *localDataStore
-	file      *os.File
-	tmpPath   string
-	hasher    hash.Hash
-	size      int64
-	maxSize   int64
-	closed    bool
-	committed bool
-}
-
-func (l *localDataStore) newStagedFile(maxSize int64) (*stagedFile, error) {
-	if l.isClosed() {
-		return nil, ErrClosed
-	}
-	tmpID, err := uuid.NewV7()
-	if err != nil {
-		return nil, fmt.Errorf("objectstore: generate temp file id: %w", err)
-	}
-	tmpPath := filepath.Join(l.tmpDir, tmpID.String()+".tmp")
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("objectstore: create temp file: %w", err)
-	}
-	return &stagedFile{
-		store:   l,
-		file:    f,
-		tmpPath: tmpPath,
-		hasher:  sha256.New(),
-		maxSize: maxSize,
-	}, nil
-}
-
-func (sf *stagedFile) Write(p []byte) (int, error) {
-	if sf.closed || sf.committed {
-		return 0, ErrClosed
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if sf.maxSize > 0 && int64(len(p)) > sf.maxSize-sf.size {
-		return 0, fmt.Errorf(
-			"%w: write of %d bytes at size %d exceeds max %d",
-			ErrObjectTooLarge,
-			len(p),
-			sf.size,
-			sf.maxSize,
-		)
-	}
-	n, err := sf.file.Write(p)
-	if n > 0 {
-		_, _ = sf.hasher.Write(p[:n])
-		sf.size += int64(n)
-	}
-	if err != nil {
-		return n, fmt.Errorf("objectstore: write temp file: %w", err)
-	}
-	return n, nil
-}
-
-func (sf *stagedFile) Commit(key ObjectKey, syncOnWrite bool) (int64, string, error) {
-	if sf.closed || sf.committed {
-		return 0, "", ErrClosed
-	}
-
-	cleanup := func() {
-		if !sf.closed {
-			sf.closed = true
-			if sf.file != nil {
-				_ = sf.file.Close()
-				sf.file = nil
-			}
-		}
-		if !sf.committed {
-			_ = os.Remove(sf.tmpPath)
-		}
-	}
-
-	finalPath, err := sf.store.objectPath(key)
-	if err != nil {
-		cleanup()
-		return 0, "", err
-	}
-	if syncOnWrite {
-		if err := sf.file.Sync(); err != nil {
-			cleanup()
-			return 0, "", fmt.Errorf("objectstore: sync temp file: %w", err)
-		}
-	}
-
-	sf.closed = true
-	f := sf.file
-	sf.file = nil
-	if err := f.Close(); err != nil {
-		_ = os.Remove(sf.tmpPath)
-		return 0, "", fmt.Errorf("objectstore: close temp file: %w", err)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
-		_ = os.Remove(sf.tmpPath)
-		return 0, "", fmt.Errorf("objectstore: create shard dir: %w", err)
-	}
-	sf.store.evictFD(key)
-	if err := os.Rename(sf.tmpPath, finalPath); err != nil {
-		_ = os.Remove(sf.tmpPath)
-		return 0, "", fmt.Errorf("objectstore: commit object file: %w", err)
-	}
-	sf.committed = true
-	return sf.size, hex.EncodeToString(sf.hasher.Sum(nil)), nil
-}
-
-func (sf *stagedFile) Abort() error {
-	if sf.committed {
-		sf.closed = true
-		return nil
-	}
-	var closeErr error
-	if !sf.closed {
-		sf.closed = true
-		if sf.file != nil {
-			closeErr = sf.file.Close()
-			sf.file = nil
-		}
-	}
-	removeErr := os.Remove(sf.tmpPath)
-	if errors.Is(removeErr, os.ErrNotExist) {
-		removeErr = nil
-	}
-	return errors.Join(closeErr, removeErr)
-}
-
-func writeAll(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		data = data[n:]
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
 }
 
 func (l *localDataStore) acquireFD(key ObjectKey, create bool) (*fdEntry, error) {
@@ -429,7 +280,7 @@ func (l *localDataStore) CreateEmpty(key ObjectKey, syncOnWrite bool) error {
 	return nil
 }
 
-func (l *localDataStore) AppendAt(key ObjectKey, off int64, data []byte) error {
+func (l *localDataStore) AppendAt(key ObjectKey, off int64, data []byte, syncOnWrite bool) error {
 	if off < 0 {
 		return fmt.Errorf("%w: negative offset %d", ErrOutOfRange, off)
 	}
@@ -459,6 +310,25 @@ func (l *localDataStore) AppendAt(key ObjectKey, off int64, data []byte) error {
 			return io.ErrShortWrite
 		}
 	}
+	if syncOnWrite {
+		if err := entry.file.Sync(); err != nil {
+			_ = entry.file.Truncate(off)
+			return fmt.Errorf("objectstore: sync object file: %w", err)
+		}
+	}
+	return nil
+}
+
+func (l *localDataStore) SyncFile(key ObjectKey) error {
+	entry, err := l.acquireFD(key, false)
+	if err != nil {
+		return err
+	}
+	defer l.releaseFD(entry)
+
+	if err := entry.file.Sync(); err != nil {
+		return fmt.Errorf("objectstore: sync object file: %w", err)
+	}
 	return nil
 }
 
@@ -480,9 +350,86 @@ func (l *localDataStore) StatSize(key ObjectKey) (int64, error) {
 	return info.Size(), nil
 }
 
+func hashFilePrefix(ctx context.Context, f *os.File, size int64) (hash.Hash, error) {
+	hasher := sha256.New()
+	if size == 0 {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		return hasher, nil
+	}
+
+	buf := make([]byte, hashStreamBufSize)
+	var off int64
+	for off < size {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		want := size - off
+		if want > int64(len(buf)) {
+			want = int64(len(buf))
+		}
+		n, readErr := f.ReadAt(buf[:want], off)
+		if n > 0 {
+			_, _ = hasher.Write(buf[:n])
+			off += int64(n)
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) && off == size {
+				break
+			}
+			if errors.Is(readErr, io.EOF) {
+				return nil, fmt.Errorf(
+					"%w: local data file shorter than expected size %d (read %d)",
+					ErrIntegrityMismatch,
+					size,
+					off,
+				)
+			}
+			return nil, fmt.Errorf("objectstore: hash object file: %w", readErr)
+		}
+		if n == 0 {
+			return nil, fmt.Errorf(
+				"%w: local data file returned zero bytes at offset %d",
+				ErrIntegrityMismatch,
+				off,
+			)
+		}
+	}
+
+	return hasher, nil
+}
+
+func (l *localDataStore) HashPrefix(ctx context.Context, key ObjectKey, size int64) (hash.Hash, error) {
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative object size %d", ErrInvalidInput, size)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	entry, err := l.acquireFD(key, false)
+	if err != nil {
+		return nil, err
+	}
+	defer l.releaseFD(entry)
+
+	return hashFilePrefix(ctx, entry.file, size)
+}
+
 func (l *localDataStore) SyncAndHash(ctx context.Context, key ObjectKey, size int64, syncOnWrite bool) (string, error) {
 	if size < 0 {
 		return "", fmt.Errorf("%w: negative object size %d", ErrInvalidInput, size)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 	}
 	entry, err := l.acquireFD(key, false)
 	if err != nil {
@@ -496,44 +443,10 @@ func (l *localDataStore) SyncAndHash(ctx context.Context, key ObjectKey, size in
 		}
 	}
 
-	hasher := sha256.New()
-	if size == 0 {
-		return hex.EncodeToString(hasher.Sum(nil)), nil
+	hasher, err := hashFilePrefix(ctx, entry.file, size)
+	if err != nil {
+		return "", err
 	}
-
-	buf := make([]byte, putStreamBufSize)
-	var off int64
-	for off < size {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-		}
-		want := size - off
-		if want > int64(len(buf)) {
-			want = int64(len(buf))
-		}
-		n, readErr := entry.file.ReadAt(buf[:want], off)
-		if n > 0 {
-			_, _ = hasher.Write(buf[:n])
-			off += int64(n)
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) && off == size {
-				break
-			}
-			if errors.Is(readErr, io.EOF) {
-				return "", fmt.Errorf(
-					"%w: local data file shorter than expected size %d (read %d)",
-					ErrIntegrityMismatch,
-					size,
-					off,
-				)
-			}
-			return "", fmt.Errorf("objectstore: hash object file: %w", readErr)
-		}
-	}
-
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
