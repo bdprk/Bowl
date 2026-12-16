@@ -2,11 +2,11 @@ package objectstore
 
 import (
 	"container/list"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -58,98 +58,131 @@ func (l *localDataStore) objectPath(key ObjectKey) (string, error) {
 	return filepath.Join(l.dataDir, rel), nil
 }
 
-func (l *localDataStore) PutStream(
-	ctx context.Context,
-	key ObjectKey,
-	payload io.Reader,
-	syncOnWrite bool,
-) (int64, string, error) {
-	if payload == nil {
-		return 0, "", fmt.Errorf("%w: payload must not be nil", ErrInvalidInput)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, "", err
-	}
-	finalPath, err := l.objectPath(key)
-	if err != nil {
-		return 0, "", err
-	}
+func (l *localDataStore) isClosed() bool {
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	return closed
+}
 
+type stagedFile struct {
+	store     *localDataStore
+	file      *os.File
+	tmpPath   string
+	hasher    hash.Hash
+	size      int64
+	closed    bool
+	committed bool
+}
+
+func (l *localDataStore) newStagedFile() (*stagedFile, error) {
+	if l.isClosed() {
+		return nil, ErrClosed
+	}
 	tmpID, err := uuid.NewV7()
 	if err != nil {
-		return 0, "", fmt.Errorf("objectstore: generate temp file id: %w", err)
+		return nil, fmt.Errorf("objectstore: generate temp file id: %w", err)
 	}
 	tmpPath := filepath.Join(l.tmpDir, tmpID.String()+".tmp")
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return 0, "", fmt.Errorf("objectstore: create temp file: %w", err)
+		return nil, fmt.Errorf("objectstore: create temp file: %w", err)
+	}
+	return &stagedFile{
+		store:   l,
+		file:    f,
+		tmpPath: tmpPath,
+		hasher:  sha256.New(),
+	}, nil
+}
+
+func (sf *stagedFile) Write(p []byte) (int, error) {
+	if sf.closed || sf.committed {
+		return 0, ErrClosed
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := sf.file.Write(p)
+	if n > 0 {
+		_, _ = sf.hasher.Write(p[:n])
+		sf.size += int64(n)
+	}
+	if err != nil {
+		return n, fmt.Errorf("objectstore: write temp file: %w", err)
+	}
+	return n, nil
+}
+
+func (sf *stagedFile) Commit(key ObjectKey, syncOnWrite bool) (int64, string, error) {
+	if sf.closed || sf.committed {
+		return 0, "", ErrClosed
 	}
 
-	fileClosed := false
-	committed := false
-	defer func() {
-		if !fileClosed {
-			_ = f.Close()
-		}
-		if !committed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	hasher := sha256.New()
-	buf := make([]byte, putStreamBufSize)
-	var total int64
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, "", err
-		}
-		n, readErr := payload.Read(buf)
-		if n > 0 {
-			if err := ctx.Err(); err != nil {
-				return 0, "", err
+	cleanup := func() {
+		if !sf.closed {
+			sf.closed = true
+			if sf.file != nil {
+				_ = sf.file.Close()
+				sf.file = nil
 			}
-			chunk := buf[:n]
-			if err := writeAll(f, chunk); err != nil {
-				return 0, "", fmt.Errorf("objectstore: write temp file: %w", err)
-			}
-			_, _ = hasher.Write(chunk)
-			total += int64(n)
 		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return 0, "", readErr
+		if !sf.committed {
+			_ = os.Remove(sf.tmpPath)
 		}
 	}
 
-	if err := ctx.Err(); err != nil {
+	finalPath, err := sf.store.objectPath(key)
+	if err != nil {
+		cleanup()
 		return 0, "", err
 	}
 	if syncOnWrite {
-		if err := f.Sync(); err != nil {
+		if err := sf.file.Sync(); err != nil {
+			cleanup()
 			return 0, "", fmt.Errorf("objectstore: sync temp file: %w", err)
 		}
 	}
-	fileClosed = true
+
+	sf.closed = true
+	f := sf.file
+	sf.file = nil
 	if err := f.Close(); err != nil {
+		_ = os.Remove(sf.tmpPath)
 		return 0, "", fmt.Errorf("objectstore: close temp file: %w", err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
+		_ = os.Remove(sf.tmpPath)
 		return 0, "", fmt.Errorf("objectstore: create shard dir: %w", err)
 	}
-	l.evictFD(key)
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	sf.store.evictFD(key)
+	if err := os.Rename(sf.tmpPath, finalPath); err != nil {
+		_ = os.Remove(sf.tmpPath)
 		return 0, "", fmt.Errorf("objectstore: commit object file: %w", err)
 	}
-	committed = true
+	sf.committed = true
+	return sf.size, hex.EncodeToString(sf.hasher.Sum(nil)), nil
+}
 
-	return total, hex.EncodeToString(hasher.Sum(nil)), nil
+func (sf *stagedFile) Abort() error {
+	if sf.committed {
+		sf.closed = true
+		return nil
+	}
+	var closeErr error
+	if !sf.closed {
+		sf.closed = true
+		if sf.file != nil {
+			closeErr = sf.file.Close()
+			sf.file = nil
+		}
+	}
+	removeErr := os.Remove(sf.tmpPath)
+	if errors.Is(removeErr, os.ErrNotExist) {
+		removeErr = nil
+	}
+	return errors.Join(closeErr, removeErr)
 }
 
 func writeAll(w io.Writer, data []byte) error {

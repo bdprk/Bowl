@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,7 +15,7 @@ import (
 
 var (
 	_ Store  = (*localStore)(nil)
-	_ Object = (*storeObject)(nil)
+	_ Writer = (*storeWriter)(nil)
 )
 
 type chunkFlightKey struct {
@@ -262,69 +261,58 @@ func (s *localStore) Put(ctx context.Context, payload io.Reader) (ObjectKey, err
 		return "", err
 	}
 
-	key, err := GenerateObjectKey()
+	w, err := s.Create(ctx)
 	if err != nil {
 		return "", err
 	}
+	defer func() {
+		_ = w.Close()
+	}()
 
-	kl, err := s.checkOpenAndAcquireKeyLock(key)
-	if err != nil {
-		return "", err
-	}
-	defer s.keyLocks.release(key, kl)
-
-	kl.rw.Lock()
-	defer kl.rw.Unlock()
-
-	if s.isClosed() {
-		return "", ErrClosed
-	}
-
-	size, sha256Hex, err := s.local.PutStream(ctx, key, payload, *s.opts.SyncOnWrite)
-	if err != nil {
-		return "", err
-	}
-
-	bm, err := newFullChunkBitmap(size, s.opts.ChunkSize)
-	if err != nil {
-		_ = s.local.Remove(key)
-		return "", err
-	}
-
-	rec := objectRecord{
-		Key:         key,
-		Size:        size,
-		ChunkSize:   s.opts.ChunkSize,
-		SHA256:      sha256Hex,
-		ETag:        "",
-		HasRemote:   false,
-		Bitmap:      bm,
-		CachedBytes: size,
-		CreatedAt:   time.Now().UnixNano(),
+	buf := make([]byte, putStreamBufSize)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, readErr := payload.Read(buf)
+		if n > 0 {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if err := writeAll(w, buf[:n]); err != nil {
+				return "", err
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", readErr
+		}
 	}
 
-	if err := s.meta.PutNew(ctx, rec); err != nil {
-		_ = s.local.Remove(key)
-		return "", err
-	}
-
-	s.cache.put(rec)
-	return key, nil
+	return w.Commit()
 }
 
-func (s *localStore) Open(ctx context.Context, key ObjectKey) (Object, error) {
+func (s *localStore) Create(ctx context.Context) (Writer, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	meta, err := s.Stat(ctx, key)
+	if s.isClosed() {
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	sf, err := s.local.newStagedFile()
 	if err != nil {
 		return nil, err
 	}
-	return &storeObject{
-		store: s,
-		ctx:   ctx,
-		key:   key,
-		size:  meta.Size,
+	return &storeWriter{
+		store:  s,
+		ctx:    ctx,
+		staged: sf,
 	}, nil
 }
 
@@ -801,89 +789,124 @@ func readExactChunk(ctx context.Context, rc io.ReadCloser, expectedLen int64) ([
 	return buf[:expectedLen], nil
 }
 
-type storeObject struct {
-	store  *localStore
-	ctx    context.Context
-	key    ObjectKey
-	size   int64
-	mu     sync.Mutex
-	offset int64
-	closed atomic.Bool
+type storeWriter struct {
+	store     *localStore
+	ctx       context.Context
+	mu        sync.Mutex
+	staged    *stagedFile
+	committed bool
+	closed    bool
 }
 
-func (o *storeObject) Stat() (ObjectMeta, error) {
-	if o.closed.Load() {
-		return ObjectMeta{}, ErrClosed
-	}
-	return o.store.Stat(o.ctx, o.key)
-}
-
-func (o *storeObject) Read(p []byte) (int, error) {
-	if o.closed.Load() {
+func (w *storeWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.committed || w.store.isClosed() {
 		return 0, ErrClosed
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.closed.Load() {
-		return 0, ErrClosed
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
 	}
-	n, err := o.store.ReadAt(o.ctx, o.key, p, o.offset)
-	if n > 0 {
-		o.offset += int64(n)
+	if len(p) == 0 {
+		return 0, nil
 	}
-	return n, err
+	return w.staged.Write(p)
 }
 
-func (o *storeObject) ReadAt(p []byte, off int64) (int, error) {
-	if o.closed.Load() {
-		return 0, ErrClosed
+func (w *storeWriter) Commit() (ObjectKey, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.committed {
+		return "", ErrClosed
 	}
-	return o.store.ReadAt(o.ctx, o.key, p, off)
+
+	abort := func() {
+		w.closed = true
+		if w.staged != nil {
+			_ = w.staged.Abort()
+		}
+	}
+
+	if w.store.isClosed() {
+		abort()
+		return "", ErrClosed
+	}
+	if err := w.ctx.Err(); err != nil {
+		abort()
+		return "", err
+	}
+
+	key, err := GenerateObjectKey()
+	if err != nil {
+		abort()
+		return "", err
+	}
+
+	kl, err := w.store.checkOpenAndAcquireKeyLock(key)
+	if err != nil {
+		abort()
+		return "", err
+	}
+	defer w.store.keyLocks.release(key, kl)
+
+	kl.rw.Lock()
+	defer kl.rw.Unlock()
+
+	if w.store.isClosed() {
+		abort()
+		return "", ErrClosed
+	}
+	if err := w.ctx.Err(); err != nil {
+		abort()
+		return "", err
+	}
+
+	size, sha256Hex, err := w.staged.Commit(key, *w.store.opts.SyncOnWrite)
+	if err != nil {
+		w.closed = true
+		return "", err
+	}
+
+	bm, err := newFullChunkBitmap(size, w.store.opts.ChunkSize)
+	if err != nil {
+		_ = w.store.local.Remove(key)
+		w.closed = true
+		return "", err
+	}
+
+	rec := objectRecord{
+		Key:         key,
+		Size:        size,
+		ChunkSize:   w.store.opts.ChunkSize,
+		SHA256:      sha256Hex,
+		ETag:        "",
+		HasRemote:   false,
+		Bitmap:      bm,
+		CachedBytes: size,
+		CreatedAt:   time.Now().UnixNano(),
+	}
+
+	if err := w.store.meta.PutNew(w.ctx, rec); err != nil {
+		_ = w.store.local.Remove(key)
+		w.closed = true
+		return "", err
+	}
+
+	w.store.cache.put(rec)
+	w.committed = true
+	w.closed = true
+	return key, nil
 }
 
-func (o *storeObject) Seek(offset int64, whence int) (int64, error) {
-	if o.closed.Load() || o.store.isClosed() {
-		return 0, ErrClosed
+func (w *storeWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.closed.Load() || o.store.isClosed() {
-		return 0, ErrClosed
+	w.closed = true
+	if w.staged == nil {
+		return nil
 	}
-
-	var (
-		target int64
-		ok     bool
-	)
-	switch whence {
-	case io.SeekStart:
-		target = offset
-		ok = true
-	case io.SeekCurrent:
-		target, ok = addInt64Checked(o.offset, offset)
-	case io.SeekEnd:
-		target, ok = addInt64Checked(o.size, offset)
-	default:
-		return 0, fmt.Errorf("%w: invalid seek whence %d", ErrInvalidInput, whence)
-	}
-	if !ok || target < 0 {
-		return 0, fmt.Errorf("%w: seek offset out of range", ErrOutOfRange)
-	}
-	o.offset = target
-	return target, nil
-}
-
-func (o *storeObject) Close() error {
-	o.closed.Store(true)
-	return nil
-}
-
-func addInt64Checked(base, delta int64) (int64, bool) {
-	if delta > 0 && base > math.MaxInt64-delta {
-		return 0, false
-	}
-	if delta < 0 && base < math.MinInt64-delta {
-		return 0, false
-	}
-	return base + delta, true
+	return w.staged.Abort()
 }

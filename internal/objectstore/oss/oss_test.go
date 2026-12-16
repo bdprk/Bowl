@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -1778,30 +1777,24 @@ func TestStoreWithOSSBackend(t *testing.T) {
 
 	resetCounters()
 
-	obj, err := store.Open(ctx, remoteObjKey)
+	meta, err := store.Stat(ctx, remoteObjKey)
 	if err != nil {
-		t.Fatalf("store.Open(remote) error = %v", err)
+		t.Fatalf("store.Stat(remote) error = %v", err)
 	}
-	defer obj.Close()
 
 	h, g, p, d, _ := snapshotCounters()
 	if h != 1 || g != 0 || p != 0 || d != 0 {
-		t.Fatalf("Open(remote) HTTP counts = (HEAD=%d GET=%d PUT=%d DEL=%d), want (1,0,0,0)", h, g, p, d)
-	}
-
-	meta, err := obj.Stat()
-	if err != nil {
-		t.Fatalf("obj.Stat() error = %v", err)
+		t.Fatalf("Stat(remote) HTTP counts = (HEAD=%d GET=%d PUT=%d DEL=%d), want (1,0,0,0)", h, g, p, d)
 	}
 	if meta.Size != int64(len(remotePayload)) || meta.SHA256 != remoteDigest || meta.CacheState != objectstore.CacheNone || meta.LocalCachedBytes != 0 {
-		t.Fatalf("initial obj.Stat() = %+v", meta)
+		t.Fatalf("initial store.Stat() = %+v", meta)
 	}
 
 	chunk3Off := 3*chunkSize + 100
 	chunk3Buf := make([]byte, 4096)
-	n, err := obj.ReadAt(chunk3Buf, chunk3Off)
+	n, err := store.ReadAt(ctx, remoteObjKey, chunk3Buf, chunk3Off)
 	if err != nil || n != len(chunk3Buf) || !bytes.Equal(chunk3Buf, remotePayload[chunk3Off:chunk3Off+int64(len(chunk3Buf))]) {
-		t.Fatalf("obj.ReadAt(chunk3) = (%d, %v), match=%v", n, err, bytes.Equal(chunk3Buf, remotePayload[chunk3Off:chunk3Off+int64(len(chunk3Buf))]))
+		t.Fatalf("store.ReadAt(chunk3) = (%d, %v), match=%v", n, err, bytes.Equal(chunk3Buf, remotePayload[chunk3Off:chunk3Off+int64(len(chunk3Buf))]))
 	}
 
 	h, g, _, _, ranges := snapshotCounters()
@@ -1810,32 +1803,17 @@ func TestStoreWithOSSBackend(t *testing.T) {
 		t.Fatalf("after chunk3 read: HEAD=%d GET=%d ranges=%v, want HEAD=1 GET=1 ranges=[%s]", h, g, ranges, wantChunk3Range)
 	}
 
-	meta, err = obj.Stat()
+	meta, err = store.Stat(ctx, remoteObjKey)
 	if err != nil {
-		t.Fatalf("obj.Stat() after chunk3 error = %v", err)
+		t.Fatalf("store.Stat() after chunk3 error = %v", err)
 	}
 	if meta.CacheState != objectstore.CachePartial || meta.LocalCachedBytes != chunkSize {
-		t.Fatalf("obj.Stat() after chunk3 = %+v, want PARTIAL/%d", meta, chunkSize)
+		t.Fatalf("store.Stat() after chunk3 = %+v, want PARTIAL/%d", meta, chunkSize)
 	}
 
-	if pos, err := obj.Seek(chunk3Off, io.SeekStart); err != nil || pos != chunk3Off {
-		t.Fatalf("obj.Seek(chunk3Off) = (%d, %v)", pos, err)
-	}
-	seekReadBuf := make([]byte, 4096)
-	if _, err := io.ReadFull(obj, seekReadBuf); err != nil || !bytes.Equal(seekReadBuf, chunk3Buf) {
-		t.Fatalf("second read via Seek+Read mismatch: err=%v", err)
-	}
-
-	fsys := objectstore.AsFS(ctx, store)
-	fsFile, err := fsys.Open(string(remoteObjKey))
-	if err != nil {
-		t.Fatalf("AsFS.Open() error = %v", err)
-	}
-	defer fsFile.Close()
-
-	fsChunk3 := make([]byte, 4096)
-	if _, err := fsFile.(io.ReaderAt).ReadAt(fsChunk3, chunk3Off); err != nil || !bytes.Equal(fsChunk3, chunk3Buf) {
-		t.Fatalf("second read via AsFS.ReadAt mismatch: err=%v", err)
+	rereadChunk3 := make([]byte, 4096)
+	if n, err := store.ReadAt(ctx, remoteObjKey, rereadChunk3, chunk3Off); err != nil || n != len(rereadChunk3) || !bytes.Equal(rereadChunk3, chunk3Buf) {
+		t.Fatalf("second read of chunk3 mismatch: n=%d err=%v", n, err)
 	}
 
 	h, g, _, _, _ = snapshotCounters()
@@ -1844,13 +1822,13 @@ func TestStoreWithOSSBackend(t *testing.T) {
 	}
 
 	chunk0Buf := make([]byte, 512)
-	if _, err := fsFile.(io.ReaderAt).ReadAt(chunk0Buf, 0); err != nil || !bytes.Equal(chunk0Buf, remotePayload[:512]) {
-		t.Fatalf("AsFS.ReadAt(chunk0) error = %v", err)
+	if n, err := store.ReadAt(ctx, remoteObjKey, chunk0Buf, 0); err != nil || n != len(chunk0Buf) || !bytes.Equal(chunk0Buf, remotePayload[:512]) {
+		t.Fatalf("ReadAt(chunk0) = (%d, %v)", n, err)
 	}
 	chunk4Off := int64(len(remotePayload) - 512)
 	chunk4Buf := make([]byte, 512)
-	if _, err := fsFile.(io.ReaderAt).ReadAt(chunk4Buf, chunk4Off); err != nil || !bytes.Equal(chunk4Buf, remotePayload[chunk4Off:]) {
-		t.Fatalf("AsFS.ReadAt(chunk4) error = %v", err)
+	if n, err := store.ReadAt(ctx, remoteObjKey, chunk4Buf, chunk4Off); err != nil || n != len(chunk4Buf) || !bytes.Equal(chunk4Buf, remotePayload[chunk4Off:]) {
+		t.Fatalf("ReadAt(chunk4) = (%d, %v)", n, err)
 	}
 
 	_, g, _, _, ranges = snapshotCounters()
@@ -1863,18 +1841,18 @@ func TestStoreWithOSSBackend(t *testing.T) {
 		t.Fatalf("unexpected fetched ranges = %v, want [%s %s %s]", ranges, wantChunk3Range, wantChunk0Range, wantChunk4Range)
 	}
 
-	fullRead, err := fs.ReadFile(fsys, string(remoteObjKey))
-	if err != nil || !bytes.Equal(fullRead, remotePayload) {
-		t.Fatalf("fs.ReadFile(remote) len=%d err=%v, want len=%d", len(fullRead), err, len(remotePayload))
+	fullRead := make([]byte, len(remotePayload))
+	if n, err := store.ReadAt(ctx, remoteObjKey, fullRead, 0); err != nil || n != len(remotePayload) || !bytes.Equal(fullRead, remotePayload) {
+		t.Fatalf("full ReadAt(remote) n=%d err=%v, want len=%d", n, err, len(remotePayload))
 	}
 	_, g, _, _, _ = snapshotCounters()
 	if g != 5 {
 		t.Fatalf("full read total GET count = %d, want 5 (1 per chunk)", g)
 	}
 
-	fullRead2, err := fs.ReadFile(fsys, string(remoteObjKey))
-	if err != nil || !bytes.Equal(fullRead2, remotePayload) {
-		t.Fatalf("second fs.ReadFile(remote) len=%d err=%v", len(fullRead2), err)
+	fullRead2 := make([]byte, len(remotePayload))
+	if n, err := store.ReadAt(ctx, remoteObjKey, fullRead2, 0); err != nil || n != len(remotePayload) || !bytes.Equal(fullRead2, remotePayload) {
+		t.Fatalf("second full ReadAt(remote) n=%d err=%v", n, err)
 	}
 	_, g, _, _, _ = snapshotCounters()
 	if g != 5 {
@@ -1892,19 +1870,28 @@ func TestStoreWithOSSBackend(t *testing.T) {
 		t.Fatalf("store.Put() key = %q (err=%v, ver=%v), want valid UUIDv7", localKey, err, parsedUUID.Version())
 	}
 
-	h, g, p, d, _ = snapshotCounters()
-	if h != 0 || g != 0 || p != 0 || d != 0 {
-		t.Fatalf("store.Put() made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
+	createdPayload := deterministicPayload(int(chunkSize + 777))
+	w, err := store.Create(ctx)
+	if err != nil {
+		t.Fatalf("store.Create() error = %v", err)
+	}
+	if _, err := w.Write(createdPayload[:1000]); err != nil {
+		t.Fatalf("writer.Write(part1) error = %v", err)
+	}
+	if _, err := w.Write(createdPayload[1000:]); err != nil {
+		t.Fatalf("writer.Write(part2) error = %v", err)
+	}
+	createdKey, err := w.Commit()
+	if err != nil {
+		t.Fatalf("writer.Commit() error = %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("writer.Close() after Commit error = %v", err)
 	}
 
-	localObj, err := store.Open(ctx, localKey)
-	if err != nil {
-		t.Fatalf("store.Open(local) error = %v", err)
-	}
-	gotLocalOpen, err := io.ReadAll(localObj)
-	_ = localObj.Close()
-	if err != nil || !bytes.Equal(gotLocalOpen, localPayload) {
-		t.Fatalf("Open+ReadAll(local) len=%d err=%v", len(gotLocalOpen), err)
+	h, g, p, d, _ = snapshotCounters()
+	if h != 0 || g != 0 || p != 0 || d != 0 {
+		t.Fatalf("store.Put()/Create() made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
 	}
 
 	localSlice := make([]byte, 1024)
@@ -1912,19 +1899,22 @@ func TestStoreWithOSSBackend(t *testing.T) {
 		t.Fatalf("ReadAt(local) = (%d, %v)", n, err)
 	}
 
-	gotLocalFS, err := fs.ReadFile(fsys, string(localKey))
-	if err != nil || !bytes.Equal(gotLocalFS, localPayload) {
-		t.Fatalf("AsFS.ReadFile(local) len=%d err=%v", len(gotLocalFS), err)
+	gotCreated := make([]byte, len(createdPayload))
+	if n, err := store.ReadAt(ctx, createdKey, gotCreated, 0); err != nil || n != len(createdPayload) || !bytes.Equal(gotCreated, createdPayload) {
+		t.Fatalf("ReadAt(created) = (%d, %v)", n, err)
 	}
 
 	h, g, p, d, _ = snapshotCounters()
 	if h != 0 || g != 0 || p != 0 || d != 0 {
-		t.Fatalf("reading local object made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
+		t.Fatalf("reading local objects made remote HTTP calls: (HEAD=%d GET=%d PUT=%d DEL=%d)", h, g, p, d)
 	}
 
 	resetCounters()
 	if err := store.Delete(ctx, localKey); err != nil {
 		t.Fatalf("store.Delete(local) error = %v", err)
+	}
+	if err := store.Delete(ctx, createdKey); err != nil {
+		t.Fatalf("store.Delete(created) error = %v", err)
 	}
 	h, g, p, d, _ = snapshotCounters()
 	if h != 0 || g != 0 || p != 0 || d != 0 {
