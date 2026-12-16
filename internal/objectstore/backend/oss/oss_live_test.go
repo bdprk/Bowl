@@ -11,7 +11,8 @@ import (
 	"time"
 
 	"github.com/starsrc/bowl/internal/objectstore"
-	"github.com/starsrc/bowl/internal/objectstore/oss"
+	"github.com/starsrc/bowl/internal/objectstore/backend"
+	"github.com/starsrc/bowl/internal/objectstore/backend/oss"
 )
 
 func TestLiveOSS(t *testing.T) {
@@ -72,7 +73,7 @@ func TestLiveOSS(t *testing.T) {
 	smallPayload := deterministicPayload(64 << 10)
 	smallSHA := sha256Hex(smallPayload)
 	if err := b.Put(ctx, smallRemoteKey, bytes.NewReader(smallPayload), int64(len(smallPayload)), map[string]string{
-		objectstore.RemoteMetaSHA256Key: smallSHA,
+		backend.MetaSHA256Key: smallSHA,
 	}); err != nil {
 		t.Fatalf("Put(small) error = %v", err)
 	}
@@ -101,14 +102,14 @@ func TestLiveOSS(t *testing.T) {
 	if err := b.Delete(ctx, smallRemoteKey); err != nil {
 		t.Fatalf("Delete(small) error = %v", err)
 	}
-	if _, err := b.Head(ctx, smallRemoteKey); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.Head(ctx, smallRemoteKey); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("Head(small after delete) error = %v, want ErrNotFound", err)
 	}
 
 	largePayload := deterministicPayload(int(oss.MinPartSize) + (1 << 20) + 12345)
 	largeSHA := sha256Hex(largePayload)
 	if err := b.Put(ctx, largeRemoteKey, bytes.NewReader(largePayload), int64(len(largePayload)), map[string]string{
-		objectstore.RemoteMetaSHA256Key: largeSHA,
+		backend.MetaSHA256Key: largeSHA,
 	}); err != nil {
 		t.Fatalf("Put(large multipart) error = %v", err)
 	}
@@ -168,7 +169,7 @@ func TestLiveOSS(t *testing.T) {
 	if err := b.Delete(ctx, largeRemoteKey); err != nil {
 		t.Fatalf("Delete(large) error = %v", err)
 	}
-	if _, err := b.Head(ctx, largeRemoteKey); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.Head(ctx, largeRemoteKey); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("Head(large after delete) error = %v, want ErrNotFound", err)
 	}
 }

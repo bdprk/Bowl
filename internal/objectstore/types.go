@@ -20,14 +20,6 @@ type ObjectMeta struct {
 	LocalCachedBytes int64
 }
 
-type RemoteMeta struct {
-	Size   int64
-	ETag   string
-	SHA256 string
-}
-
-const RemoteMetaSHA256Key = "bowl-sha256"
-
 var (
 	ErrNotFound          = errors.New("objectstore: object not found")
 	ErrInvalidInput      = errors.New("objectstore: invalid input")

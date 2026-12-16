@@ -19,10 +19,3 @@ type Store interface {
 	Delete(ctx context.Context, key ObjectKey) error
 	io.Closer
 }
-
-type RemoteBackend interface {
-	Head(ctx context.Context, key string) (RemoteMeta, error)
-	GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
-	Put(ctx context.Context, key string, r io.Reader, size int64, meta map[string]string) error
-	Delete(ctx context.Context, key string) error
-}

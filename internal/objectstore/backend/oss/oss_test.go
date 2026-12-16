@@ -23,7 +23,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/starsrc/bowl/internal/objectstore"
-	"github.com/starsrc/bowl/internal/objectstore/oss"
+	"github.com/starsrc/bowl/internal/objectstore/backend"
+	"github.com/starsrc/bowl/internal/objectstore/backend/oss"
 )
 
 type fakeS3Object struct {
@@ -731,10 +732,10 @@ func TestConfigValidationAndNormalization(t *testing.T) {
 
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.cfg.Validate(); !errors.Is(err, objectstore.ErrInvalidInput) {
+			if err := tc.cfg.Validate(); !errors.Is(err, backend.ErrInvalidInput) {
 				t.Fatalf("Validate() error = %v, want ErrInvalidInput", err)
 			}
-			if _, err := oss.New(tc.cfg); !errors.Is(err, objectstore.ErrInvalidInput) {
+			if _, err := oss.New(tc.cfg); !errors.Is(err, backend.ErrInvalidInput) {
 				t.Fatalf("New() error = %v, want ErrInvalidInput", err)
 			}
 		})
@@ -793,7 +794,7 @@ func TestVirtualHostedAndPathStyleRouting(t *testing.T) {
 
 		payload := []byte("virtual-hosted-payload")
 		if err := b.Put(ctx, "objects/aa/bb/vh-key", bytes.NewReader(payload), int64(len(payload)), map[string]string{
-			objectstore.RemoteMetaSHA256Key: sha256Hex(payload),
+			backend.MetaSHA256Key: sha256Hex(payload),
 		}); err != nil {
 			t.Fatalf("Put() error = %v", err)
 		}
@@ -931,7 +932,7 @@ func TestHeadAndMetadata(t *testing.T) {
 	payload := []byte("metadata-test-payload")
 	wantSHA := sha256Hex(payload)
 	if err := b.Put(ctx, "objects/11/22/meta-key", bytes.NewReader(payload), int64(len(payload)), map[string]string{
-		objectstore.RemoteMetaSHA256Key: wantSHA,
+		backend.MetaSHA256Key: wantSHA,
 	}); err != nil {
 		t.Fatalf("Put() error = %v", err)
 	}
@@ -950,12 +951,12 @@ func TestHeadAndMetadata(t *testing.T) {
 		t.Fatalf("meta.SHA256 = %q, want %q", meta.SHA256, wantSHA)
 	}
 
-	if _, err := b.Head(ctx, "objects/11/22/missing"); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.Head(ctx, "objects/11/22/missing"); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("Head(missing) error = %v, want ErrNotFound", err)
 	}
 
 	for _, badKey := range []string{"", "   ", "/", "///", "bad\nkey", "bad\x00key"} {
-		if _, err := b.Head(ctx, badKey); !errors.Is(err, objectstore.ErrInvalidInput) {
+		if _, err := b.Head(ctx, badKey); !errors.Is(err, backend.ErrInvalidInput) {
 			t.Fatalf("Head(%q) error = %v, want ErrInvalidInput", badKey, err)
 		}
 	}
@@ -970,7 +971,7 @@ func TestHeadAndMetadata(t *testing.T) {
 	}
 	srv.mu.Unlock()
 
-	if _, err := b.GetRange(ctx, "nosuchbucket", 0, 1); !errors.Is(err, objectstore.ErrRemoteUnavailable) {
+	if _, err := b.GetRange(ctx, "nosuchbucket", 0, 1); !errors.Is(err, backend.ErrUnavailable) {
 		t.Fatalf("GetRange(NoSuchBucket) error = %v, want ErrRemoteUnavailable", err)
 	}
 }
@@ -1024,13 +1025,13 @@ func TestGetRange(t *testing.T) {
 		t.Fatalf("GetRange(clamped tail) got %d bytes, want %d", len(tail), len(payload[900:]))
 	}
 
-	if _, err := b.GetRange(ctx, "missing", 0, 10); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.GetRange(ctx, "missing", 0, 10); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("GetRange(missing) error = %v, want ErrNotFound", err)
 	}
-	if _, err := b.GetRange(ctx, "obj", 1024, 10); !errors.Is(err, objectstore.ErrOutOfRange) {
+	if _, err := b.GetRange(ctx, "obj", 1024, 10); !errors.Is(err, backend.ErrOutOfRange) {
 		t.Fatalf("GetRange(offset==size) error = %v, want ErrOutOfRange", err)
 	}
-	if _, err := b.GetRange(ctx, "empty", 0, 1); !errors.Is(err, objectstore.ErrOutOfRange) {
+	if _, err := b.GetRange(ctx, "empty", 0, 1); !errors.Is(err, backend.ErrOutOfRange) {
 		t.Fatalf("GetRange(empty, 0, 1) error = %v, want ErrOutOfRange", err)
 	}
 
@@ -1047,7 +1048,7 @@ func TestGetRange(t *testing.T) {
 		{"obj", 2, math.MaxInt64},
 	}
 	for _, tc := range invalidRanges {
-		if _, err := b.GetRange(ctx, tc.key, tc.offset, tc.length); !errors.Is(err, objectstore.ErrInvalidInput) {
+		if _, err := b.GetRange(ctx, tc.key, tc.offset, tc.length); !errors.Is(err, backend.ErrInvalidInput) {
 			t.Fatalf("GetRange(%q, %d, %d) error = %v, want ErrInvalidInput", tc.key, tc.offset, tc.length, err)
 		}
 	}
@@ -1072,15 +1073,15 @@ func TestPutSingleAndSizeValidation(t *testing.T) {
 		t.Fatalf("oss.New() error = %v", err)
 	}
 
-	if err := b.Put(ctx, "nil-reader", nil, 0, nil); !errors.Is(err, objectstore.ErrInvalidInput) {
+	if err := b.Put(ctx, "nil-reader", nil, 0, nil); !errors.Is(err, backend.ErrInvalidInput) {
 		t.Fatalf("Put(nil) error = %v, want ErrInvalidInput", err)
 	}
-	if err := b.Put(ctx, "   ", strings.NewReader("a"), 1, nil); !errors.Is(err, objectstore.ErrInvalidInput) {
+	if err := b.Put(ctx, "   ", strings.NewReader("a"), 1, nil); !errors.Is(err, backend.ErrInvalidInput) {
 		t.Fatalf("Put(blank key) error = %v, want ErrInvalidInput", err)
 	}
 
 	if err := b.Put(ctx, "zero", bytes.NewReader(nil), 0, map[string]string{
-		objectstore.RemoteMetaSHA256Key: sha256Hex(nil),
+		backend.MetaSHA256Key: sha256Hex(nil),
 	}); err != nil {
 		t.Fatalf("Put(0-byte) error = %v", err)
 	}
@@ -1092,19 +1093,19 @@ func TestPutSingleAndSizeValidation(t *testing.T) {
 		t.Fatalf("Head(zero) meta = %+v", meta)
 	}
 
-	if err := b.Put(ctx, "zero-extra", strings.NewReader("x"), 0, nil); !errors.Is(err, objectstore.ErrInvalidInput) {
+	if err := b.Put(ctx, "zero-extra", strings.NewReader("x"), 0, nil); !errors.Is(err, backend.ErrInvalidInput) {
 		t.Fatalf("Put(zero-extra) error = %v, want ErrInvalidInput", err)
 	}
-	if err := b.Put(ctx, "short", strings.NewReader("abc"), 5, nil); !errors.Is(err, objectstore.ErrInvalidInput) {
+	if err := b.Put(ctx, "short", strings.NewReader("abc"), 5, nil); !errors.Is(err, backend.ErrInvalidInput) {
 		t.Fatalf("Put(short) error = %v, want ErrInvalidInput", err)
 	}
-	if err := b.Put(ctx, "long", strings.NewReader("abcdef"), 5, nil); !errors.Is(err, objectstore.ErrInvalidInput) {
+	if err := b.Put(ctx, "long", strings.NewReader("abcdef"), 5, nil); !errors.Is(err, backend.ErrInvalidInput) {
 		t.Fatalf("Put(long) error = %v, want ErrInvalidInput", err)
 	}
 
 	smallUnknown := deterministicPayload(128 << 10)
 	if err := b.Put(ctx, "unknown-small", bytes.NewReader(smallUnknown), -1, map[string]string{
-		objectstore.RemoteMetaSHA256Key: sha256Hex(smallUnknown),
+		backend.MetaSHA256Key: sha256Hex(smallUnknown),
 	}); err != nil {
 		t.Fatalf("Put(unknown-small) error = %v", err)
 	}
@@ -1184,7 +1185,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		wantSHA := sha256Hex(payload)
 
 		if err := b.Put(ctx, "mp-known", bytes.NewReader(payload), int64(len(payload)), map[string]string{
-			objectstore.RemoteMetaSHA256Key: wantSHA,
+			backend.MetaSHA256Key: wantSHA,
 		}); err != nil {
 			t.Fatalf("Put(mp-known) error = %v", err)
 		}
@@ -1255,7 +1256,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		wantSHA := sha256Hex(payload)
 
 		if err := b.Put(ctx, "mp-unknown", bytes.NewReader(payload), -1, map[string]string{
-			objectstore.RemoteMetaSHA256Key: wantSHA,
+			backend.MetaSHA256Key: wantSHA,
 		}); err != nil {
 			t.Fatalf("Put(mp-unknown) error = %v", err)
 		}
@@ -1289,7 +1290,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		payload := deterministicPayload(int(oss.MinPartSize) + 100)
 		declared := int64(2*oss.MinPartSize + 100)
 		err := b.Put(ctx, "mp-short", bytes.NewReader(payload), declared, nil)
-		if !errors.Is(err, objectstore.ErrInvalidInput) {
+		if !errors.Is(err, backend.ErrInvalidInput) {
 			t.Fatalf("Put(mp-short) error = %v, want ErrInvalidInput", err)
 		}
 
@@ -1299,7 +1300,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		if afterAbort != beforeAbort+1 {
 			t.Fatalf("abortCount delta = %d, want 1", afterAbort-beforeAbort)
 		}
-		if _, err := b.Head(ctx, "mp-short"); !errors.Is(err, objectstore.ErrNotFound) {
+		if _, err := b.Head(ctx, "mp-short"); !errors.Is(err, backend.ErrNotFound) {
 			t.Fatalf("Head(mp-short) error = %v, want ErrNotFound", err)
 		}
 	})
@@ -1312,7 +1313,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		declared := int64(2 * oss.MinPartSize)
 		payload := deterministicPayload(int(declared) + 1)
 		err := b.Put(ctx, "mp-extra", bytes.NewReader(payload), declared, nil)
-		if !errors.Is(err, objectstore.ErrInvalidInput) {
+		if !errors.Is(err, backend.ErrInvalidInput) {
 			t.Fatalf("Put(mp-extra) error = %v, want ErrInvalidInput", err)
 		}
 
@@ -1322,7 +1323,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		if afterAbort != beforeAbort+1 {
 			t.Fatalf("abortCount delta = %d, want 1", afterAbort-beforeAbort)
 		}
-		if _, err := b.Head(ctx, "mp-extra"); !errors.Is(err, objectstore.ErrNotFound) {
+		if _, err := b.Head(ctx, "mp-extra"); !errors.Is(err, backend.ErrNotFound) {
 			t.Fatalf("Head(mp-extra) error = %v, want ErrNotFound", err)
 		}
 	})
@@ -1335,7 +1336,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		declared := int64(2*oss.MinPartSize + 100)
 		payload := deterministicPayload(int(declared) + 1)
 		err := b.Put(ctx, "mp-extra-non-mult", bytes.NewReader(payload), declared, nil)
-		if !errors.Is(err, objectstore.ErrInvalidInput) {
+		if !errors.Is(err, backend.ErrInvalidInput) {
 			t.Fatalf("Put(mp-extra-non-mult) error = %v, want ErrInvalidInput", err)
 		}
 
@@ -1345,7 +1346,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		if afterAbort != beforeAbort+1 {
 			t.Fatalf("abortCount delta = %d, want 1", afterAbort-beforeAbort)
 		}
-		if _, err := b.Head(ctx, "mp-extra-non-mult"); !errors.Is(err, objectstore.ErrNotFound) {
+		if _, err := b.Head(ctx, "mp-extra-non-mult"); !errors.Is(err, backend.ErrNotFound) {
 			t.Fatalf("Head(mp-extra-non-mult) error = %v, want ErrNotFound", err)
 		}
 	})
@@ -1374,7 +1375,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 
 		payload := deterministicPayload(int(2*oss.MinPartSize) + 1024)
 		err := b.Put(ctx, "mp-fail-part2", bytes.NewReader(payload), int64(len(payload)), nil)
-		if !errors.Is(err, objectstore.ErrRemoteUnavailable) {
+		if !errors.Is(err, backend.ErrUnavailable) {
 			t.Fatalf("Put(mp-fail-part2) error = %v, want ErrRemoteUnavailable", err)
 		}
 
@@ -1390,7 +1391,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		if pending != 0 {
 			t.Fatalf("pending uploads = %d, want 0", pending)
 		}
-		if _, err := b.Head(ctx, "mp-fail-part2"); !errors.Is(err, objectstore.ErrNotFound) {
+		if _, err := b.Head(ctx, "mp-fail-part2"); !errors.Is(err, backend.ErrNotFound) {
 			t.Fatalf("Head(mp-fail-part2) error = %v, want ErrNotFound", err)
 		}
 	})
@@ -1433,7 +1434,7 @@ func TestPutMultipartParallelStreamingAndAbort(t *testing.T) {
 		cancel()
 
 		err := <-errCh
-		if !errors.Is(err, objectstore.ErrRemoteUnavailable) || !errors.Is(err, context.Canceled) {
+		if !errors.Is(err, backend.ErrUnavailable) || !errors.Is(err, context.Canceled) {
 			t.Fatalf("Put(canceled) error = %v, want ErrRemoteUnavailable wrapping context.Canceled", err)
 		}
 
@@ -1476,7 +1477,7 @@ func TestDeleteIdempotency(t *testing.T) {
 	if err := b.Delete(ctx, "k"); err != nil {
 		t.Fatalf("Delete(existing) error = %v", err)
 	}
-	if _, err := b.Head(ctx, "k"); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.Head(ctx, "k"); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("Head(after delete) error = %v, want ErrNotFound", err)
 	}
 	if err := b.Delete(ctx, "k"); err != nil {
@@ -1491,7 +1492,7 @@ func TestDeleteIdempotency(t *testing.T) {
 		t.Fatalf("Delete(missing 404 NoSuchKey) error = %v, want nil", err)
 	}
 
-	if err := b.Delete(ctx, ""); !errors.Is(err, objectstore.ErrInvalidInput) {
+	if err := b.Delete(ctx, ""); !errors.Is(err, backend.ErrInvalidInput) {
 		t.Fatalf("Delete(empty) error = %v, want ErrInvalidInput", err)
 	}
 }
@@ -1540,7 +1541,7 @@ func TestPrefixIsolation5xxAndResponseHeaderTimeout(t *testing.T) {
 	if err := bA.Delete(ctx, "same-key"); err != nil {
 		t.Fatalf("bA.Delete() error = %v", err)
 	}
-	if _, err := bA.Head(ctx, "same-key"); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := bA.Head(ctx, "same-key"); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("bA.Head() after delete = %v, want ErrNotFound", err)
 	}
 	if metaB, err := bB.Head(ctx, "same-key"); err != nil || metaB.Size != 7 {
@@ -1554,16 +1555,16 @@ func TestPrefixIsolation5xxAndResponseHeaderTimeout(t *testing.T) {
 	}
 	srv.mu.Unlock()
 
-	if _, err := bA.Head(ctx, "same-key"); !errors.Is(err, objectstore.ErrRemoteUnavailable) {
+	if _, err := bA.Head(ctx, "same-key"); !errors.Is(err, backend.ErrUnavailable) {
 		t.Fatalf("Head(503) error = %v, want ErrRemoteUnavailable", err)
 	}
-	if _, err := bA.GetRange(ctx, "same-key", 0, 4); !errors.Is(err, objectstore.ErrRemoteUnavailable) {
+	if _, err := bA.GetRange(ctx, "same-key", 0, 4); !errors.Is(err, backend.ErrUnavailable) {
 		t.Fatalf("GetRange(503) error = %v, want ErrRemoteUnavailable", err)
 	}
-	if err := bA.Put(ctx, "same-key", strings.NewReader("x"), 1, nil); !errors.Is(err, objectstore.ErrRemoteUnavailable) {
+	if err := bA.Put(ctx, "same-key", strings.NewReader("x"), 1, nil); !errors.Is(err, backend.ErrUnavailable) {
 		t.Fatalf("Put(503) error = %v, want ErrRemoteUnavailable", err)
 	}
-	if err := bA.Delete(ctx, "same-key"); !errors.Is(err, objectstore.ErrRemoteUnavailable) {
+	if err := bA.Delete(ctx, "same-key"); !errors.Is(err, backend.ErrUnavailable) {
 		t.Fatalf("Delete(503) error = %v, want ErrRemoteUnavailable", err)
 	}
 
@@ -1597,7 +1598,7 @@ func TestPrefixIsolation5xxAndResponseHeaderTimeout(t *testing.T) {
 	start := time.Now()
 	_, err = timeoutBackend.Head(reqCtx, "slow-key")
 	elapsed := time.Since(start)
-	if !errors.Is(err, objectstore.ErrRemoteUnavailable) {
+	if !errors.Is(err, backend.ErrUnavailable) {
 		t.Fatalf("Head(timeout) error = %v, want ErrRemoteUnavailable", err)
 	}
 	if reqCtx.Err() != nil {
@@ -1649,18 +1650,18 @@ func TestBackendConcurrentRace(t *testing.T) {
 				switch (id + i) % 4 {
 				case 0:
 					if err := b.Put(ctx, key, strings.NewReader(payload), int64(len(payload)), map[string]string{
-						objectstore.RemoteMetaSHA256Key: sha256Hex([]byte(payload)),
+						backend.MetaSHA256Key: sha256Hex([]byte(payload)),
 					}); err != nil {
 						t.Errorf("Put(%q) error = %v", key, err)
 					}
 				case 1:
-					if _, err := b.Head(ctx, key); err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+					if _, err := b.Head(ctx, key); err != nil && !errors.Is(err, backend.ErrNotFound) {
 						t.Errorf("Head(%q) unexpected error = %v", key, err)
 					}
 				case 2:
 					rc, err := b.GetRange(ctx, key, 0, 16)
 					if err != nil {
-						if !errors.Is(err, objectstore.ErrNotFound) && !errors.Is(err, objectstore.ErrOutOfRange) {
+						if !errors.Is(err, backend.ErrNotFound) && !errors.Is(err, backend.ErrOutOfRange) {
 							t.Errorf("GetRange(%q) unexpected error = %v", key, err)
 						}
 						continue
@@ -1747,7 +1748,7 @@ func TestStoreWithOSSBackend(t *testing.T) {
 
 	store, err := objectstore.Open(objectstore.Options{
 		DataDir:     t.TempDir(),
-		Remote:      ossBackend,
+		Backend:     ossBackend,
 		ChunkSize:   chunkSize,
 		SyncOnWrite: objectstore.BoolPtr(false),
 	})
@@ -1770,7 +1771,7 @@ func TestStoreWithOSSBackend(t *testing.T) {
 		s3Key,
 		bytes.NewReader(remotePayload),
 		int64(len(remotePayload)),
-		map[string]string{objectstore.RemoteMetaSHA256Key: remoteDigest},
+		map[string]string{backend.MetaSHA256Key: remoteDigest},
 	); err != nil {
 		t.Fatalf("ossBackend.Put() error = %v", err)
 	}
@@ -1935,7 +1936,7 @@ func TestStoreWithOSSBackend(t *testing.T) {
 	if _, err := store.Stat(ctx, remoteObjKey); !errors.Is(err, objectstore.ErrNotFound) {
 		t.Fatalf("store.Stat(deleted remote) = %v, want ErrNotFound", err)
 	}
-	if _, err := ossBackend.Head(ctx, s3Key); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := ossBackend.Head(ctx, s3Key); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("ossBackend.Head(deleted remote) = %v, want ErrNotFound", err)
 	}
 

@@ -15,7 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/starsrc/bowl/internal/objectstore"
-	"github.com/starsrc/bowl/internal/objectstore/mem"
+	"github.com/starsrc/bowl/internal/objectstore/backend/mem"
 )
 
 func TestCreateWriterStreamingAndCommit(t *testing.T) {
@@ -24,7 +24,7 @@ func TestCreateWriterStreamingAndCommit(t *testing.T) {
 	dataDir := t.TempDir()
 	st, err := objectstore.Open(objectstore.Options{
 		DataDir:   dataDir,
-		Remote:    remote,
+		Backend:   remote,
 		ChunkSize: objectstore.MinChunkSize,
 	})
 	if err != nil {
@@ -112,7 +112,7 @@ func TestCreateWriterStreamingAndCommit(t *testing.T) {
 
 	reopened, err := objectstore.Open(objectstore.Options{
 		DataDir:   dataDir,
-		Remote:    remote,
+		Backend:   remote,
 		ChunkSize: objectstore.MinChunkSize,
 	})
 	if err != nil {

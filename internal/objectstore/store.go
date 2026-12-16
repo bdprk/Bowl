@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/starsrc/bowl/internal/objectstore/backend"
 )
 
 var (
@@ -405,7 +407,7 @@ func (s *localStore) ReadAt(ctx context.Context, key ObjectKey, dst []byte, off 
 	missing := rec.Bitmap.MissingInRange(firstChunk, lastChunk)
 
 	if len(missing) > 0 {
-		if s.opts.Remote == nil || !rec.HasRemote {
+		if s.opts.Backend == nil || !rec.HasRemote {
 			return 0, fmt.Errorf("%w: missing local chunks for %s without remote backend", ErrRemoteUnavailable, key)
 		}
 		if err := s.fetchMissingChunksLocked(ctx, rec, missing, kl); err != nil {
@@ -473,13 +475,13 @@ func (s *localStore) Delete(ctx context.Context, key ObjectKey) error {
 		return err
 	}
 
-	if s.opts.Remote != nil && (!existedLocally || hasRemote) {
+	if s.opts.Backend != nil && (!existedLocally || hasRemote) {
 		remoteKey, err := RemoteObjectKey(key)
 		if err != nil {
 			return err
 		}
-		if err := s.opts.Remote.Delete(ctx, remoteKey); err != nil {
-			return err
+		if err := s.opts.Backend.Delete(ctx, remoteKey); err != nil {
+			return mapBackendErr(err)
 		}
 	}
 
@@ -524,7 +526,7 @@ func (s *localStore) resolveMetadataLocked(
 	if !errors.Is(err, ErrNotFound) {
 		return objectRecord{}, err
 	}
-	if s.opts.Remote == nil {
+	if s.opts.Backend == nil {
 		return objectRecord{}, ErrNotFound
 	}
 
@@ -565,9 +567,9 @@ func (s *localStore) resolveMetadataLocked(
 		}
 		kl.commitRW.RUnlock()
 
-		rm, err := s.opts.Remote.Head(flightCtx, remoteKey)
+		rm, err := s.opts.Backend.Head(flightCtx, remoteKey)
 		if err != nil {
-			return objectRecord{}, err
+			return objectRecord{}, mapBackendErr(err)
 		}
 		if rm.Size < 0 {
 			return objectRecord{}, fmt.Errorf("%w: remote head returned negative size %d", ErrIntegrityMismatch, rm.Size)
@@ -703,9 +705,9 @@ func (s *localStore) fetchChunkLocked(
 		chunkOff := rec.Bitmap.ChunkOffset(chunkIdx)
 		expectedLen := rec.Bitmap.ChunkLen(chunkIdx)
 
-		rc, err := s.opts.Remote.GetRange(flightCtx, remoteKey, chunkOff, expectedLen)
+		rc, err := s.opts.Backend.GetRange(flightCtx, remoteKey, chunkOff, expectedLen)
 		if err != nil {
-			return struct{}{}, err
+			return struct{}{}, mapBackendErr(err)
 		}
 		if rc == nil {
 			return struct{}{}, fmt.Errorf("%w: remote GetRange returned nil reader", ErrRemoteUnavailable)
@@ -909,4 +911,24 @@ func (w *storeWriter) Close() error {
 		return nil
 	}
 	return w.staged.Abort()
+}
+
+func mapBackendErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, backend.ErrNotFound):
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	case errors.Is(err, backend.ErrOutOfRange):
+		return fmt.Errorf("%w: %w", ErrOutOfRange, err)
+	case errors.Is(err, backend.ErrInvalidInput):
+		return fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	case errors.Is(err, backend.ErrIntegrityMismatch):
+		return fmt.Errorf("%w: %w", ErrIntegrityMismatch, err)
+	case errors.Is(err, backend.ErrUnavailable):
+		return fmt.Errorf("%w: %w", ErrRemoteUnavailable, err)
+	default:
+		return err
+	}
 }

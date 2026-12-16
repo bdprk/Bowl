@@ -8,7 +8,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/starsrc/bowl/internal/objectstore"
+	"github.com/starsrc/bowl/internal/objectstore/backend"
 )
 
 const (
@@ -54,26 +54,26 @@ func (c Config) normalize() (Config, error) {
 	c.Endpoint = endpoint
 
 	if hasControlChar(c.Region) {
-		return Config{}, fmt.Errorf("%w: region contains control characters", objectstore.ErrInvalidInput)
+		return Config{}, fmt.Errorf("%w: region contains control characters", backend.ErrInvalidInput)
 	}
 	c.Region = strings.TrimSpace(c.Region)
 	if c.Region == "" {
-		return Config{}, fmt.Errorf("%w: region must not be empty", objectstore.ErrInvalidInput)
+		return Config{}, fmt.Errorf("%w: region must not be empty", backend.ErrInvalidInput)
 	}
 
 	if hasControlChar(c.Bucket) {
-		return Config{}, fmt.Errorf("%w: bucket %q contains control characters", objectstore.ErrInvalidInput, c.Bucket)
+		return Config{}, fmt.Errorf("%w: bucket %q contains control characters", backend.ErrInvalidInput, c.Bucket)
 	}
 	c.Bucket = strings.TrimSpace(c.Bucket)
 	if c.Bucket == "" {
-		return Config{}, fmt.Errorf("%w: bucket must not be empty", objectstore.ErrInvalidInput)
+		return Config{}, fmt.Errorf("%w: bucket must not be empty", backend.ErrInvalidInput)
 	}
 	if strings.ContainsAny(c.Bucket, "/ \t\r\n") {
-		return Config{}, fmt.Errorf("%w: bucket %q contains invalid characters", objectstore.ErrInvalidInput, c.Bucket)
+		return Config{}, fmt.Errorf("%w: bucket %q contains invalid characters", backend.ErrInvalidInput, c.Bucket)
 	}
 
 	if hasControlChar(c.Prefix) {
-		return Config{}, fmt.Errorf("%w: prefix contains control characters", objectstore.ErrInvalidInput)
+		return Config{}, fmt.Errorf("%w: prefix contains control characters", backend.ErrInvalidInput)
 	}
 	c.Prefix = strings.Trim(strings.TrimSpace(c.Prefix), "/")
 
@@ -81,34 +81,34 @@ func (c Config) normalize() (Config, error) {
 	c.SecretAccessKey = strings.TrimSpace(c.SecretAccessKey)
 	c.SessionToken = strings.TrimSpace(c.SessionToken)
 	if (c.AccessKeyID == "") != (c.SecretAccessKey == "") {
-		return Config{}, fmt.Errorf("%w: access key id and secret access key must both be set or both be empty", objectstore.ErrInvalidInput)
+		return Config{}, fmt.Errorf("%w: access key id and secret access key must both be set or both be empty", backend.ErrInvalidInput)
 	}
 	if c.SessionToken != "" && c.AccessKeyID == "" {
-		return Config{}, fmt.Errorf("%w: session token requires access key id and secret access key", objectstore.ErrInvalidInput)
+		return Config{}, fmt.Errorf("%w: session token requires access key id and secret access key", backend.ErrInvalidInput)
 	}
 
 	if c.PartSize == 0 {
 		c.PartSize = DefaultPartSize
 	} else if c.PartSize < MinPartSize {
-		return Config{}, fmt.Errorf("%w: part size %d must be >= %d", objectstore.ErrInvalidInput, c.PartSize, MinPartSize)
+		return Config{}, fmt.Errorf("%w: part size %d must be >= %d", backend.ErrInvalidInput, c.PartSize, MinPartSize)
 	}
 
 	if c.MultipartThreshold == 0 {
 		c.MultipartThreshold = DefaultMultipartThreshold
 	} else if c.MultipartThreshold < MinPartSize {
-		return Config{}, fmt.Errorf("%w: multipart threshold %d must be >= %d", objectstore.ErrInvalidInput, c.MultipartThreshold, MinPartSize)
+		return Config{}, fmt.Errorf("%w: multipart threshold %d must be >= %d", backend.ErrInvalidInput, c.MultipartThreshold, MinPartSize)
 	}
 
 	if c.UploadConcurrency == 0 {
 		c.UploadConcurrency = DefaultUploadConcurrency
 	} else if c.UploadConcurrency < 0 {
-		return Config{}, fmt.Errorf("%w: upload concurrency %d must be non-negative", objectstore.ErrInvalidInput, c.UploadConcurrency)
+		return Config{}, fmt.Errorf("%w: upload concurrency %d must be non-negative", backend.ErrInvalidInput, c.UploadConcurrency)
 	}
 
 	if c.ResponseHeaderTimeout == 0 {
 		c.ResponseHeaderTimeout = DefaultResponseHeaderTimeout
 	} else if c.ResponseHeaderTimeout < 0 {
-		return Config{}, fmt.Errorf("%w: response header timeout %s must be non-negative", objectstore.ErrInvalidInput, c.ResponseHeaderTimeout)
+		return Config{}, fmt.Errorf("%w: response header timeout %s must be non-negative", backend.ErrInvalidInput, c.ResponseHeaderTimeout)
 	}
 
 	return c, nil
@@ -116,11 +116,11 @@ func (c Config) normalize() (Config, error) {
 
 func normalizeEndpoint(raw string) (string, error) {
 	if hasControlChar(raw) {
-		return "", fmt.Errorf("%w: endpoint contains control characters", objectstore.ErrInvalidInput)
+		return "", fmt.Errorf("%w: endpoint contains control characters", backend.ErrInvalidInput)
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", fmt.Errorf("%w: endpoint must not be empty", objectstore.ErrInvalidInput)
+		return "", fmt.Errorf("%w: endpoint must not be empty", backend.ErrInvalidInput)
 	}
 
 	candidate := trimmed
@@ -130,16 +130,16 @@ func normalizeEndpoint(raw string) (string, error) {
 
 	parsed, err := url.Parse(candidate)
 	if err != nil {
-		return "", fmt.Errorf("%w: invalid endpoint %q: %v", objectstore.ErrInvalidInput, raw, err)
+		return "", fmt.Errorf("%w: invalid endpoint %q: %v", backend.ErrInvalidInput, raw, err)
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return "", fmt.Errorf("%w: unsupported endpoint scheme %q", objectstore.ErrInvalidInput, parsed.Scheme)
+		return "", fmt.Errorf("%w: unsupported endpoint scheme %q", backend.ErrInvalidInput, parsed.Scheme)
 	}
 	if parsed.Hostname() == "" || strings.ContainsAny(parsed.Host, " \t\r\n") {
-		return "", fmt.Errorf("%w: endpoint %q has invalid host", objectstore.ErrInvalidInput, raw)
+		return "", fmt.Errorf("%w: endpoint %q has invalid host", backend.ErrInvalidInput, raw)
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("%w: endpoint %q must not contain userinfo, query, or fragment", objectstore.ErrInvalidInput, raw)
+		return "", fmt.Errorf("%w: endpoint %q must not contain userinfo, query, or fragment", backend.ErrInvalidInput, raw)
 	}
 
 	parsed.Path = strings.TrimRight(parsed.Path, "/")

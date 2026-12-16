@@ -11,10 +11,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/starsrc/bowl/internal/objectstore"
+	"github.com/starsrc/bowl/internal/objectstore/backend"
 )
 
-var _ objectstore.RemoteBackend = (*Backend)(nil)
+var _ backend.Backend = (*Backend)(nil)
 
 type Stats struct {
 	HeadCalls     int64
@@ -70,20 +70,20 @@ func (b *Backend) ResetStats() {
 	b.bytesRead.Store(0)
 }
 
-func (b *Backend) Head(ctx context.Context, key string) (objectstore.RemoteMeta, error) {
+func (b *Backend) Head(ctx context.Context, key string) (backend.Meta, error) {
 	b.headCalls.Add(1)
 
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return objectstore.RemoteMeta{}, err
+			return backend.Meta{}, err
 		}
 	}
 	if key == "" {
-		return objectstore.RemoteMeta{}, fmt.Errorf("%w: remote key must not be empty", objectstore.ErrInvalidInput)
+		return backend.Meta{}, fmt.Errorf("%w: remote key must not be empty", backend.ErrInvalidInput)
 	}
 	if hook := b.OnHead; hook != nil {
 		if err := hook(ctx, key); err != nil {
-			return objectstore.RemoteMeta{}, err
+			return backend.Meta{}, err
 		}
 	}
 
@@ -91,10 +91,10 @@ func (b *Backend) Head(ctx context.Context, key string) (objectstore.RemoteMeta,
 	obj, ok := b.objects[key]
 	b.mu.RUnlock()
 	if !ok {
-		return objectstore.RemoteMeta{}, fmt.Errorf("%w: %s", objectstore.ErrNotFound, key)
+		return backend.Meta{}, fmt.Errorf("%w: %s", backend.ErrNotFound, key)
 	}
 
-	return objectstore.RemoteMeta{
+	return backend.Meta{
 		Size:   int64(len(obj.data)),
 		ETag:   obj.etag,
 		SHA256: obj.sha256,
@@ -110,12 +110,12 @@ func (b *Backend) GetRange(ctx context.Context, key string, offset, length int64
 		}
 	}
 	if key == "" {
-		return nil, fmt.Errorf("%w: remote key must not be empty", objectstore.ErrInvalidInput)
+		return nil, fmt.Errorf("%w: remote key must not be empty", backend.ErrInvalidInput)
 	}
 	if offset < 0 || length <= 0 {
 		return nil, fmt.Errorf(
 			"%w: invalid range offset=%d length=%d",
-			objectstore.ErrInvalidInput,
+			backend.ErrInvalidInput,
 			offset,
 			length,
 		)
@@ -130,12 +130,12 @@ func (b *Backend) GetRange(ctx context.Context, key string, offset, length int64
 	obj, ok := b.objects[key]
 	b.mu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", objectstore.ErrNotFound, key)
+		return nil, fmt.Errorf("%w: %s", backend.ErrNotFound, key)
 	}
 
 	size := int64(len(obj.data))
 	if offset >= size {
-		return nil, fmt.Errorf("%w: offset %d >= size %d", objectstore.ErrOutOfRange, offset, size)
+		return nil, fmt.Errorf("%w: offset %d >= size %d", backend.ErrOutOfRange, offset, size)
 	}
 
 	avail := size - offset
@@ -161,10 +161,10 @@ func (b *Backend) Put(ctx context.Context, key string, r io.Reader, size int64, 
 		}
 	}
 	if key == "" {
-		return fmt.Errorf("%w: remote key must not be empty", objectstore.ErrInvalidInput)
+		return fmt.Errorf("%w: remote key must not be empty", backend.ErrInvalidInput)
 	}
 	if r == nil {
-		return fmt.Errorf("%w: payload reader must not be nil", objectstore.ErrInvalidInput)
+		return fmt.Errorf("%w: payload reader must not be nil", backend.ErrInvalidInput)
 	}
 	if hook := b.OnPut; hook != nil {
 		if err := hook(ctx, key, size, meta); err != nil {
@@ -188,7 +188,7 @@ func (b *Backend) Put(ctx context.Context, key string, r io.Reader, size int64, 
 		if int64(len(data)) != size {
 			return fmt.Errorf(
 				"%w: payload size mismatch for %q: expected %d bytes, read %d",
-				objectstore.ErrInvalidInput,
+				backend.ErrInvalidInput,
 				key,
 				size,
 				len(data),
@@ -212,7 +212,7 @@ func (b *Backend) Put(ctx context.Context, key string, r io.Reader, size int64, 
 
 	var sha256Meta string
 	if meta != nil {
-		sha256Meta = meta[objectstore.RemoteMetaSHA256Key]
+		sha256Meta = meta[backend.MetaSHA256Key]
 	}
 
 	b.mu.Lock()
@@ -238,7 +238,7 @@ func (b *Backend) Delete(ctx context.Context, key string) error {
 		}
 	}
 	if key == "" {
-		return fmt.Errorf("%w: remote key must not be empty", objectstore.ErrInvalidInput)
+		return fmt.Errorf("%w: remote key must not be empty", backend.ErrInvalidInput)
 	}
 	if hook := b.OnDelete; hook != nil {
 		if err := hook(ctx, key); err != nil {

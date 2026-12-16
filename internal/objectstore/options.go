@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/starsrc/bowl/internal/objectstore/backend"
 )
 
 const (
@@ -16,7 +18,7 @@ const (
 
 type Options struct {
 	DataDir            string
-	Remote             RemoteBackend
+	Backend            backend.Backend
 	ChunkSize          int64
 	MaxReadConcurrency int
 	MaxOpenFiles       int

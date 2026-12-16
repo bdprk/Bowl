@@ -21,10 +21,10 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 
-	"github.com/starsrc/bowl/internal/objectstore"
+	"github.com/starsrc/bowl/internal/objectstore/backend"
 )
 
-var _ objectstore.RemoteBackend = (*Backend)(nil)
+var _ backend.Backend = (*Backend)(nil)
 
 const maxMultipartParts = 10000
 
@@ -86,12 +86,12 @@ func New(cfg Config) (*Backend, error) {
 	}, nil
 }
 
-func (b *Backend) Head(ctx context.Context, key string) (objectstore.RemoteMeta, error) {
+func (b *Backend) Head(ctx context.Context, key string) (backend.Meta, error) {
 	ctx = ensureContext(ctx)
 
 	objectKey, err := b.formatKey(key)
 	if err != nil {
-		return objectstore.RemoteMeta{}, err
+		return backend.Meta{}, err
 	}
 
 	out, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
@@ -100,15 +100,15 @@ func (b *Backend) Head(ctx context.Context, key string) (objectstore.RemoteMeta,
 	})
 	if err != nil {
 		if isNotFoundError(err) {
-			return objectstore.RemoteMeta{}, fmt.Errorf("%w: %w", objectstore.ErrNotFound, err)
+			return backend.Meta{}, fmt.Errorf("%w: %w", backend.ErrNotFound, err)
 		}
-		return objectstore.RemoteMeta{}, mapUnavailableError(err)
+		return backend.Meta{}, mapUnavailableError(err)
 	}
 
-	return objectstore.RemoteMeta{
+	return backend.Meta{
 		Size:   aws.ToInt64(out.ContentLength),
 		ETag:   aws.ToString(out.ETag),
-		SHA256: lookupMetadata(out.Metadata, objectstore.RemoteMetaSHA256Key),
+		SHA256: lookupMetadata(out.Metadata, backend.MetaSHA256Key),
 	}, nil
 }
 
@@ -122,7 +122,7 @@ func (b *Backend) GetRange(ctx context.Context, key string, offset, length int64
 	if offset < 0 || length <= 0 {
 		return nil, fmt.Errorf(
 			"%w: invalid range offset=%d length=%d",
-			objectstore.ErrInvalidInput,
+			backend.ErrInvalidInput,
 			offset,
 			length,
 		)
@@ -130,7 +130,7 @@ func (b *Backend) GetRange(ctx context.Context, key string, offset, length int64
 	if offset > math.MaxInt64-(length-1) {
 		return nil, fmt.Errorf(
 			"%w: range overflow offset=%d length=%d",
-			objectstore.ErrInvalidInput,
+			backend.ErrInvalidInput,
 			offset,
 			length,
 		)
@@ -146,15 +146,15 @@ func (b *Backend) GetRange(ctx context.Context, key string, offset, length int64
 	})
 	if err != nil {
 		if isNotFoundError(err) {
-			return nil, fmt.Errorf("%w: %w", objectstore.ErrNotFound, err)
+			return nil, fmt.Errorf("%w: %w", backend.ErrNotFound, err)
 		}
 		if isOutOfRangeError(err) {
-			return nil, fmt.Errorf("%w: %w", objectstore.ErrOutOfRange, err)
+			return nil, fmt.Errorf("%w: %w", backend.ErrOutOfRange, err)
 		}
 		return nil, mapUnavailableError(err)
 	}
 	if out.Body == nil {
-		return nil, fmt.Errorf("%w: empty get response body", objectstore.ErrRemoteUnavailable)
+		return nil, fmt.Errorf("%w: empty get response body", backend.ErrUnavailable)
 	}
 
 	return out.Body, nil
@@ -168,7 +168,7 @@ func (b *Backend) Put(ctx context.Context, key string, r io.Reader, size int64, 
 		return err
 	}
 	if r == nil {
-		return fmt.Errorf("%w: payload reader must not be nil", objectstore.ErrInvalidInput)
+		return fmt.Errorf("%w: payload reader must not be nil", backend.ErrInvalidInput)
 	}
 	if err := ctx.Err(); err != nil {
 		return mapUnavailableError(err)
@@ -250,7 +250,7 @@ func (b *Backend) putMultipart(
 	if size > 0 && (size-1)/b.cfg.PartSize+1 > maxMultipartParts {
 		return fmt.Errorf(
 			"%w: payload size %d requires more than %d parts at part size %d",
-			objectstore.ErrInvalidInput,
+			backend.ErrInvalidInput,
 			size,
 			maxMultipartParts,
 			b.cfg.PartSize,
@@ -266,7 +266,7 @@ func (b *Backend) putMultipart(
 		return mapUnavailableError(err)
 	}
 	if createOut.UploadId == nil || *createOut.UploadId == "" {
-		return fmt.Errorf("%w: create multipart upload returned empty upload id", objectstore.ErrRemoteUnavailable)
+		return fmt.Errorf("%w: create multipart upload returned empty upload id", backend.ErrUnavailable)
 	}
 
 	uploadID := *createOut.UploadId
@@ -336,7 +336,7 @@ readLoop:
 				if n > 0 {
 					recordErr(fmt.Errorf(
 						"%w: payload exceeds declared size %d",
-						objectstore.ErrInvalidInput,
+						backend.ErrInvalidInput,
 						size,
 					))
 					break readLoop
@@ -354,7 +354,7 @@ readLoop:
 					<-sem
 					recordErr(fmt.Errorf(
 						"%w: payload exceeds declared size %d",
-						objectstore.ErrInvalidInput,
+						backend.ErrInvalidInput,
 						size,
 					))
 					break readLoop
@@ -364,7 +364,7 @@ readLoop:
 						<-sem
 						recordErr(fmt.Errorf(
 							"%w: payload shorter than declared size %d (read %d)",
-							objectstore.ErrInvalidInput,
+							backend.ErrInvalidInput,
 							size,
 							totalRead+int64(n),
 						))
@@ -388,7 +388,7 @@ readLoop:
 					<-sem
 					recordErr(fmt.Errorf(
 						"%w: payload shorter than declared size %d (read %d)",
-						objectstore.ErrInvalidInput,
+						backend.ErrInvalidInput,
 						size,
 						totalRead+int64(n),
 					))
@@ -425,7 +425,7 @@ readLoop:
 			<-sem
 			recordErr(fmt.Errorf(
 				"%w: upload exceeds max multipart parts %d",
-				objectstore.ErrInvalidInput,
+				backend.ErrInvalidInput,
 				maxMultipartParts,
 			))
 			break readLoop
@@ -449,7 +449,7 @@ readLoop:
 				return
 			}
 			if out.ETag == nil || *out.ETag == "" {
-				recordErr(fmt.Errorf("%w: upload part %d returned empty etag", objectstore.ErrRemoteUnavailable, partNum))
+				recordErr(fmt.Errorf("%w: upload part %d returned empty etag", backend.ErrUnavailable, partNum))
 				return
 			}
 
@@ -477,13 +477,13 @@ readLoop:
 	if size >= 0 && totalRead != size {
 		return fmt.Errorf(
 			"%w: payload size mismatch: expected %d, read %d",
-			objectstore.ErrInvalidInput,
+			backend.ErrInvalidInput,
 			size,
 			totalRead,
 		)
 	}
 	if len(parts) == 0 {
-		return fmt.Errorf("%w: multipart upload produced zero parts", objectstore.ErrInvalidInput)
+		return fmt.Errorf("%w: multipart upload produced zero parts", backend.ErrInvalidInput)
 	}
 
 	sort.Slice(parts, func(i, j int) bool {
@@ -519,11 +519,11 @@ func (b *Backend) abortMultipart(objectKey, uploadID string) {
 
 func (b *Backend) formatKey(key string) (string, error) {
 	if hasControlChar(key) {
-		return "", fmt.Errorf("%w: remote key contains control characters", objectstore.ErrInvalidInput)
+		return "", fmt.Errorf("%w: remote key contains control characters", backend.ErrInvalidInput)
 	}
 	trimmed := strings.Trim(strings.TrimSpace(key), "/")
 	if trimmed == "" {
-		return "", fmt.Errorf("%w: remote key must not be empty", objectstore.ErrInvalidInput)
+		return "", fmt.Errorf("%w: remote key must not be empty", backend.ErrInvalidInput)
 	}
 	if b.cfg.Prefix == "" {
 		return trimmed, nil
@@ -543,19 +543,19 @@ func readExact(r io.Reader, size int64) ([]byte, error) {
 	if int64(len(data)) < size {
 		return nil, fmt.Errorf(
 			"%w: payload shorter than declared size %d (read %d)",
-			objectstore.ErrInvalidInput,
+			backend.ErrInvalidInput,
 			size,
 			len(data),
 		)
 	}
 	if int64(len(data)) > size {
-		return nil, fmt.Errorf("%w: payload exceeds declared size %d", objectstore.ErrInvalidInput, size)
+		return nil, fmt.Errorf("%w: payload exceeds declared size %d", backend.ErrInvalidInput, size)
 	}
 	if limit == size {
 		var extra [1]byte
 		n, extraErr := io.ReadFull(r, extra[:])
 		if n > 0 {
-			return nil, fmt.Errorf("%w: payload exceeds declared size %d", objectstore.ErrInvalidInput, size)
+			return nil, fmt.Errorf("%w: payload exceeds declared size %d", backend.ErrInvalidInput, size)
 		}
 		if extraErr != nil && !errors.Is(extraErr, io.EOF) {
 			return nil, fmt.Errorf("oss put verify trailing bytes: %w", extraErr)
@@ -641,5 +641,5 @@ func isOutOfRangeError(err error) bool {
 }
 
 func mapUnavailableError(err error) error {
-	return fmt.Errorf("%w: %w", objectstore.ErrRemoteUnavailable, err)
+	return fmt.Errorf("%w: %w", backend.ErrUnavailable, err)
 }

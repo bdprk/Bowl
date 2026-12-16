@@ -16,7 +16,8 @@ import (
 	"time"
 
 	"github.com/starsrc/bowl/internal/objectstore"
-	"github.com/starsrc/bowl/internal/objectstore/mem"
+	"github.com/starsrc/bowl/internal/objectstore/backend"
+	"github.com/starsrc/bowl/internal/objectstore/backend/mem"
 )
 
 func makePattern(size int, seed byte) []byte {
@@ -32,7 +33,7 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func seedRemoteObject(t *testing.T, remote objectstore.RemoteBackend, key objectstore.ObjectKey, data []byte) string {
+func seedRemoteObject(t *testing.T, remote backend.Backend, key objectstore.ObjectKey, data []byte) string {
 	t.Helper()
 	remoteKey, err := objectstore.RemoteObjectKey(key)
 	if err != nil {
@@ -44,7 +45,7 @@ func seedRemoteObject(t *testing.T, remote objectstore.RemoteBackend, key object
 		remoteKey,
 		bytes.NewReader(data),
 		int64(len(data)),
-		map[string]string{objectstore.RemoteMetaSHA256Key: digest},
+		map[string]string{backend.MetaSHA256Key: digest},
 	)
 	if err != nil {
 		t.Fatalf("remote.Put(%q) error = %v", remoteKey, err)
@@ -145,7 +146,7 @@ func TestPutVariantsAndZeroRemoteCalls(t *testing.T) {
 	dir := t.TempDir()
 	st := openTestStore(t, objectstore.Options{
 		DataDir:     dir,
-		Remote:      remote,
+		Backend:     remote,
 		ChunkSize:   objectstore.MinChunkSize,
 		SyncOnWrite: objectstore.BoolPtr(true),
 	})
@@ -246,7 +247,7 @@ func TestPutCancelledCleansTempFile(t *testing.T) {
 func TestStatLocalColdHeadSingleflightAndNotFound(t *testing.T) {
 	remote := mem.New()
 	st := openTestStore(t, objectstore.Options{
-		Remote:    remote,
+		Backend:   remote,
 		ChunkSize: objectstore.MinChunkSize,
 	})
 	ctx := context.Background()
@@ -336,7 +337,7 @@ func TestReadAtAlignedUnalignedPartialHitAndParallelFetch(t *testing.T) {
 	const chunkSize = objectstore.MinChunkSize
 	remote := mem.New()
 	st := openTestStore(t, objectstore.Options{
-		Remote:             remote,
+		Backend:            remote,
 		ChunkSize:          chunkSize,
 		MaxReadConcurrency: 4,
 	})
@@ -439,7 +440,7 @@ func TestReadAtEdgeCasesEOFAndBoundaries(t *testing.T) {
 	const chunkSize = objectstore.MinChunkSize
 	remote := mem.New()
 	st := openTestStore(t, objectstore.Options{
-		Remote:    remote,
+		Backend:   remote,
 		ChunkSize: chunkSize,
 	})
 	ctx := context.Background()
@@ -491,7 +492,7 @@ func TestReadAtChunkSingleflightAndContextCancellation(t *testing.T) {
 	const chunkSize = objectstore.MinChunkSize
 	remote := mem.New()
 	st := openTestStore(t, objectstore.Options{
-		Remote:    remote,
+		Backend:   remote,
 		ChunkSize: chunkSize,
 	})
 
@@ -695,7 +696,7 @@ func TestReadAtTruncatedAndOversizedStreamDoesNotPoisonBitmap(t *testing.T) {
 	}
 
 	st := openTestStore(t, objectstore.Options{
-		Remote:    remote,
+		Backend:   remote,
 		ChunkSize: chunkSize,
 	})
 	ctx := context.Background()
@@ -758,7 +759,7 @@ func TestPersistenceAcrossRestartAndChunkSizeChange(t *testing.T) {
 
 	st1, err := objectstore.Open(objectstore.Options{
 		DataDir:     dir,
-		Remote:      remote,
+		Backend:     remote,
 		ChunkSize:   oldChunkSize,
 		SyncOnWrite: objectstore.BoolPtr(false),
 	})
@@ -799,7 +800,7 @@ func TestPersistenceAcrossRestartAndChunkSizeChange(t *testing.T) {
 
 	st2, err := objectstore.Open(objectstore.Options{
 		DataDir:     dir,
-		Remote:      remote,
+		Backend:     remote,
 		ChunkSize:   newChunkSize,
 		SyncOnWrite: objectstore.BoolPtr(false),
 	})
@@ -867,7 +868,7 @@ func TestDeleteSemanticsAndErrorPropagation(t *testing.T) {
 	dir := t.TempDir()
 	st := openTestStore(t, objectstore.Options{
 		DataDir:   dir,
-		Remote:    remote,
+		Backend:   remote,
 		ChunkSize: objectstore.MinChunkSize,
 	})
 	ctx := context.Background()
@@ -911,7 +912,7 @@ func TestDeleteSemanticsAndErrorPropagation(t *testing.T) {
 	remote.ResetStats()
 
 	remote.OnDelete = func(ctx context.Context, key string) error {
-		return objectstore.ErrRemoteUnavailable
+		return backend.ErrUnavailable
 	}
 	if err := st.Delete(ctx, discKey); !errors.Is(err, objectstore.ErrRemoteUnavailable) {
 		t.Fatalf("Delete(remote fail) error = %v, want ErrRemoteUnavailable", err)
@@ -943,7 +944,7 @@ func TestDeleteSemanticsAndErrorPropagation(t *testing.T) {
 	if remote.Stats().DeleteCalls != 1 {
 		t.Fatalf("Delete(coldKey) DeleteCalls = %d, want 1", remote.Stats().DeleteCalls)
 	}
-	if _, err := remote.Head(ctx, coldRemoteKey); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := remote.Head(ctx, coldRemoteKey); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("remote.Head(deleted coldKey) = %v, want ErrNotFound", err)
 	}
 }
@@ -954,7 +955,7 @@ func TestConcurrentReadAtAndDeleteStress(t *testing.T) {
 	remote := mem.New()
 	st, err := objectstore.Open(objectstore.Options{
 		DataDir:            dir,
-		Remote:             remote,
+		Backend:            remote,
 		ChunkSize:          chunkSize,
 		MaxReadConcurrency: 8,
 		MaxOpenFiles:       4,
@@ -1044,7 +1045,7 @@ func TestConcurrentReadAtAndDeleteStress(t *testing.T) {
 
 	offline, err := objectstore.Open(objectstore.Options{
 		DataDir:   dir,
-		Remote:    nil,
+		Backend:   nil,
 		ChunkSize: chunkSize,
 	})
 	if err != nil {
@@ -1067,7 +1068,7 @@ func TestOfflineModeBoundedFDCacheAndPostClose(t *testing.T) {
 	dir := t.TempDir()
 	st, err := objectstore.Open(objectstore.Options{
 		DataDir:      dir,
-		Remote:       nil,
+		Backend:      nil,
 		ChunkSize:    objectstore.MinChunkSize,
 		MaxOpenFiles: 2,
 		SyncOnWrite:  objectstore.BoolPtr(false),

@@ -13,8 +13,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/starsrc/bowl/internal/objectstore"
-	"github.com/starsrc/bowl/internal/objectstore/mem"
+	"github.com/starsrc/bowl/internal/objectstore/backend"
+	"github.com/starsrc/bowl/internal/objectstore/backend/mem"
 )
 
 type errReader struct {
@@ -29,10 +29,10 @@ func TestBackendZeroValueUsable(t *testing.T) {
 	ctx := context.Background()
 	var b mem.Backend
 
-	if _, err := b.Head(ctx, "missing"); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.Head(ctx, "missing"); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("Head(missing) = %v, want ErrNotFound", err)
 	}
-	if _, err := b.GetRange(ctx, "missing", 0, 10); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.GetRange(ctx, "missing", 0, 10); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("GetRange(missing) = %v, want ErrNotFound", err)
 	}
 	if err := b.Delete(ctx, "missing"); err != nil {
@@ -59,7 +59,7 @@ func TestBackendPutHeadDelete(t *testing.T) {
 	wantSHA := hex.EncodeToString(sum[:])
 
 	err := b.Put(ctx, "objects/aa/bb/obj1", bytes.NewReader(payload), int64(len(payload)), map[string]string{
-		objectstore.RemoteMetaSHA256Key: wantSHA,
+		backend.MetaSHA256Key: wantSHA,
 	})
 	if err != nil {
 		t.Fatalf("Put() error = %v", err)
@@ -101,14 +101,14 @@ func TestBackendPutHeadDelete(t *testing.T) {
 	if emptyMeta.Size != 0 || emptyMeta.ETag == "" {
 		t.Fatalf("Head(empty) = %+v, want Size=0 and non-empty ETag", emptyMeta)
 	}
-	if _, err := b.GetRange(ctx, "empty", 0, 1); !errors.Is(err, objectstore.ErrOutOfRange) {
+	if _, err := b.GetRange(ctx, "empty", 0, 1); !errors.Is(err, backend.ErrOutOfRange) {
 		t.Fatalf("GetRange(empty, 0, 1) error = %v, want ErrOutOfRange", err)
 	}
 
 	if err := b.Delete(ctx, "objects/aa/bb/obj1"); err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
-	if _, err := b.Head(ctx, "objects/aa/bb/obj1"); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.Head(ctx, "objects/aa/bb/obj1"); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("Head() after Delete error = %v, want ErrNotFound", err)
 	}
 	if err := b.Delete(ctx, "objects/aa/bb/obj1"); err != nil {
@@ -131,11 +131,11 @@ func TestBackendPutValidation(t *testing.T) {
 		size   int64
 		want   error
 	}{
-		{name: "empty_key", key: "", reader: strings.NewReader("x"), size: 1, want: objectstore.ErrInvalidInput},
-		{name: "nil_reader", key: "k", reader: nil, size: 0, want: objectstore.ErrInvalidInput},
-		{name: "short_payload", key: "k", reader: strings.NewReader("abc"), size: 5, want: objectstore.ErrInvalidInput},
-		{name: "long_payload", key: "k", reader: strings.NewReader("abcdef"), size: 5, want: objectstore.ErrInvalidInput},
-		{name: "zero_size_non_empty", key: "k", reader: strings.NewReader("a"), size: 0, want: objectstore.ErrInvalidInput},
+		{name: "empty_key", key: "", reader: strings.NewReader("x"), size: 1, want: backend.ErrInvalidInput},
+		{name: "nil_reader", key: "k", reader: nil, size: 0, want: backend.ErrInvalidInput},
+		{name: "short_payload", key: "k", reader: strings.NewReader("abc"), size: 5, want: backend.ErrInvalidInput},
+		{name: "long_payload", key: "k", reader: strings.NewReader("abcdef"), size: 5, want: backend.ErrInvalidInput},
+		{name: "zero_size_non_empty", key: "k", reader: strings.NewReader("a"), size: 0, want: backend.ErrInvalidInput},
 	}
 
 	for _, tc := range cases {
@@ -221,13 +221,13 @@ func TestBackendGetRange(t *testing.T) {
 		length int64
 		want   error
 	}{
-		{name: "empty_key", key: "", offset: 0, length: 1, want: objectstore.ErrInvalidInput},
-		{name: "negative_offset", key: "obj", offset: -1, length: 4, want: objectstore.ErrInvalidInput},
-		{name: "zero_length", key: "obj", offset: 0, length: 0, want: objectstore.ErrInvalidInput},
-		{name: "negative_length", key: "obj", offset: 0, length: -5, want: objectstore.ErrInvalidInput},
-		{name: "missing_key", key: "absent", offset: 0, length: 4, want: objectstore.ErrNotFound},
-		{name: "offset_at_size", key: "obj", offset: int64(len(data)), length: 1, want: objectstore.ErrOutOfRange},
-		{name: "offset_beyond_size", key: "obj", offset: int64(len(data)) + 10, length: 4, want: objectstore.ErrOutOfRange},
+		{name: "empty_key", key: "", offset: 0, length: 1, want: backend.ErrInvalidInput},
+		{name: "negative_offset", key: "obj", offset: -1, length: 4, want: backend.ErrInvalidInput},
+		{name: "zero_length", key: "obj", offset: 0, length: 0, want: backend.ErrInvalidInput},
+		{name: "negative_length", key: "obj", offset: 0, length: -5, want: backend.ErrInvalidInput},
+		{name: "missing_key", key: "absent", offset: 0, length: 4, want: backend.ErrNotFound},
+		{name: "offset_at_size", key: "obj", offset: int64(len(data)), length: 1, want: backend.ErrOutOfRange},
+		{name: "offset_beyond_size", key: "obj", offset: int64(len(data)) + 10, length: 4, want: backend.ErrOutOfRange},
 	}
 
 	for _, tc := range errCases {
@@ -272,7 +272,7 @@ func TestBackendStatsAndReset(t *testing.T) {
 	if _, err := b.Head(ctx, "k"); err != nil {
 		t.Fatalf("Head() error = %v", err)
 	}
-	if _, err := b.Head(ctx, "missing"); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.Head(ctx, "missing"); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("Head(missing) error = %v", err)
 	}
 
@@ -325,7 +325,7 @@ func TestBackendHooksAndConcurrencyBarrier(t *testing.T) {
 		t.Fatalf("seed Put error = %v", err)
 	}
 
-	injected := objectstore.ErrRemoteUnavailable
+	injected := backend.ErrUnavailable
 
 	b.OnHead = func(context.Context, string) error { return injected }
 	if _, err := b.Head(ctx, "seed"); !errors.Is(err, injected) {
@@ -338,7 +338,7 @@ func TestBackendHooksAndConcurrencyBarrier(t *testing.T) {
 		t.Fatalf("Put with OnPut error = %v, want %v", err, injected)
 	}
 	b.OnPut = nil
-	if _, err := b.Head(ctx, "blocked"); !errors.Is(err, objectstore.ErrNotFound) {
+	if _, err := b.Head(ctx, "blocked"); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("blocked Put unexpectedly wrote object: err = %v", err)
 	}
 
@@ -442,19 +442,19 @@ func TestBackendConcurrentRace(t *testing.T) {
 				switch (id + i) % 4 {
 				case 0:
 					if err := b.Put(ctx, key, strings.NewReader(payload), int64(len(payload)), map[string]string{
-						objectstore.RemoteMetaSHA256Key: "deadbeef",
+						backend.MetaSHA256Key: "deadbeef",
 					}); err != nil {
 						t.Errorf("Put(%q) error = %v", key, err)
 					}
 				case 1:
 					_, err := b.Head(ctx, key)
-					if err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+					if err != nil && !errors.Is(err, backend.ErrNotFound) {
 						t.Errorf("Head(%q) unexpected error = %v", key, err)
 					}
 				case 2:
 					rc, err := b.GetRange(ctx, key, 0, 16)
 					if err != nil {
-						if !errors.Is(err, objectstore.ErrNotFound) && !errors.Is(err, objectstore.ErrOutOfRange) {
+						if !errors.Is(err, backend.ErrNotFound) && !errors.Is(err, backend.ErrOutOfRange) {
 							t.Errorf("GetRange(%q) unexpected error = %v", key, err)
 						}
 						continue
