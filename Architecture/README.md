@@ -14,7 +14,6 @@ flowchart TD
         sandbox["sandbox"]
         volume["volume"]
         egress["egress"]
-        git["git"]
         oci["oci"]
         layer["layer"]
         objstore["object-store"]
@@ -33,10 +32,7 @@ flowchart TD
     sandbox --> volume
     sandbox --> egress
 
-    volume --> git
-    volume --> oci
-
-    git --> layer
+    volume --> layer
     oci --> layer
 
     layer --> objstore
@@ -48,8 +44,7 @@ flowchart TD
 | `egress` | *(none)* | Sandbox network isolation, L7 proxy, secret vault & redacted audit |
 | `layer` | `object-store` | Immutable file layers, stacking, whiteout/opaque, persistent upper & seal |
 | `oci` | `layer` | OCI image pull, digest verification, tag catalog & GC |
-| `git` | `layer` | Commit DAG, branches, diff, merge, subpath merge & GC |
-| `volume` | `git`, `oci` | Logical volumes, quotas, subpath read/write & merge |
+| `volume` | `layer` | Logical volumes, commit DAG, branches, tags, real-time quotas, diff, merge, subpath read/write & merge, async layer reclaim |
 | `sandbox` | `volume`, `egress` | Multi-volume isolated sandbox runtime, hot-mount, exec & hot-commit |
 | `control` | `volume`, `oci`, `sandbox`, `layer`, `egress` | Sessions/leases, sandbox orchestration, coordinated GC & API |
 | `mount` | `control` | Per-mount POSIX sync filesystem process |

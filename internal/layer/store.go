@@ -124,6 +124,21 @@ type DirEntry struct {
 	Kind Kind
 }
 
+type DiffKind string
+
+const (
+	DiffAdded    DiffKind = "added"
+	DiffModified DiffKind = "modified"
+	DiffDeleted  DiffKind = "deleted"
+)
+
+type DiffEntry struct {
+	Path    string
+	Kind    DiffKind
+	OldKind Kind
+	NewKind Kind
+}
+
 type Options struct {
 	DB            *pgxpool.Pool
 	Objects       objectstore.Store
@@ -174,6 +189,8 @@ type Store interface {
 	WriteAt(ctx context.Context, id LayerID, ino Ino, src []byte, off int64) (int, error)
 	Truncate(ctx context.Context, id LayerID, ino Ino, size int64) error
 	WriteFile(ctx context.Context, id LayerID, ino Ino, r io.Reader) (int64, error)
+
+	Diff(ctx context.Context, baseID, targetID LayerID, subpath string) ([]DiffEntry, error)
 }
 
 var _ Store = (*pgStore)(nil)
