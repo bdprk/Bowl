@@ -36,3 +36,15 @@ sql:
         emit_json_tags: false
         emit_empty_slices: true
         omit_unused_structs: true
+  - engine: "postgresql"
+    schema: "internal/oci/metadata/sql/migrations"
+    queries: "internal/oci/metadata/sql/queries"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "internal/oci/metadata/sqlcgen"
+        sql_package: "pgx/v5"
+        emit_interface: false
+        emit_json_tags: false
+        emit_empty_slices: true
+        omit_unused_structs: true
