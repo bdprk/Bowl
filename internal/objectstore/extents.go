@@ -36,7 +36,7 @@ func ExtentsSize(extents []Extent) (int64, error) {
 
 func ReadExtents(ctx context.Context, s Store, extents []Extent, dst []byte, off int64) (int, error) {
 	if ctx == nil {
-		ctx = context.Background()
+		return 0, ErrNilContext
 	}
 	if s == nil {
 		return 0, fmt.Errorf("%w: store must not be nil", ErrInvalidInput)
@@ -107,7 +107,7 @@ type ExtentReader struct {
 
 func NewExtentReader(ctx context.Context, s Store, extents []Extent) (*ExtentReader, error) {
 	if ctx == nil {
-		ctx = context.Background()
+		return nil, ErrNilContext
 	}
 	if s == nil {
 		return nil, fmt.Errorf("%w: store must not be nil", ErrInvalidInput)

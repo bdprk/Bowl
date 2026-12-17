@@ -136,18 +136,9 @@ func TestShardPrefix(t *testing.T) {
 	}
 }
 
-func TestRemoteObjectKeyAndLocalObjectRelPath(t *testing.T) {
+func TestLocalObjectRelPath(t *testing.T) {
 	key := objectstore.ObjectKey("0195f1a2-3b4c-7d8e-9f0a-1b2c3d4e5f6a")
 	h0, h1 := objectstore.ShardPrefix(key)
-
-	remoteKey, err := objectstore.RemoteObjectKey(key)
-	if err != nil {
-		t.Fatalf("RemoteObjectKey(%q) error = %v", key, err)
-	}
-	wantRemote := fmt.Sprintf("objects/%s/%s/%s", h0, h1, key)
-	if remoteKey != wantRemote {
-		t.Fatalf("RemoteObjectKey(%q) = %q, want %q", key, remoteKey, wantRemote)
-	}
 
 	localPath, err := objectstore.LocalObjectRelPath(key)
 	if err != nil {
@@ -159,9 +150,6 @@ func TestRemoteObjectKeyAndLocalObjectRelPath(t *testing.T) {
 	}
 
 	for _, bad := range []objectstore.ObjectKey{"", ".", "..", "a/b", objectstore.ObjectKey(strings.Repeat("x", 129))} {
-		if _, err := objectstore.RemoteObjectKey(bad); !errors.Is(err, objectstore.ErrInvalidInput) {
-			t.Fatalf("RemoteObjectKey(%q) error = %v, want ErrInvalidInput", bad, err)
-		}
 		if _, err := objectstore.LocalObjectRelPath(bad); !errors.Is(err, objectstore.ErrInvalidInput) {
 			t.Fatalf("LocalObjectRelPath(%q) error = %v, want ErrInvalidInput", bad, err)
 		}

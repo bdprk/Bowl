@@ -55,14 +55,6 @@ func byteToHex(b byte) string {
 	return string([]byte{hexDigits[b>>4], hexDigits[b&0x0f]})
 }
 
-func RemoteObjectKey(key ObjectKey) (string, error) {
-	if err := ValidateKey(key); err != nil {
-		return "", err
-	}
-	h0, h1 := ShardPrefix(key)
-	return "objects/" + h0 + "/" + h1 + "/" + string(key), nil
-}
-
 func LocalObjectRelPath(key ObjectKey) (string, error) {
 	if err := ValidateKey(key); err != nil {
 		return "", err
