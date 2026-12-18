@@ -25,6 +25,7 @@ type memBlockBackend struct {
 	blockSize uint32
 	readOnly  bool
 	id        string
+	reads     atomic.Int64
 	flushes   atomic.Int64
 	discards  []discardRecord
 }
@@ -39,6 +40,7 @@ func newMemBlockBackend(size int, blockSize uint32, readOnly bool, id string) *m
 }
 
 func (b *memBlockBackend) ReadAt(p []byte, off int64) (int, error) {
+	b.reads.Add(1)
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if off < 0 || off+int64(len(p)) > int64(len(b.data)) {
@@ -1177,5 +1179,40 @@ func TestMockDriverAndValidation(t *testing.T) {
 	}
 	if err := srv.Close(); err != nil {
 		t.Fatalf("mock second Close: %v", err)
+	}
+}
+
+func TestScatterGatherReadCoalescing(t *testing.T) {
+	backend := newMemBlockBackend(64*1024, 512, false, "sg-disk")
+	for i := range backend.data {
+		backend.data[i] = byte((i*13 + 7) & 0xff)
+	}
+	q := newVirtQueue(0, backend, NewMemoryTable(), 64)
+
+	c0 := make([]byte, 4096)
+	c1 := make([]byte, 4096)
+	c2 := make([]byte, 4096)
+	c3 := make([]byte, 4096)
+	status := []byte{0xff}
+
+	comp := q.handleRead(&parsedBlkReq{
+		head:        1,
+		header:      virtioBlkReqHeader{reqType: VirtioBlkTIn, sector: 8},
+		writeChunks: [][]byte{c0, nil, c1, c2, c3},
+		statusByte:  status,
+	})
+	if status[0] != VirtioBlkSOK || comp.usedLen != 16384+1 {
+		t.Fatalf("handleRead = (status=%d, usedLen=%d), want (OK, 16385)", status[0], comp.usedLen)
+	}
+	if got := backend.reads.Load(); got != 1 {
+		t.Fatalf("backend ReadAt count = %d, want 1 coalesced read", got)
+	}
+
+	baseOff := 8 * VirtioBlkSectorSize
+	if !bytes.Equal(c0, backend.data[baseOff:baseOff+4096]) ||
+		!bytes.Equal(c1, backend.data[baseOff+4096:baseOff+8192]) ||
+		!bytes.Equal(c2, backend.data[baseOff+8192:baseOff+12288]) ||
+		!bytes.Equal(c3, backend.data[baseOff+12288:baseOff+16384]) {
+		t.Fatalf("scatter-gather coalesced read data mismatch")
 	}
 }

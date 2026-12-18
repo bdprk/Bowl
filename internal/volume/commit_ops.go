@@ -238,6 +238,22 @@ func (s *pgStore) ReadExtent(ctx context.Context, ext layer.FileExtent, dst []by
 	return n, mapLayerErr(err)
 }
 
+func (s *pgStore) ReadExtentBatch(ctx context.Context, reqs []layer.ExtentReadRequest) ([]layer.ExtentReadResult, error) {
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	results, err := s.layers.ReadExtentBatch(ctx, reqs)
+	for i := range results {
+		if results[i].Err != nil {
+			results[i].Err = mapLayerErr(results[i].Err)
+		}
+	}
+	return results, mapLayerErr(err)
+}
+
 func (s *pgStore) OpenUpper(ctx context.Context, volID VolumeID, baseRef string) (*Upper, error) {
 	if ctx == nil {
 		return nil, ErrNilContext

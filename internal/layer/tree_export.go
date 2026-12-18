@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/starsrc/bowl/internal/layer/metadata/sqlcgen"
+	"github.com/starsrc/bowl/internal/objectstore"
 )
 
 const exportBatchSize = 4096
@@ -298,4 +299,137 @@ func (s *pgStore) ReadExtent(ctx context.Context, ext FileExtent, dst []byte, re
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+func (s *pgStore) ReadExtentBatch(ctx context.Context, reqs []ExtentReadRequest) ([]ExtentReadResult, error) {
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+
+	type plannedReq struct {
+		reqIdx int
+		want   int
+		hitEOF bool
+	}
+
+	results := make([]ExtentReadResult, len(reqs))
+	objReqs := make([]objectstore.ReadRequest, 0, len(reqs))
+	planned := make([]plannedReq, 0, len(reqs))
+
+	for i, req := range reqs {
+		if err := validateFileExtentItem(req.Extent, 0); err != nil {
+			results[i].Err = err
+			continue
+		}
+		if req.RelOff < 0 {
+			results[i].Err = fmt.Errorf("%w: negative relative offset %d", ErrOutOfRange, req.RelOff)
+			continue
+		}
+		if len(req.Dst) == 0 {
+			continue
+		}
+		if req.RelOff >= req.Extent.Length {
+			results[i].Err = io.EOF
+			continue
+		}
+
+		avail := req.Extent.Length - req.RelOff
+		want := int64(len(req.Dst))
+		hitEOF := false
+		if want > avail {
+			want = avail
+			hitEOF = true
+		}
+
+		objReqs = append(objReqs, objectstore.ReadRequest{
+			Key:    req.Extent.Key,
+			Offset: req.Extent.ObjectOffset + req.RelOff,
+			Dst:    req.Dst[:want],
+		})
+		planned = append(planned, plannedReq{
+			reqIdx: i,
+			want:   int(want),
+			hitEOF: hitEOF,
+		})
+	}
+
+	if len(objReqs) == 0 {
+		return results, nil
+	}
+	if len(objReqs) == 1 {
+		p := planned[0]
+		o := objReqs[0]
+		n, err := readObjectExact(ctx, s.objects, o.Key, o.Dst, o.Offset)
+		if err == nil && p.hitEOF {
+			err = io.EOF
+		}
+		results[p.reqIdx] = ExtentReadResult{N: n, Err: err}
+		return results, nil
+	}
+
+	objRes, err := s.objects.ReadBatch(ctx, objReqs)
+	if err != nil {
+		return results, err
+	}
+	if len(objRes) != len(objReqs) {
+		return results, fmt.Errorf(
+			"%w: ReadBatch returned %d results for %d requests",
+			ErrIntegrityMismatch,
+			len(objRes),
+			len(objReqs),
+		)
+	}
+
+	for j, p := range planned {
+		o := objReqs[j]
+		res := objRes[j]
+		if res.N == p.want && (res.Err == nil || errors.Is(res.Err, io.EOF)) {
+			var outErr error
+			if p.hitEOF {
+				outErr = io.EOF
+			}
+			results[p.reqIdx] = ExtentReadResult{N: res.N, Err: outErr}
+			continue
+		}
+		if res.Err != nil {
+			mappedErr := res.Err
+			if errors.Is(res.Err, io.EOF) {
+				mappedErr = fmt.Errorf(
+					"%w: object %s truncated at offset %d (expected %d bytes, read %d)",
+					ErrIntegrityMismatch,
+					o.Key,
+					o.Offset,
+					p.want,
+					res.N,
+				)
+			}
+			results[p.reqIdx] = ExtentReadResult{N: res.N, Err: mappedErr}
+			continue
+		}
+		if res.N == 0 {
+			results[p.reqIdx] = ExtentReadResult{
+				N: 0,
+				Err: fmt.Errorf(
+					"%w: object %s returned zero bytes at offset %d",
+					ErrIntegrityMismatch,
+					o.Key,
+					o.Offset,
+				),
+			}
+			continue
+		}
+		remN, remErr := readObjectExact(ctx, s.objects, o.Key, o.Dst[res.N:], o.Offset+int64(res.N))
+		if remErr == nil && p.hitEOF {
+			remErr = io.EOF
+		}
+		results[p.reqIdx] = ExtentReadResult{N: res.N + remN, Err: remErr}
+	}
+
+	return results, nil
 }

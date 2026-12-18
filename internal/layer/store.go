@@ -218,6 +218,18 @@ type Store interface {
 	ExportTree(ctx context.Context, id LayerID) ([]ExportedInode, error)
 	ExportTreeDelta(ctx context.Context, baseID, targetID LayerID) (TreeDelta, error)
 	ReadExtent(ctx context.Context, ext FileExtent, dst []byte, relOff int64) (int, error)
+	ReadExtentBatch(ctx context.Context, reqs []ExtentReadRequest) ([]ExtentReadResult, error)
+}
+
+type ExtentReadRequest struct {
+	Extent FileExtent
+	RelOff int64
+	Dst    []byte
+}
+
+type ExtentReadResult struct {
+	N   int
+	Err error
 }
 
 var _ Store = (*pgStore)(nil)

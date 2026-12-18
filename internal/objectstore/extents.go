@@ -66,31 +66,37 @@ func ReadExtents(ctx context.Context, s Store, extents []Extent, dst []byte, off
 		hitEOF = true
 	}
 
-	readTotal := 0
+	var reqs []ReadRequest
+	planned := int64(0)
 	var extStart int64
 	for _, ext := range extents {
 		if ext.Length == 0 {
 			continue
 		}
 		extEnd := extStart + ext.Length
-		curOff := off + int64(readTotal)
+		curOff := off + planned
 		if curOff >= extEnd {
 			extStart = extEnd
 			continue
 		}
 		inExtOff := curOff - extStart
-		toRead := min(ext.Length-inExtOff, want-int64(readTotal))
-		n, err := readExtentExact(ctx, s, ext.Key, dst[readTotal:readTotal+int(toRead)], ext.Offset+inExtOff)
-		readTotal += n
-		if err != nil {
-			return readTotal, err
-		}
-		if int64(readTotal) == want {
+		toRead := min(ext.Length-inExtOff, want-planned)
+		reqs = append(reqs, ReadRequest{
+			Key:    ext.Key,
+			Offset: ext.Offset + inExtOff,
+			Dst:    dst[planned : planned+toRead],
+		})
+		planned += toRead
+		if planned == want {
 			break
 		}
 		extStart = extEnd
 	}
 
+	readTotal, err := readRequestsExact(ctx, s, reqs)
+	if err != nil {
+		return readTotal, err
+	}
 	if hitEOF {
 		return readTotal, io.EOF
 	}
@@ -174,25 +180,92 @@ func (r *ExtentReader) ReadAt(dst []byte, off int64) (int, error) {
 		return r.ends[i] > off
 	})
 
-	readTotal := 0
-	for i := idx; i < len(r.extents) && int64(readTotal) < want; i++ {
+	var reqs []ReadRequest
+	planned := int64(0)
+	for i := idx; i < len(r.extents) && planned < want; i++ {
 		ext := r.extents[i]
 		var extStart int64
 		if i > 0 {
 			extStart = r.ends[i-1]
 		}
-		curOff := off + int64(readTotal)
+		curOff := off + planned
 		inExtOff := curOff - extStart
-		toRead := min(ext.Length-inExtOff, want-int64(readTotal))
-		n, err := readExtentExact(r.ctx, r.store, ext.Key, dst[readTotal:readTotal+int(toRead)], ext.Offset+inExtOff)
-		readTotal += n
-		if err != nil {
-			return readTotal, err
-		}
+		toRead := min(ext.Length-inExtOff, want-planned)
+		reqs = append(reqs, ReadRequest{
+			Key:    ext.Key,
+			Offset: ext.Offset + inExtOff,
+			Dst:    dst[planned : planned+toRead],
+		})
+		planned += toRead
 	}
 
+	readTotal, err := readRequestsExact(r.ctx, r.store, reqs)
+	if err != nil {
+		return readTotal, err
+	}
 	if hitEOF {
 		return readTotal, io.EOF
+	}
+	return readTotal, nil
+}
+
+func readRequestsExact(ctx context.Context, s Store, reqs []ReadRequest) (int, error) {
+	if len(reqs) == 0 {
+		return 0, nil
+	}
+	if len(reqs) == 1 {
+		req := reqs[0]
+		return readExtentExact(ctx, s, req.Key, req.Dst, req.Offset)
+	}
+
+	results, err := s.ReadBatch(ctx, reqs)
+	if err != nil {
+		return 0, err
+	}
+	if len(results) != len(reqs) {
+		return 0, fmt.Errorf(
+			"%w: ReadBatch returned %d results for %d requests",
+			ErrIntegrityMismatch,
+			len(results),
+			len(reqs),
+		)
+	}
+
+	readTotal := 0
+	for i, req := range reqs {
+		res := results[i]
+		if res.N == len(req.Dst) && (res.Err == nil || errors.Is(res.Err, io.EOF)) {
+			readTotal += res.N
+			continue
+		}
+		if res.Err != nil {
+			readTotal += res.N
+			if errors.Is(res.Err, io.EOF) {
+				return readTotal, fmt.Errorf(
+					"%w: extent %s truncated at offset %d (expected %d bytes, read %d)",
+					ErrIntegrityMismatch,
+					req.Key,
+					req.Offset,
+					len(req.Dst),
+					res.N,
+				)
+			}
+			return readTotal, res.Err
+		}
+		if res.N == 0 {
+			return readTotal, fmt.Errorf(
+				"%w: extent %s returned zero bytes at offset %d",
+				ErrIntegrityMismatch,
+				req.Key,
+				req.Offset,
+			)
+		}
+		readTotal += res.N
+		remN, remErr := readExtentExact(ctx, s, req.Key, req.Dst[res.N:], req.Offset+int64(res.N))
+		readTotal += remN
+		if remErr != nil {
+			return readTotal, remErr
+		}
 	}
 	return readTotal, nil
 }

@@ -606,6 +606,8 @@ func totalChunkBytes(chunks [][]byte) int64 {
 	return total
 }
 
+const maxCoalesceReadBytes = 16 << 20
+
 func (q *virtQueue) handleRead(req *parsedBlkReq) completedReq {
 	if req.header.sector > math.MaxInt64/VirtioBlkSectorSize {
 		req.statusByte[0] = VirtioBlkSIOErr
@@ -618,6 +620,48 @@ func (q *virtQueue) handleRead(req *parsedBlkReq) completedReq {
 		req.statusByte[0] = VirtioBlkSIOErr
 		return completedReq{head: req.head, usedLen: 1}
 	}
+
+	nonEmpty := 0
+	var singleChunk []byte
+	for _, chunk := range req.writeChunks {
+		if len(chunk) > 0 {
+			nonEmpty++
+			singleChunk = chunk
+		}
+	}
+	if nonEmpty == 0 {
+		req.statusByte[0] = VirtioBlkSOK
+		return completedReq{head: req.head, usedLen: 1}
+	}
+	if nonEmpty == 1 {
+		n, err := q.backend.ReadAt(singleChunk, off)
+		if (err != nil && !(errors.Is(err, io.EOF) && n == len(singleChunk))) || n != len(singleChunk) {
+			req.statusByte[0] = VirtioBlkSIOErr
+			return completedReq{head: req.head, usedLen: 1}
+		}
+		req.statusByte[0] = VirtioBlkSOK
+		return completedReq{head: req.head, usedLen: uint32(n) + 1}
+	}
+
+	if total <= maxCoalesceReadBytes {
+		buf := make([]byte, int(total))
+		n, err := q.backend.ReadAt(buf, off)
+		if (err != nil && !(errors.Is(err, io.EOF) && n == len(buf))) || n != len(buf) {
+			req.statusByte[0] = VirtioBlkSIOErr
+			return completedReq{head: req.head, usedLen: 1}
+		}
+		pos := 0
+		for _, chunk := range req.writeChunks {
+			if len(chunk) == 0 {
+				continue
+			}
+			copy(chunk, buf[pos:pos+len(chunk)])
+			pos += len(chunk)
+		}
+		req.statusByte[0] = VirtioBlkSOK
+		return completedReq{head: req.head, usedLen: uint32(pos) + 1}
+	}
+
 	var written uint32
 	for _, chunk := range req.writeChunks {
 		if len(chunk) == 0 {

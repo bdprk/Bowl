@@ -1,18 +1,6 @@
 version: "2"
 sql:
   - engine: "postgresql"
-    schema: "internal/objectstore/metadata/sql/migrations"
-    queries: "internal/objectstore/metadata/sql/queries"
-    gen:
-      go:
-        package: "sqlcgen"
-        out: "internal/objectstore/metadata/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_interface: false
-        emit_json_tags: false
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
     schema: "internal/layer/metadata/sql/migrations"
     queries: "internal/layer/metadata/sql/queries"
     gen:

@@ -146,6 +146,24 @@ func (m *memObjectStore) ReadAt(ctx context.Context, key objectstore.ObjectKey, 
 	return n, nil
 }
 
+func (m *memObjectStore) ReadBatch(ctx context.Context, reqs []objectstore.ReadRequest) ([]objectstore.ReadResult, error) {
+	if ctx == nil {
+		return nil, objectstore.ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	results := make([]objectstore.ReadResult, len(reqs))
+	for i, req := range reqs {
+		n, err := m.ReadAt(ctx, req.Key, req.Dst, req.Offset)
+		results[i] = objectstore.ReadResult{N: n, Err: err}
+	}
+	return results, nil
+}
+
 func (m *memObjectStore) Delete(ctx context.Context, key objectstore.ObjectKey) error {
 	if ctx == nil {
 		return objectstore.ErrNilContext

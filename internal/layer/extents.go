@@ -269,34 +269,119 @@ func readFileExtents(ctx context.Context, s objectstore.Store, extents []FileExt
 		return extents[i].FileOffset+extents[i].Length > off
 	})
 
-	readTotal := 0
-	for int64(readTotal) < want {
-		curOff := off + int64(readTotal)
-		remaining := want - int64(readTotal)
+	type readPiece struct {
+		dstOffset int
+		length    int
+		isHole    bool
+		reqIdx    int
+	}
+
+	var pieces []readPiece
+	var objReqs []objectstore.ReadRequest
+	planned := int64(0)
+	for planned < want {
+		curOff := off + planned
+		remaining := want - planned
 
 		if idx >= len(extents) {
-			clear(dst[readTotal : readTotal+int(remaining)])
-			readTotal += int(remaining)
+			clear(dst[planned : planned+remaining])
+			pieces = append(pieces, readPiece{dstOffset: int(planned), length: int(remaining), isHole: true})
+			planned += remaining
 			break
 		}
 
 		ext := extents[idx]
 		if curOff < ext.FileOffset {
 			holeLen := min(ext.FileOffset-curOff, remaining)
-			clear(dst[readTotal : readTotal+int(holeLen)])
-			readTotal += int(holeLen)
+			clear(dst[planned : planned+holeLen])
+			pieces = append(pieces, readPiece{dstOffset: int(planned), length: int(holeLen), isHole: true})
+			planned += holeLen
 			continue
 		}
 
 		inExtOff := curOff - ext.FileOffset
 		toRead := min(ext.Length-inExtOff, remaining)
-		n, err := readObjectExact(ctx, s, ext.Key, dst[readTotal:readTotal+int(toRead)], ext.ObjectOffset+inExtOff)
-		readTotal += n
-		if err != nil {
-			return readTotal, err
-		}
+		reqIdx := len(objReqs)
+		objReqs = append(objReqs, objectstore.ReadRequest{
+			Key:    ext.Key,
+			Offset: ext.ObjectOffset + inExtOff,
+			Dst:    dst[planned : planned+toRead],
+		})
+		pieces = append(pieces, readPiece{dstOffset: int(planned), length: int(toRead), reqIdx: reqIdx})
+		planned += toRead
 		if curOff+toRead >= ext.FileOffset+ext.Length {
 			idx++
+		}
+	}
+
+	readTotal := 0
+	if len(objReqs) == 0 {
+		readTotal = int(planned)
+	} else if len(objReqs) == 1 {
+		for _, p := range pieces {
+			if p.isHole {
+				readTotal += p.length
+				continue
+			}
+			o := objReqs[p.reqIdx]
+			n, err := readObjectExact(ctx, s, o.Key, o.Dst, o.Offset)
+			readTotal += n
+			if err != nil {
+				return readTotal, err
+			}
+		}
+	} else {
+		objRes, err := s.ReadBatch(ctx, objReqs)
+		if err != nil {
+			return 0, err
+		}
+		if len(objRes) != len(objReqs) {
+			return 0, fmt.Errorf(
+				"%w: ReadBatch returned %d results for %d requests",
+				ErrIntegrityMismatch,
+				len(objRes),
+				len(objReqs),
+			)
+		}
+		for _, p := range pieces {
+			if p.isHole {
+				readTotal += p.length
+				continue
+			}
+			o := objReqs[p.reqIdx]
+			res := objRes[p.reqIdx]
+			if res.N == len(o.Dst) && (res.Err == nil || errors.Is(res.Err, io.EOF)) {
+				readTotal += res.N
+				continue
+			}
+			if res.Err != nil {
+				readTotal += res.N
+				if errors.Is(res.Err, io.EOF) {
+					return readTotal, fmt.Errorf(
+						"%w: object %s truncated at offset %d (expected %d bytes, read %d)",
+						ErrIntegrityMismatch,
+						o.Key,
+						o.Offset,
+						len(o.Dst),
+						res.N,
+					)
+				}
+				return readTotal, res.Err
+			}
+			if res.N == 0 {
+				return readTotal, fmt.Errorf(
+					"%w: object %s returned zero bytes at offset %d",
+					ErrIntegrityMismatch,
+					o.Key,
+					o.Offset,
+				)
+			}
+			readTotal += res.N
+			remN, remErr := readObjectExact(ctx, s, o.Key, o.Dst[res.N:], o.Offset+int64(res.N))
+			readTotal += remN
+			if remErr != nil {
+				return readTotal, remErr
+			}
 		}
 	}
 

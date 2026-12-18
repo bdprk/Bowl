@@ -95,7 +95,6 @@ func newTestLayerStore(t *testing.T) layer.Store {
 	ctx := context.Background()
 
 	objects, err := objectstore.New(ctx, objectstore.Options{
-		DB:      pool,
 		DataDir: t.TempDir(),
 	})
 	if err != nil {

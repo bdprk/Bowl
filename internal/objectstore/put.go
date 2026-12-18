@@ -8,15 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
-
-	"github.com/starsrc/bowl/internal/objectstore/metadata/sqlcgen"
 )
 
-const (
-	writeBufSize    = 32 << 10
-	rollbackTimeout = 10 * time.Second
-)
+const writeBufSize = 32 << 10
 
 type ctxReader struct {
 	ctx context.Context
@@ -131,15 +125,6 @@ func (s *localStore) writeSingleObject(ctx context.Context, br *bufio.Reader, co
 	}
 	renamed = true
 
-	if err := s.queries.InsertObject(ctx, sqlcgen.InsertObjectParams{
-		Key:       string(key),
-		Size:      written,
-		CreatedAt: time.Now().UnixNano(),
-	}); err != nil {
-		_ = os.Remove(finalPath)
-		return Extent{}, err
-	}
-
 	return Extent{
 		Key:    key,
 		Offset: 0,
@@ -148,13 +133,7 @@ func (s *localStore) writeSingleObject(ctx context.Context, br *bufio.Reader, co
 }
 
 func (s *localStore) rollbackExtents(extents []Extent) {
-	if len(extents) == 0 {
-		return
-	}
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
-	defer cancel()
 	for _, ext := range extents {
-		_ = s.queries.DeleteObject(cleanupCtx, string(ext.Key))
 		if path, err := s.objectPath(ext.Key); err == nil {
 			_ = os.Remove(path)
 		}

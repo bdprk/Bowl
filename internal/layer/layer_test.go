@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,7 +37,6 @@ func newTestEnv(t *testing.T, maxObjSize, packThreshold int64) *testEnv {
 	ctx := context.Background()
 
 	objStore, err := objectstore.New(ctx, objectstore.Options{
-		DB:            pool,
 		DataDir:       dataDir,
 		MaxObjectSize: maxObjSize,
 	})
@@ -89,13 +89,13 @@ func (e *testEnv) counts(t *testing.T) tableCounts {
 		{"SELECT COUNT(*) FROM layer.pending_object_deletes", &c.pendingObjectDeletes},
 		{"SELECT COUNT(*) FROM layer.dirty_files", &c.dirtyFiles},
 		{"SELECT COUNT(*) FROM layer.created_objects", &c.createdObjects},
-		{"SELECT COUNT(*) FROM objectstore.objects", &c.storeObjects},
 	}
 	for _, q := range queries {
 		if err := e.pool.QueryRow(ctx, q.sql).Scan(q.dst); err != nil {
 			t.Fatalf("query %q failed: %v", q.sql, err)
 		}
 	}
+	c.storeObjects = int64(e.countDiskObjects(t))
 	return c
 }
 
@@ -103,7 +103,7 @@ func (e *testEnv) assertAllEmpty(t *testing.T) {
 	t.Helper()
 	c := e.counts(t)
 	if c != (tableCounts{}) {
-		t.Fatalf("expected all layer.* and objectstore.objects tables empty, got %+v", c)
+		t.Fatalf("expected all layer.* tables and objectstore files empty, got %+v", c)
 	}
 	diskFiles := e.countDiskObjects(t)
 	if diskFiles != 0 {
@@ -135,24 +135,28 @@ func (e *testEnv) countDiskObjects(t *testing.T) int {
 
 func (e *testEnv) listObjectStoreObjects(t *testing.T) map[objectstore.ObjectKey]int64 {
 	t.Helper()
-	ctx := context.Background()
-	rows, err := e.pool.Query(ctx, "SELECT key, size FROM objectstore.objects")
-	if err != nil {
-		t.Fatalf("list objectstore.objects: %v", err)
-	}
-	defer rows.Close()
-
+	objDir := filepath.Join(e.dataDir, "objects")
 	res := make(map[objectstore.ObjectKey]int64)
-	for rows.Next() {
-		var key string
-		var size int64
-		if err := rows.Scan(&key, &size); err != nil {
-			t.Fatalf("scan objectstore.objects: %v", err)
+	err := filepath.WalkDir(objDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
-		res[objectstore.ObjectKey(key)] = size
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("iterate objectstore.objects: %v", err)
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".data") {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		key := strings.TrimSuffix(d.Name(), ".data")
+		res[objectstore.ObjectKey(key)] = fi.Size()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", objDir, err)
 	}
 	return res
 }
@@ -2069,6 +2073,49 @@ func TestExportTreeAndReadExtent(t *testing.T) {
 	}
 	if _, err := s.ReadExtent(ctx, layer.FileExtent{Key: "bad/key", Length: 10}, make([]byte, 4), 0); !errors.Is(err, layer.ErrInvalidInput) {
 		t.Fatalf("ReadExtent(invalid extent) error = %v, want ErrInvalidInput", err)
+	}
+
+	if _, err := s.ReadExtentBatch(nil, nil); !errors.Is(err, layer.ErrNilContext) {
+		t.Fatalf("ReadExtentBatch(nil ctx) error = %v, want ErrNilContext", err)
+	}
+	if res, err := s.ReadExtentBatch(ctx, nil); err != nil || res != nil {
+		t.Fatalf("ReadExtentBatch(empty) = (%+v, %v), want (nil, nil)", res, err)
+	}
+	batchRecon := make([]byte, len(multiData))
+	batchReqs := make([]layer.ExtentReadRequest, 0, len(multiNode.Extents)+2)
+	for _, ext := range multiNode.Extents {
+		batchReqs = append(batchReqs, layer.ExtentReadRequest{
+			Extent: ext,
+			RelOff: 0,
+			Dst:    batchRecon[ext.FileOffset : ext.FileOffset+ext.Length],
+		})
+	}
+	overBatch := make([]byte, 300)
+	batchReqs = append(batchReqs,
+		layer.ExtentReadRequest{Extent: firstExt, RelOff: tailOff, Dst: overBatch},
+		layer.ExtentReadRequest{Extent: firstExt, RelOff: -1, Dst: make([]byte, 4)},
+	)
+	batchRes, err := s.ReadExtentBatch(ctx, batchReqs)
+	if err != nil {
+		t.Fatalf("ReadExtentBatch() error = %v", err)
+	}
+	if len(batchRes) != len(batchReqs) {
+		t.Fatalf("len(batchRes) = %d, want %d", len(batchRes), len(batchReqs))
+	}
+	for i, ext := range multiNode.Extents {
+		if batchRes[i].Err != nil || int64(batchRes[i].N) != ext.Length {
+			t.Fatalf("batchRes[%d] = %+v, want (%d, nil)", i, batchRes[i], ext.Length)
+		}
+	}
+	if !bytes.Equal(batchRecon, multiData) {
+		t.Fatalf("ReadExtentBatch reconstructed data mismatch")
+	}
+	eofIdx := len(multiNode.Extents)
+	if batchRes[eofIdx].N != 100 || !errors.Is(batchRes[eofIdx].Err, io.EOF) || !bytes.Equal(overBatch[:100], multiData[tailOff:firstExt.Length]) {
+		t.Fatalf("batchRes[eof] = %+v, want (100, io.EOF)", batchRes[eofIdx])
+	}
+	if !errors.Is(batchRes[eofIdx+1].Err, layer.ErrOutOfRange) {
+		t.Fatalf("batchRes[negOff].Err = %v, want ErrOutOfRange", batchRes[eofIdx+1].Err)
 	}
 
 	if err := s.Delete(ctx, lm.ID); err != nil {

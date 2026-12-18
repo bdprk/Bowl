@@ -131,17 +131,11 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 	pool := pgtest.OpenPool(t)
 
 	objects, err := objectstore.New(ctx, objectstore.Options{
-		DB:      pool,
 		DataDir: filepath.Join(t.TempDir(), "objects"),
 	})
 	if err != nil {
 		t.Fatalf("objectstore.New: %v", err)
 	}
-	t.Cleanup(func() {
-		if c, ok := objects.(io.Closer); ok {
-			_ = c.Close()
-		}
-	})
 
 	layers, err := layer.New(ctx, layer.Options{
 		DB:      pool,

@@ -190,27 +190,24 @@ func (d *CoWDevice) ID() string {
 	return d.id
 }
 
-func (d *CoWDevice) readBlockAtLayerLocked(lba uint64, dst []byte, includeActive bool, maxFrozenIdx int) error {
-	if includeActive && d.active != nil {
-		found, err := d.active.readBlock(lba, dst)
-		if err != nil {
-			return err
-		}
-		if found {
-			return nil
-		}
+func (d *CoWDevice) findDeltaLocked(lba uint64, includeActive bool, maxFrozenIdx int) *deltaStore {
+	if includeActive && d.active != nil && d.active.hasBlock(lba) {
+		return d.active
 	}
 	for i := maxFrozenIdx; i >= 0; i-- {
-		found, err := d.frozen[i].readBlock(lba, dst)
-		if err != nil {
-			return err
-		}
-		if found {
-			return nil
+		if d.frozen[i].hasBlock(lba) {
+			return d.frozen[i]
 		}
 	}
-	if d.committed != nil {
-		found, err := d.committed.readBlock(lba, dst)
+	if d.committed != nil && d.committed.hasBlock(lba) {
+		return d.committed
+	}
+	return nil
+}
+
+func (d *CoWDevice) readBlockAtLayerLocked(lba uint64, dst []byte, includeActive bool, maxFrozenIdx int) error {
+	if ds := d.findDeltaLocked(lba, includeActive, maxFrozenIdx); ds != nil {
+		found, err := ds.readBlock(lba, dst)
 		if err != nil {
 			return err
 		}
@@ -246,7 +243,7 @@ func (d *CoWDevice) readRangeLocked(p []byte, off int64, includeActive bool, max
 		eofErr = io.EOF
 	}
 
-	buf := make([]byte, d.blockSize)
+	var buf []byte
 	done := 0
 	for done < len(req) {
 		curOff := off + int64(done)
@@ -254,17 +251,45 @@ func (d *CoWDevice) readRangeLocked(p []byte, off int64, includeActive bool, max
 		inBlkOff := curOff % d.blockSize
 		take := min(int64(len(req)-done), d.blockSize-inBlkOff)
 
-		if inBlkOff == 0 && take == d.blockSize {
-			if err := d.readBlockAtLayerLocked(lba, req[done:done+int(take)], includeActive, maxFrozenIdx); err != nil {
-				return done, err
+		if ds := d.findDeltaLocked(lba, includeActive, maxFrozenIdx); ds != nil {
+			if inBlkOff == 0 && take == d.blockSize {
+				if _, err := ds.readBlock(lba, req[done:done+int(take)]); err != nil {
+					return done, err
+				}
+			} else {
+				if buf == nil {
+					buf = make([]byte, d.blockSize)
+				}
+				if _, err := ds.readBlock(lba, buf); err != nil {
+					return done, err
+				}
+				copy(req[done:done+int(take)], buf[inBlkOff:inBlkOff+take])
 			}
-		} else {
-			if err := d.readBlockAtLayerLocked(lba, buf, includeActive, maxFrozenIdx); err != nil {
-				return done, err
-			}
-			copy(req[done:done+int(take)], buf[inBlkOff:inBlkOff+take])
+			done += int(take)
+			continue
 		}
-		done += int(take)
+
+		runStart := done
+		runEnd := done + int(take)
+		for runEnd < len(req) {
+			nextOff := off + int64(runEnd)
+			nextLBA := uint64(nextOff / d.blockSize)
+			if d.findDeltaLocked(nextLBA, includeActive, maxFrozenIdx) != nil {
+				break
+			}
+			nextTake := min(int64(len(req)-runEnd), d.blockSize-(nextOff%d.blockSize))
+			runEnd += int(nextTake)
+		}
+
+		dst := req[runStart:runEnd]
+		n, err := d.base.ReadAt(dst, curOff)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return done + n, err
+		}
+		if n < len(dst) {
+			clear(dst[n:])
+		}
+		done = runEnd
 	}
 	return done, eofErr
 }

@@ -214,6 +214,7 @@ type Store interface {
 	RetryCommitCache(ctx context.Context, volID VolumeID, commitID CommitID, opts task.RetryOptions) (Commit, error)
 	WaitCommitReady(ctx context.Context, volID VolumeID, commitID CommitID) (Commit, error)
 	ReadExtent(ctx context.Context, ext layer.FileExtent, dst []byte, relOff int64) (int, error)
+	ReadExtentBatch(ctx context.Context, reqs []layer.ExtentReadRequest) ([]layer.ExtentReadResult, error)
 
 	CreateBranch(ctx context.Context, volID VolumeID, name, fromRef string) (Branch, error)
 	GetBranch(ctx context.Context, volID VolumeID, name string) (Branch, error)

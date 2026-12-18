@@ -50,7 +50,7 @@ flowchart TD
 
 | Module | Depends On | Role |
 | --- | --- | --- |
-| `object-store` | *(none)* | Immutable object local staging, bounded FD read cache, range lazy-read, async cloud sync, evict/delete/GC |
+| `object-store` | *(none)* | Stateless zero-lock immutable local object store (sharded FS as metadata), atomic chunked Put, key-grouped ReadBatch & idempotent Delete |
 | `egress` | *(none)* | Sandbox network isolation, L7 proxy, AES-GCM secret vault, on-demand TLS MITM & redacted audit |
 | `task` | *(none)* | Transactional Outbox async task engine, 4-state lifecycle, fenced lease runner, dependencies & audit logs |
 | `layer` | `object-store` | Pure CoW POSIX snapshots, O(1) clone, persistent upper, batch writes, tree/delta export, pack & seal, diff, refcounted reclaim |

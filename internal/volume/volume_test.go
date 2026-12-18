@@ -58,7 +58,6 @@ func newTestEnv(t *testing.T) *testEnv {
 	ctx := context.Background()
 
 	objStore, err := objectstore.New(ctx, objectstore.Options{
-		DB:      pool,
 		DataDir: t.TempDir(),
 	})
 	if err != nil {
@@ -1549,7 +1548,6 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 	ctx := context.Background()
 
 	objStore, err := objectstore.New(ctx, objectstore.Options{
-		DB:      pool,
 		DataDir: t.TempDir(),
 	})
 	if err != nil {

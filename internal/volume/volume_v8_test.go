@@ -190,6 +190,29 @@ func TestReadExtentPassthrough(t *testing.T) {
 	if err != nil || n != 6 || string(buf) != "456789" {
 		t.Fatalf("ReadExtent() = (%d, %q, %v), want (6, 456789, nil)", n, string(buf), err)
 	}
+
+	if _, err := env.store.ReadExtentBatch(nil, nil); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("ReadExtentBatch(nil ctx) = %v, want ErrNilContext", err)
+	}
+	b1 := make([]byte, 4)
+	b2 := make([]byte, 6)
+	batchRes, err := env.store.ReadExtentBatch(ctx, []layer.ExtentReadRequest{
+		{Extent: ext, RelOff: 0, Dst: b1},
+		{Extent: ext, RelOff: 10, Dst: b2},
+		{Extent: ext, RelOff: -1, Dst: make([]byte, 2)},
+	})
+	if err != nil || len(batchRes) != 3 {
+		t.Fatalf("ReadExtentBatch() = (%+v, %v)", batchRes, err)
+	}
+	if batchRes[0].Err != nil || batchRes[0].N != 4 || string(b1) != "0123" {
+		t.Fatalf("batchRes[0] = %+v data=%q", batchRes[0], string(b1))
+	}
+	if batchRes[1].Err != nil || batchRes[1].N != 6 || string(b2) != "abcdef" {
+		t.Fatalf("batchRes[1] = %+v data=%q", batchRes[1], string(b2))
+	}
+	if !errors.Is(batchRes[2].Err, layer.ErrOutOfRange) {
+		t.Fatalf("batchRes[2].Err = %v, want layer.ErrOutOfRange", batchRes[2].Err)
+	}
 }
 
 func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {

@@ -37,17 +37,11 @@ func setupTestEnv(t *testing.T) *testEnv {
 	ctx := context.Background()
 	pool := pgtest.OpenPool(t)
 	objects, err := objectstore.New(ctx, objectstore.Options{
-		DB:      pool,
 		DataDir: filepath.Join(t.TempDir(), "objects"),
 	})
 	if err != nil {
 		t.Fatalf("objectstore.New: %v", err)
 	}
-	t.Cleanup(func() {
-		if closer, ok := objects.(interface{ Close() error }); ok {
-			_ = closer.Close()
-		}
-	})
 	layers, err := layer.New(ctx, layer.Options{
 		DB:      pool,
 		Objects: objects,

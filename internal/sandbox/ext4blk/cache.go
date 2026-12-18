@@ -32,6 +32,10 @@ type ExtentReader interface {
 	ReadExtent(ctx context.Context, ext layer.FileExtent, dst []byte, relOff int64) (int, error)
 }
 
+type BatchExtentReader interface {
+	ReadExtentBatch(ctx context.Context, reqs []layer.ExtentReadRequest) ([]layer.ExtentReadResult, error)
+}
+
 type metaIndexEntry struct {
 	lba     uint64
 	fileOff int64
@@ -429,15 +433,16 @@ func (s *SharedImage) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 	clear(req)
 
 	bs := int64(s.entry.blockSize)
+	var batch []layer.ExtentReadRequest
 	done := 0
 	for done < len(req) {
 		curOff := off + int64(done)
 		lba := uint64(curOff / bs)
 		inBlkOff := curOff % bs
 		take := min(int64(len(req)-done), bs-inBlkOff)
-		dst := req[done : done+int(take)]
 
 		if fileOff, ok := findMetaBlock(s.entry.metaIndex, lba); ok {
+			dst := req[done : done+int(take)]
 			n, err := s.entry.metaFile.ReadAt(dst, fileOff+inBlkOff)
 			if err != nil {
 				return done + n, err
@@ -446,63 +451,111 @@ func (s *SharedImage) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 			continue
 		}
 
-		if err := s.readDataRuns(ctx, lba, uint64(inBlkOff), dst); err != nil {
-			return done, err
+		segStart := done
+		segEnd := done + int(take)
+		for segEnd < len(req) {
+			nextOff := off + int64(segEnd)
+			nextLBA := uint64(nextOff / bs)
+			if _, ok := findMetaBlock(s.entry.metaIndex, nextLBA); ok {
+				break
+			}
+			nextTake := min(int64(len(req)-segEnd), bs-(nextOff%bs))
+			segEnd += int(nextTake)
 		}
-		done += int(take)
+
+		s.collectDataRunRequests(uint64(curOff), uint64(off+int64(segEnd)), req[segStart:segEnd], &batch)
+		done = segEnd
 	}
 
-	return done, eofErr
+	if err := s.executeExtentBatch(ctx, batch); err != nil {
+		return 0, err
+	}
+	return len(req), eofErr
 }
 
-func (s *SharedImage) readDataRuns(ctx context.Context, lba uint64, inBlkOff uint64, dst []byte) error {
+func (s *SharedImage) collectDataRunRequests(segStart, segEnd uint64, segDst []byte, batch *[]layer.ExtentReadRequest) {
 	runs := s.entry.dataRuns
-	if len(runs) == 0 {
-		return nil
+	if len(runs) == 0 || segStart >= segEnd {
+		return
 	}
-	idx := findFirstDataRun(runs, lba)
-	if idx >= len(runs) || runs[idx].StartLBA > lba {
-		return nil
-	}
-
 	bs := uint64(s.entry.blockSize)
-	reqLen := uint64(len(dst))
+	startLBA := segStart / bs
+	endLBA := (segEnd - 1) / bs
+	idx := findFirstDataRun(runs, startLBA)
 
 	for i := idx; i < len(runs); i++ {
 		r := runs[i]
-		if r.StartLBA > lba {
+		if r.StartLBA > endLBA {
 			break
-		}
-		if lba >= r.StartLBA+r.BlockCount {
-			continue
 		}
 		if r.ValidBytes == 0 {
 			continue
 		}
-		if s.reader == nil {
-			return fmt.Errorf("%w: extent reader is nil", ErrInvalidInput)
-		}
 
-		reqStartInRun := (lba-r.StartLBA)*bs + inBlkOff
-		reqEndInRun := reqStartInRun + reqLen
-		runStart := uint64(r.BlockOffset)
-		runEnd := runStart + r.ValidBytes
-
-		ovStart := max(reqStartInRun, runStart)
-		ovEnd := min(reqEndInRun, runEnd)
+		diskValidStart := r.StartLBA*bs + uint64(r.BlockOffset)
+		diskValidEnd := diskValidStart + r.ValidBytes
+		ovStart := max(segStart, diskValidStart)
+		ovEnd := min(segEnd, diskValidEnd)
 		if ovStart >= ovEnd {
 			continue
 		}
 
-		dstStart := ovStart - reqStartInRun
-		dstEnd := ovEnd - reqStartInRun
-		relOff := int64(ovStart - runStart)
+		dstStart := ovStart - segStart
+		dstEnd := ovEnd - segStart
+		relOff := int64(ovStart - diskValidStart)
 
-		n, err := s.reader.ReadExtent(ctx, r.Extent, dst[dstStart:dstEnd], relOff)
+		*batch = append(*batch, layer.ExtentReadRequest{
+			Extent: r.Extent,
+			RelOff: relOff,
+			Dst:    segDst[dstStart:dstEnd],
+		})
+	}
+}
+
+func (s *SharedImage) executeExtentBatch(ctx context.Context, batch []layer.ExtentReadRequest) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if s.reader == nil {
+		return fmt.Errorf("%w: extent reader is nil", ErrInvalidInput)
+	}
+	if len(batch) == 1 {
+		req := batch[0]
+		n, err := s.reader.ReadExtent(ctx, req.Extent, req.Dst, req.RelOff)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
-		if uint64(n) < dstEnd-dstStart {
+		if n < len(req.Dst) {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+
+	if br, ok := s.reader.(BatchExtentReader); ok {
+		results, err := br.ReadExtentBatch(ctx, batch)
+		if err != nil {
+			return err
+		}
+		if len(results) != len(batch) {
+			return io.ErrUnexpectedEOF
+		}
+		for i, res := range results {
+			if res.Err != nil && !errors.Is(res.Err, io.EOF) {
+				return res.Err
+			}
+			if res.N < len(batch[i].Dst) {
+				return io.ErrUnexpectedEOF
+			}
+		}
+		return nil
+	}
+
+	for _, req := range batch {
+		n, err := s.reader.ReadExtent(ctx, req.Extent, req.Dst, req.RelOff)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if n < len(req.Dst) {
 			return io.ErrUnexpectedEOF
 		}
 	}
