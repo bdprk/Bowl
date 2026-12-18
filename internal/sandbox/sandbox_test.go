@@ -28,7 +28,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/egress"
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
 	"github.com/starsrc/bowl/internal/sandbox"
@@ -40,49 +39,29 @@ import (
 	"github.com/starsrc/bowl/internal/volume/ext4blk"
 )
 
-type faultableCache struct {
-	layercache.Store
-	mu          sync.Mutex
-	failAll     bool
-	failLayers  map[layer.LayerID]error
-	failErr     error
-	buildCalls  atomic.Int32
+type faultableObjectStore struct {
+	objectstore.Store
+	mu      sync.Mutex
+	failAll bool
+	failErr error
 }
 
-func (f *faultableCache) SetFailAll(err error) {
+func (f *faultableObjectStore) SetFailAll(err error) {
 	f.mu.Lock()
 	f.failAll = err != nil
 	f.failErr = err
 	f.mu.Unlock()
 }
 
-func (f *faultableCache) SetFailLayer(id layer.LayerID, err error) {
-	f.mu.Lock()
-	if f.failLayers == nil {
-		f.failLayers = make(map[layer.LayerID]error)
-	}
-	if err == nil {
-		delete(f.failLayers, id)
-	} else {
-		f.failLayers[id] = err
-	}
-	f.mu.Unlock()
-}
-
-func (f *faultableCache) Build(ctx context.Context, req layercache.BuildRequest) (layercache.Entry, layercache.BuildStats, error) {
-	f.buildCalls.Add(1)
+func (f *faultableObjectStore) Put(ctx context.Context, payload io.Reader) ([]objectstore.Extent, error) {
 	f.mu.Lock()
 	if f.failAll && f.failErr != nil {
 		err := f.failErr
 		f.mu.Unlock()
-		return layercache.Entry{}, layercache.BuildStats{}, err
-	}
-	if err, ok := f.failLayers[req.LayerID]; ok {
-		f.mu.Unlock()
-		return layercache.Entry{}, layercache.BuildStats{}, err
+		return nil, err
 	}
 	f.mu.Unlock()
-	return f.Store.Build(ctx, req)
+	return f.Store.Put(ctx, payload)
 }
 
 type failingVMMDriver struct {
@@ -113,8 +92,7 @@ type sandboxTestEnv struct {
 	objects      objectstore.Store
 	layers       layer.Store
 	tasks        task.Store
-	rawCache     layercache.Store
-	cache        *faultableCache
+	cache        *faultableObjectStore
 	volumes      volume.Store
 	blockDataDir string
 	egressMgr    egress.Manager
@@ -126,6 +104,18 @@ type sandboxTestEnv struct {
 	baseLayer    layer.LayerID
 	baseUsage    volume.Usage
 	runnerOn     bool
+}
+
+func (e *sandboxTestEnv) countBuildCacheTasks(t *testing.T) int {
+	t.Helper()
+	tasks, err := e.tasks.List(context.Background(), task.ListFilter{
+		Module: volume.TaskModule,
+		Kind:   volume.TaskKindBuildLayerCache,
+	})
+	if err != nil {
+		t.Fatalf("tasks.List(build_layer_cache): %v", err)
+	}
+	return len(tasks)
 }
 
 func (e *sandboxTestEnv) branchDeltaDir(volID volume.VolumeID, branch string) string {
@@ -158,23 +148,14 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 		t.Fatalf("task.New: %v", err)
 	}
 
-	rawCache, err := layercache.New(ctx, layercache.Options{
-		DB:                  pool,
-		Layers:              layers,
-		Objects:             objects,
-		DefaultExt4DiskSize: 128 << 20,
-	})
-	if err != nil {
-		t.Fatalf("layercache.New: %v", err)
-	}
-	cache := &faultableCache{Store: rawCache}
+	cache := &faultableObjectStore{Store: objects}
 
 	blockDataDir := filepath.Join(t.TempDir(), "volume-block")
 	volumes, err := volume.New(ctx, volume.Options{
 		DB:                    pool,
 		Layers:                layers,
+		Objects:               cache,
 		Tasks:                 tasks,
-		LayerCache:            cache,
 		BlockDataDir:          blockDataDir,
 		MaxCachedImages:       8,
 		DefaultVolumeMaxBytes: 128 << 20,
@@ -213,12 +194,6 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 	}
 	if _, err := layers.Seal(ctx, lm.ID); err != nil {
 		t.Fatalf("seal base image layer: %v", err)
-	}
-	if _, _, err := rawCache.Build(ctx, layercache.BuildRequest{
-		LayerID:       lm.ID,
-		DiskSizeBytes: 128 << 20,
-	}); err != nil {
-		t.Fatalf("prewarm base layer cache: %v", err)
 	}
 
 	mockVMM := vmm.NewMockDriver(vmm.MockHooks{
@@ -265,7 +240,6 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 		objects:      objects,
 		layers:       layers,
 		tasks:        tasks,
-		rawCache:     rawCache,
 		cache:        cache,
 		volumes:      volumes,
 		blockDataDir: blockDataDir,
@@ -303,10 +277,7 @@ func (e *sandboxTestEnv) startRunner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("task.NewRunner: %v", err)
 	}
-	if err := layercache.RegisterTaskHandlers(runner, e.cache, volume.NewCommitStatusAdapter(e.volumes)); err != nil {
-		t.Fatalf("layercache.RegisterTaskHandlers: %v", err)
-	}
-	if err := volume.RegisterTaskHandlers(runner, e.layers, e.cache); err != nil {
+	if err := volume.RegisterTaskHandlers(runner, e.volumes); err != nil {
 		t.Fatalf("volume.RegisterTaskHandlers: %v", err)
 	}
 	if err := runner.Start(context.Background()); err != nil {
@@ -650,7 +621,7 @@ func TestHotCommitUnblockedConsecutiveAndMountGating(t *testing.T) {
 		t.Fatalf("FUSE mount returned stale commit/layer: got (%s, %s), want (%s, %s)",
 			fuseMount.CommitID, fuseMount.LayerID, c3Ready.ID, c3Ready.LayerID)
 	}
-	rawTree, err := env.rawCache.LoadRawTree(ctx, fuseMount.LayerID)
+	rawTree, err := env.volumes.LoadRawTree(ctx, fuseMount.LayerID)
 	if err != nil {
 		t.Fatalf("LoadRawTree for FUSE: %v", err)
 	}
@@ -1227,7 +1198,7 @@ func TestHostDeltaPersistenceAcrossRestartAndCleanDestroy(t *testing.T) {
 		fmt.Sprintf("write %s /a.txt", fileA),
 	})
 
-	buildsBefore := env.cache.buildCalls.Load()
+	buildsBefore := env.countBuildCacheTasks(t)
 	if err := env.mgr.Destroy(ctx, sb1.ID); err != nil {
 		t.Fatalf("Destroy sb1: %v", err)
 	}
@@ -1247,7 +1218,7 @@ func TestHostDeltaPersistenceAcrossRestartAndCleanDestroy(t *testing.T) {
 	if len(commitsAfterDestroy) != 1 {
 		t.Fatalf("expected no new commit on uncommitted destroy, got %d commits", len(commitsAfterDestroy))
 	}
-	if gotBuilds := env.cache.buildCalls.Load(); gotBuilds != buildsBefore {
+	if gotBuilds := env.countBuildCacheTasks(t); gotBuilds != buildsBefore {
 		t.Fatalf("expected zero translation/cache builds on uncommitted destroy: before=%d after=%d", buildsBefore, gotBuilds)
 	}
 

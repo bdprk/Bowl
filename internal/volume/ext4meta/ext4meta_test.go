@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache/ext4meta"
 	"github.com/starsrc/bowl/internal/objectstore"
+	"github.com/starsrc/bowl/internal/volume/ext4meta"
 )
 
 func TestFormatHelpersRoundTrip(t *testing.T) {

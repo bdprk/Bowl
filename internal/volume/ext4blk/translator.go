@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache/ext4meta"
+	"github.com/starsrc/bowl/internal/volume/ext4meta"
 )
 
 type UpperWriter interface {

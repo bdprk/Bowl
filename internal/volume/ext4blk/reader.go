@@ -12,7 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache/ext4meta"
+	"github.com/starsrc/bowl/internal/volume/ext4meta"
 )
 
 const featureIncompat64Bit uint32 = 0x0080

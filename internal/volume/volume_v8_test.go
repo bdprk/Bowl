@@ -99,7 +99,7 @@ func TestCreateVolumeRootfsAndOutboxPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tasks.Get(dataCommit.CacheTaskID): %v", err)
 	}
-	if dataTask.Module != "layercache" || dataTask.Kind != "build_layer_cache" || dataTask.DedupeKey != "layercache:"+string(dataCommit.LayerID) {
+	if dataTask.Module != TaskModule || dataTask.Kind != TaskKindBuildLayerCache || dataTask.DedupeKey != "volume:layercache:"+string(dataCommit.LayerID) {
 		t.Fatalf("unexpected dataTask: %+v", dataTask)
 	}
 	var dataPayload buildLayerCachePayload
@@ -247,13 +247,6 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 		t.Fatalf("t2 dependency = (%q, %q), want (%q, success)", t2.DependsOnTaskID, t2.DependsOnMode, c1.CacheTaskID)
 	}
 
-	adapter := NewCommitStatusAdapter(env.store)
-	if err := adapter.MarkCommitReady(ctx, string(vol.ID), "nonexistent-commit"); err != nil {
-		t.Fatalf("adapter.MarkCommitReady(missing) = %v, want nil", err)
-	}
-	if err := adapter.MarkCommitFailed(ctx, string(vol.ID), "nonexistent-commit", "err"); err != nil {
-		t.Fatalf("adapter.MarkCommitFailed(missing) = %v, want nil", err)
-	}
 	if err := env.store.MarkCommitReady(ctx, vol.ID, "nonexistent-commit"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("store.MarkCommitReady(missing) = %v, want ErrNotFound", err)
 	}
@@ -261,8 +254,8 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 		t.Fatalf("store.MarkCommitFailed(missing) = %v, want ErrNotFound", err)
 	}
 
-	if err := adapter.MarkCommitReady(ctx, string(vol.ID), string(c0.ID)); err != nil {
-		t.Fatalf("adapter.MarkCommitReady(c0): %v", err)
+	if err := env.store.MarkCommitReady(ctx, vol.ID, c0.ID); err != nil {
+		t.Fatalf("MarkCommitReady(c0): %v", err)
 	}
 	if err := env.store.MarkCommitReady(ctx, vol.ID, c0.ID); err != nil {
 		t.Fatalf("idempotent MarkCommitReady(c0): %v", err)
@@ -278,7 +271,7 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 	if _, err := env.pool.Exec(ctx, `UPDATE task.tasks SET status = 'failed', last_error = 'disk full' WHERE id = $1`, string(c1.CacheTaskID)); err != nil {
 		t.Fatalf("fail t1 in pg: %v", err)
 	}
-	if err := adapter.MarkCommitFailed(ctx, string(vol.ID), string(c1.ID), "disk full"); err != nil {
+	if err := env.store.MarkCommitFailed(ctx, vol.ID, c1.ID, "disk full"); err != nil {
 		t.Fatalf("MarkCommitFailed(c1): %v", err)
 	}
 
@@ -790,9 +783,7 @@ func TestDurableReclaimPendingFailedAndProcessing(t *testing.T) {
 	}
 	env.waitReclaim()
 	env.assertLayerMissing(t, cPending.LayerID)
-	if !env.cacheDeleter.hasDeleted(cPending.LayerID) {
-		t.Fatalf("expected cacheDeleter.Delete(%s) to be called", cPending.LayerID)
-	}
+	env.assertCacheMissing(t, cPending.LayerID)
 
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "b-failed", "main"); err != nil {
 		t.Fatalf("CreateBranch(b-failed): %v", err)
@@ -828,7 +819,7 @@ func TestDurableReclaimPendingFailedAndProcessing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("task.NewRunner(cache): %v", err)
 	}
-	if err := cacheRunner.RegisterHandler("layercache", "build_layer_cache", task.Handler{
+	if err := cacheRunner.RegisterHandler(TaskModule, TaskKindBuildLayerCache, task.Handler{
 		Run: func(ctx context.Context, tk task.Task) (json.RawMessage, error) {
 			if tk.ID == cProc.CacheTaskID {
 				close(startedCh)
@@ -885,7 +876,5 @@ func TestDurableReclaimPendingFailedAndProcessing(t *testing.T) {
 	close(releaseCh)
 	env.waitReclaim()
 	env.assertLayerMissing(t, cProc.LayerID)
-	if !env.cacheDeleter.hasDeleted(cProc.LayerID) {
-		t.Fatalf("expected cacheDeleter.Delete(%s) after terminal cache failure", cProc.LayerID)
-	}
+	env.assertCacheMissing(t, cProc.LayerID)
 }

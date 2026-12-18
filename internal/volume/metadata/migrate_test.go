@@ -58,8 +58,8 @@ func TestMigrateIdempotentAndConcurrent(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM volume.schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 3 {
-		t.Fatalf("schema_migrations count = %d, want 3", count)
+	if count != 4 {
+		t.Fatalf("schema_migrations count = %d, want 4", count)
 	}
 }
 
@@ -449,5 +449,117 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 	afterDelCommits, err := q.ListVolumeCommits(ctx, "vol-1")
 	if err != nil || len(afterDelCommits) != 0 {
 		t.Fatalf("ListVolumeCommits after DeleteVolume = (%+v, %v), want empty", afterDelCommits, err)
+	}
+}
+
+func TestLayerCacheQueriesAndConstraints(t *testing.T) {
+	pool := pgtest.OpenPool(t)
+	ctx := context.Background()
+	if err := metadata.Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	q := sqlcgen.New(pool)
+
+	rows, err := q.InsertLayerCacheEntry(ctx, sqlcgen.InsertLayerCacheEntryParams{
+		LayerID:                 "layer-1",
+		ParentLayerID:           "",
+		FormatVersion:           1,
+		Ext4DiskSizeBytes:       128 << 20,
+		RawMetaExtents:          []byte(`[{"Key":"k1","Offset":0,"Length":10}]`),
+		RawMetaBytes:            100,
+		RawMetaCompressedBytes:  10,
+		Ext4MetaExtents:         []byte(`[{"Key":"k2","Offset":0,"Length":20}]`),
+		Ext4MetaBytes:           200,
+		Ext4MetaCompressedBytes: 20,
+		InodeCount:              3,
+		CreatedAtNs:             1000,
+	})
+	if err != nil || rows != 1 {
+		t.Fatalf("InsertLayerCacheEntry = (%d, %v), want (1, nil)", rows, err)
+	}
+
+	dupRows, err := q.InsertLayerCacheEntry(ctx, sqlcgen.InsertLayerCacheEntryParams{
+		LayerID:                 "layer-1",
+		ParentLayerID:           "",
+		FormatVersion:           1,
+		Ext4DiskSizeBytes:       128 << 20,
+		RawMetaExtents:          []byte(`[]`),
+		RawMetaBytes:            0,
+		RawMetaCompressedBytes:  0,
+		Ext4MetaExtents:         []byte(`[]`),
+		Ext4MetaBytes:           0,
+		Ext4MetaCompressedBytes: 0,
+		InodeCount:              0,
+		CreatedAtNs:             2000,
+	})
+	if err != nil || dupRows != 0 {
+		t.Fatalf("duplicate InsertLayerCacheEntry = (%d, %v), want (0, nil)", dupRows, err)
+	}
+
+	got, err := q.GetLayerCacheEntry(ctx, "layer-1")
+	if err != nil {
+		t.Fatalf("GetLayerCacheEntry: %v", err)
+	}
+	if got.LayerID != "layer-1" || got.InodeCount != 3 || got.Ext4DiskSizeBytes != 128<<20 {
+		t.Fatalf("unexpected entry: %+v", got)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	tq := sqlcgen.New(tx)
+	if _, err := tq.GetLayerCacheEntryForShare(ctx, "layer-1"); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("GetLayerCacheEntryForShare: %v", err)
+	}
+	if _, err := tq.GetLayerCacheEntryForUpdate(ctx, "layer-1"); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("GetLayerCacheEntryForUpdate: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if err := q.IncLayerCacheObjectRefs(ctx, sqlcgen.IncLayerCacheObjectRefsParams{
+		ObjectKeys: []string{"k1", "k2"},
+		Deltas:     []int64{2, 1},
+	}); err != nil {
+		t.Fatalf("IncLayerCacheObjectRefs: %v", err)
+	}
+
+	zeroed, err := q.DecLayerCacheObjectRefs(ctx, sqlcgen.DecLayerCacheObjectRefsParams{
+		ObjectKeys: []string{"k1", "k2"},
+		Deltas:     []int64{1, 1},
+	})
+	if err != nil {
+		t.Fatalf("DecLayerCacheObjectRefs: %v", err)
+	}
+	if len(zeroed) != 1 || zeroed[0] != "k2" {
+		t.Fatalf("zeroed = %v, want [k2]", zeroed)
+	}
+
+	if err := q.InsertLayerCachePendingObjectDeletes(ctx, sqlcgen.InsertLayerCachePendingObjectDeletesParams{
+		CreatedAtNs: 5000,
+		ObjectKeys:  zeroed,
+	}); err != nil {
+		t.Fatalf("InsertLayerCachePendingObjectDeletes: %v", err)
+	}
+	pending, err := q.ListLayerCachePendingObjectDeletes(ctx, 10)
+	if err != nil || len(pending) != 1 || pending[0].ObjectKey != "k2" {
+		t.Fatalf("ListLayerCachePendingObjectDeletes = (%+v, %v)", pending, err)
+	}
+	if err := q.DeleteLayerCachePendingObjectDeletes(ctx, []string{"k2"}); err != nil {
+		t.Fatalf("DeleteLayerCachePendingObjectDeletes: %v", err)
+	}
+	pending, err = q.ListLayerCachePendingObjectDeletes(ctx, 10)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("ListLayerCachePendingObjectDeletes after delete = (%+v, %v)", pending, err)
+	}
+
+	delRows, err := q.DeleteLayerCacheEntry(ctx, "layer-1")
+	if err != nil || delRows != 1 {
+		t.Fatalf("DeleteLayerCacheEntry = (%d, %v), want (1, nil)", delRows, err)
 	}
 }

@@ -1,5 +1,5 @@
--- name: InsertEntry :execrows
-INSERT INTO layercache.entries (
+-- name: InsertLayerCacheEntry :execrows
+INSERT INTO volume.layer_cache_entries (
     layer_id,
     parent_layer_id,
     format_version,
@@ -17,7 +17,7 @@ INSERT INTO layercache.entries (
 )
 ON CONFLICT (layer_id) DO NOTHING;
 
--- name: GetEntry :one
+-- name: GetLayerCacheEntry :one
 SELECT
     layer_id,
     parent_layer_id,
@@ -31,10 +31,10 @@ SELECT
     ext4_meta_compressed_bytes,
     inode_count,
     created_at_ns
-FROM layercache.entries
+FROM volume.layer_cache_entries
 WHERE layer_id = $1;
 
--- name: GetEntryForShare :one
+-- name: GetLayerCacheEntryForShare :one
 SELECT
     layer_id,
     parent_layer_id,
@@ -48,11 +48,11 @@ SELECT
     ext4_meta_compressed_bytes,
     inode_count,
     created_at_ns
-FROM layercache.entries
+FROM volume.layer_cache_entries
 WHERE layer_id = $1
 FOR SHARE;
 
--- name: GetEntryForUpdate :one
+-- name: GetLayerCacheEntryForUpdate :one
 SELECT
     layer_id,
     parent_layer_id,
@@ -66,15 +66,15 @@ SELECT
     ext4_meta_compressed_bytes,
     inode_count,
     created_at_ns
-FROM layercache.entries
+FROM volume.layer_cache_entries
 WHERE layer_id = $1
 FOR UPDATE;
 
--- name: DeleteEntry :execrows
-DELETE FROM layercache.entries
+-- name: DeleteLayerCacheEntry :execrows
+DELETE FROM volume.layer_cache_entries
 WHERE layer_id = $1;
 
--- name: IncObjectRefs :exec
+-- name: IncLayerCacheObjectRefs :exec
 WITH input AS (
     SELECT k.object_key, SUM(d.delta)::BIGINT AS delta
     FROM unnest(sqlc.arg(object_keys)::TEXT[]) WITH ORDINALITY AS k(object_key, ord)
@@ -83,14 +83,14 @@ WITH input AS (
     WHERE d.delta > 0
     GROUP BY k.object_key
 )
-INSERT INTO layercache.object_refs (object_key, ref_count)
+INSERT INTO volume.layer_cache_object_refs (object_key, ref_count)
 SELECT object_key, delta
 FROM input
 ORDER BY object_key ASC
 ON CONFLICT (object_key) DO UPDATE
-SET ref_count = layercache.object_refs.ref_count + EXCLUDED.ref_count;
+SET ref_count = volume.layer_cache_object_refs.ref_count + EXCLUDED.ref_count;
 
--- name: DecObjectRefs :many
+-- name: DecLayerCacheObjectRefs :many
 WITH input AS (
     SELECT k.object_key, SUM(d.delta)::BIGINT AS delta
     FROM unnest(sqlc.arg(object_keys)::TEXT[]) WITH ORDINALITY AS k(object_key, ord)
@@ -101,20 +101,20 @@ WITH input AS (
 ),
 locked AS MATERIALIZED (
     SELECT o.object_key, o.ref_count, i.delta
-    FROM layercache.object_refs o
+    FROM volume.layer_cache_object_refs o
     JOIN input i ON i.object_key = o.object_key
     ORDER BY o.object_key ASC
     FOR UPDATE OF o
 ),
 updated AS (
-    UPDATE layercache.object_refs o
+    UPDATE volume.layer_cache_object_refs o
     SET ref_count = l.ref_count - l.delta
     FROM locked l
     WHERE o.object_key = l.object_key AND l.ref_count > l.delta
     RETURNING o.object_key
 ),
 deleted AS (
-    DELETE FROM layercache.object_refs o
+    DELETE FROM volume.layer_cache_object_refs o
     USING locked l
     WHERE o.object_key = l.object_key AND l.ref_count <= l.delta
     RETURNING o.object_key
@@ -123,19 +123,19 @@ SELECT object_key
 FROM deleted
 ORDER BY object_key ASC;
 
--- name: InsertPendingObjectDeletes :exec
-INSERT INTO layercache.pending_object_deletes (object_key, created_at_ns)
+-- name: InsertLayerCachePendingObjectDeletes :exec
+INSERT INTO volume.layer_cache_pending_object_deletes (object_key, created_at_ns)
 SELECT DISTINCT key, sqlc.arg(created_at_ns)::BIGINT
 FROM unnest(sqlc.arg(object_keys)::TEXT[]) AS t(key)
 ORDER BY key ASC
 ON CONFLICT (object_key) DO NOTHING;
 
--- name: ListPendingObjectDeletes :many
+-- name: ListLayerCachePendingObjectDeletes :many
 SELECT object_key, created_at_ns
-FROM layercache.pending_object_deletes
+FROM volume.layer_cache_pending_object_deletes
 ORDER BY created_at_ns ASC, object_key ASC
 LIMIT $1;
 
--- name: DeletePendingObjectDeletes :exec
-DELETE FROM layercache.pending_object_deletes
+-- name: DeleteLayerCachePendingObjectDeletes :exec
+DELETE FROM volume.layer_cache_pending_object_deletes
 WHERE object_key = ANY(sqlc.arg(object_keys)::TEXT[]);

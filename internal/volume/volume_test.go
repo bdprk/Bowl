@@ -7,7 +7,6 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -18,37 +17,13 @@ import (
 	"github.com/starsrc/bowl/internal/task"
 )
 
-type recordingCacheDeleter struct {
-	mu      sync.Mutex
-	deleted []layer.LayerID
-	onDel   func(ctx context.Context, id layer.LayerID) error
-}
-
-func (d *recordingCacheDeleter) Delete(ctx context.Context, layerID layer.LayerID) error {
-	d.mu.Lock()
-	fn := d.onDel
-	d.deleted = append(d.deleted, layerID)
-	d.mu.Unlock()
-	if fn != nil {
-		return fn(ctx, layerID)
-	}
-	return nil
-}
-
-func (d *recordingCacheDeleter) hasDeleted(layerID layer.LayerID) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return slices.Contains(d.deleted, layerID)
-}
-
 type testEnv struct {
-	pool         *pgxpool.Pool
-	objects      objectstore.Store
-	layers       layer.Store
-	tasks        task.Store
-	runner       *task.Runner
-	cacheDeleter *recordingCacheDeleter
-	store        *pgStore
+	pool    *pgxpool.Pool
+	objects objectstore.Store
+	layers  layer.Store
+	tasks   task.Store
+	runner  *task.Runner
+	store   *pgStore
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -80,15 +55,15 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 
 	volStore, err := New(ctx, Options{
-		DB:     pool,
-		Layers: layerStore,
-		Tasks:  taskStore,
+		DB:      pool,
+		Layers:  layerStore,
+		Objects: objStore,
+		Tasks:   taskStore,
 	})
 	if err != nil {
 		t.Fatalf("volume.New() error = %v", err)
 	}
 
-	cacheDeleter := &recordingCacheDeleter{}
 	runner, err := task.NewRunner(task.RunnerOptions{
 		DB:              pool,
 		WorkerID:        "volume-test-reclaim",
@@ -102,8 +77,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("task.NewRunner() error = %v", err)
 	}
-	if err := RegisterTaskHandlers(runner, layerStore, cacheDeleter); err != nil {
-		t.Fatalf("RegisterTaskHandlers() error = %v", err)
+	if err := registerReclaimHandler(runner, volStore); err != nil {
+		t.Fatalf("registerReclaimHandler() error = %v", err)
 	}
 	if err := runner.Start(ctx); err != nil {
 		t.Fatalf("runner.Start() error = %v", err)
@@ -117,13 +92,12 @@ func newTestEnv(t *testing.T) *testEnv {
 	})
 
 	return &testEnv{
-		pool:         pool,
-		objects:      objStore,
-		layers:       layerStore,
-		tasks:        taskStore,
-		runner:       runner,
-		cacheDeleter: cacheDeleter,
-		store:        volStore.(*pgStore),
+		pool:    pool,
+		objects: objStore,
+		layers:  layerStore,
+		tasks:   taskStore,
+		runner:  runner,
+		store:   volStore.(*pgStore),
 	}
 }
 
@@ -161,6 +135,13 @@ func (e *testEnv) assertLayerMissing(t *testing.T, id layer.LayerID) {
 	_, err := e.layers.StatLayer(context.Background(), id)
 	if !errors.Is(err, layer.ErrNotFound) {
 		t.Fatalf("StatLayer(%s) error = %v, want layer.ErrNotFound", id, err)
+	}
+}
+
+func (e *testEnv) assertCacheMissing(t *testing.T, id layer.LayerID) {
+	t.Helper()
+	if _, err := e.store.getLayerCache(context.Background(), id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("getLayerCache(%s) error = %v, want ErrNotFound", id, err)
 	}
 }
 
@@ -296,8 +277,8 @@ func TestValidationAndConstructorErrors(t *testing.T) {
 	if _, err := New(context.Background(), Options{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("New(empty opts) = %v, want ErrInvalidInput", err)
 	}
-	if err := RegisterTaskHandlers(nil, nil, nil); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("RegisterTaskHandlers(nil, nil, nil) = %v, want ErrInvalidInput", err)
+	if err := RegisterTaskHandlers(nil, nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RegisterTaskHandlers(nil, nil) = %v, want ErrInvalidInput", err)
 	}
 }
 
@@ -1594,9 +1575,10 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 		t.Fatalf("task.New(): %v", err)
 	}
 	volStore, err := New(ctx, Options{
-		DB:     pool,
-		Layers: layerStore,
-		Tasks:  taskStore,
+		DB:      pool,
+		Layers:  layerStore,
+		Objects: objStore,
+		Tasks:   taskStore,
 	})
 	if err != nil {
 		t.Fatalf("volume.New(): %v", err)
@@ -1625,7 +1607,18 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 		t.Fatalf("Close(): %v", err)
 	}
 
-	cacheDeleter := &recordingCacheDeleter{}
+	volStore2, err := New(ctx, Options{
+		DB:          pool,
+		Layers:      layerStore,
+		Objects:     objStore,
+		Tasks:       taskStore,
+		SkipMigrate: true,
+	})
+	if err != nil {
+		t.Fatalf("volume.New() for drain: %v", err)
+	}
+	defer func() { _ = volStore2.Close() }()
+
 	runner, err := task.NewRunner(task.RunnerOptions{
 		DB:              pool,
 		WorkerID:        "volume-drain-worker",
@@ -1637,7 +1630,7 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("task.NewRunner(): %v", err)
 	}
-	if err := RegisterTaskHandlers(runner, layerStore, cacheDeleter); err != nil {
+	if err := RegisterTaskHandlers(runner, volStore2); err != nil {
 		t.Fatalf("RegisterTaskHandlers(): %v", err)
 	}
 	if err := runner.Start(ctx); err != nil {
@@ -1663,8 +1656,8 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 		if _, err := layerStore.StatLayer(ctx, lid); !errors.Is(err, layer.ErrNotFound) {
 			t.Fatalf("StatLayer(%s) after durable reclaim = %v, want layer.ErrNotFound", lid, err)
 		}
-		if !cacheDeleter.hasDeleted(lid) {
-			t.Fatalf("expected cacheDeleter.Delete(%s) to be called", lid)
+		if _, err := volStore2.(*pgStore).getLayerCache(ctx, lid); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("getLayerCache(%s) after durable reclaim = %v, want ErrNotFound", lid, err)
 		}
 	}
 }

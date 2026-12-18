@@ -4,22 +4,26 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache"
-	"github.com/starsrc/bowl/internal/layercache/ext4meta"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
 	"github.com/starsrc/bowl/internal/task"
+	"github.com/starsrc/bowl/internal/volume/ext4blk"
+	"github.com/starsrc/bowl/internal/volume/ext4meta"
 )
 
 type blockTestEnv struct {
 	*testEnv
-	layerCache   layercache.Store
 	blockDataDir string
 }
 
@@ -51,22 +55,12 @@ func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
 		t.Fatalf("task.New() error = %v", err)
 	}
 
-	cacheStore, err := layercache.New(ctx, layercache.Options{
-		DB:                  pool,
-		Layers:              layerStore,
-		Objects:             objStore,
-		DefaultExt4DiskSize: defaultMaxBytes,
-	})
-	if err != nil {
-		t.Fatalf("layercache.New() error = %v", err)
-	}
-
 	blockDir := filepath.Join(t.TempDir(), "block-data")
 	volStore, err := New(ctx, Options{
 		DB:                    pool,
 		Layers:                layerStore,
+		Objects:               objStore,
 		Tasks:                 taskStore,
-		LayerCache:            cacheStore,
 		BlockDataDir:          blockDir,
 		MaxCachedImages:       4,
 		DefaultVolumeMaxBytes: defaultMaxBytes,
@@ -75,11 +69,6 @@ func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
 		t.Fatalf("volume.New() error = %v", err)
 	}
 
-	cacheDeleter := &recordingCacheDeleter{
-		onDel: func(ctx context.Context, id layer.LayerID) error {
-			return cacheStore.Delete(ctx, id)
-		},
-	}
 	runner, err := task.NewRunner(task.RunnerOptions{
 		DB:              pool,
 		WorkerID:        "volume-block-test-worker",
@@ -93,10 +82,7 @@ func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
 	if err != nil {
 		t.Fatalf("task.NewRunner() error = %v", err)
 	}
-	if err := layercache.RegisterTaskHandlers(runner, cacheStore, NewCommitStatusAdapter(volStore)); err != nil {
-		t.Fatalf("layercache.RegisterTaskHandlers() error = %v", err)
-	}
-	if err := RegisterTaskHandlers(runner, layerStore, cacheDeleter); err != nil {
+	if err := RegisterTaskHandlers(runner, volStore); err != nil {
 		t.Fatalf("RegisterTaskHandlers() error = %v", err)
 	}
 	if err := runner.Start(ctx); err != nil {
@@ -112,15 +98,13 @@ func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
 
 	return &blockTestEnv{
 		testEnv: &testEnv{
-			pool:         pool,
-			objects:      objStore,
-			layers:       layerStore,
-			tasks:        taskStore,
-			runner:       runner,
-			cacheDeleter: cacheDeleter,
-			store:        volStore.(*pgStore),
+			pool:    pool,
+			objects: objStore,
+			layers:  layerStore,
+			tasks:   taskStore,
+			runner:  runner,
+			store:   volStore.(*pgStore),
 		},
-		layerCache:   cacheStore,
 		blockDataDir: blockDir,
 	}
 }
@@ -236,7 +220,7 @@ func TestOpenBlockMountRequiresConfiguration(t *testing.T) {
 		HolderKind: MountHolderSandbox,
 		HolderID:   "sb-1",
 	}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("OpenBlockMount without LayerCache/BlockDataDir = %v, want ErrInvalidInput", err)
+		t.Fatalf("OpenBlockMount without BlockDataDir = %v, want ErrInvalidInput", err)
 	}
 }
 
@@ -547,5 +531,554 @@ func TestBlockMountDeltaCleanupOnDiscardResetDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(volDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("DeleteVolume did not remove %s: %v", volDir, err)
+	}
+}
+
+func applyDebugfsMutations(t *testing.T, dev *ext4blk.CoWDevice, cmds []string) {
+	t.Helper()
+	if _, err := exec.LookPath("debugfs"); err != nil {
+		t.Skip("debugfs not installed")
+	}
+
+	tmpDir := t.TempDir()
+	imgPath := filepath.Join(tmpDir, "disk.img")
+	f, err := os.Create(imgPath)
+	if err != nil {
+		t.Fatalf("Create temp img: %v", err)
+	}
+	if err := f.Truncate(dev.Size()); err != nil {
+		_ = f.Close()
+		t.Fatalf("Truncate temp img: %v", err)
+	}
+
+	const bs = 4096
+	totalBlocks := dev.Size() / bs
+	origBlocks := make(map[int64][]byte)
+	buf := make([]byte, bs)
+	zeroBlk := make([]byte, bs)
+	for blk := range totalBlocks {
+		off := blk * bs
+		if _, err := dev.ReadAt(buf, off); err != nil {
+			_ = f.Close()
+			t.Fatalf("dev.ReadAt blk %d: %v", blk, err)
+		}
+		if !bytes.Equal(buf, zeroBlk) {
+			cp := slices.Clone(buf)
+			origBlocks[blk] = cp
+			if _, err := f.WriteAt(cp, off); err != nil {
+				_ = f.Close()
+				t.Fatalf("WriteAt temp img: %v", err)
+			}
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close temp img: %v", err)
+	}
+
+	cmdFile := filepath.Join(tmpDir, "cmds.txt")
+	if err := os.WriteFile(cmdFile, []byte(strings.Join(cmds, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile cmds: %v", err)
+	}
+
+	out, err := exec.Command("debugfs", "-w", "-f", cmdFile, imgPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("debugfs failed: %v\noutput:\n%s", err, string(out))
+	}
+
+	if fsckPath, err := exec.LookPath("fsck.ext4"); err == nil {
+		fsckOut, fsckErr := exec.Command(fsckPath, "-fn", imgPath).CombinedOutput()
+		if fsckErr != nil {
+			t.Fatalf("fsck.ext4 failed: %v\noutput:\n%s", fsckErr, string(fsckOut))
+		}
+	}
+
+	rf, err := os.Open(imgPath)
+	if err != nil {
+		t.Fatalf("Open modified img: %v", err)
+	}
+	defer rf.Close()
+
+	for blk := range totalBlocks {
+		off := blk * bs
+		if _, err := rf.ReadAt(buf, off); err != nil {
+			t.Fatalf("rf.ReadAt blk %d: %v", blk, err)
+		}
+		orig, hadOrig := origBlocks[blk]
+		if !hadOrig {
+			if bytes.Equal(buf, zeroBlk) {
+				continue
+			}
+		} else if bytes.Equal(buf, orig) {
+			continue
+		}
+		if _, err := dev.WriteAt(buf, off); err != nil {
+			t.Fatalf("dev.WriteAt dirty blk %d: %v", blk, err)
+		}
+	}
+}
+
+func TestEndToEndMultiRoundHotCommitReplayAndDiff(t *testing.T) {
+	env := newBlockTestEnv(t, 128<<20)
+	ctx := context.Background()
+
+	vol, initCommit, err := env.store.CreateVolume(ctx, CreateVolumeOptions{
+		Name: "ext4blk-e2e",
+		Kind: VolumeKindData,
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	if _, err := env.store.WaitCommitReady(ctx, vol.ID, initCommit.ID); err != nil {
+		t.Fatalf("WaitCommitReady init: %v", err)
+	}
+
+	upper0, err := env.store.Upper(ctx, vol.ID, vol.DefaultBranch)
+	if err != nil {
+		t.Fatalf("Upper: %v", err)
+	}
+	etcDir, err := upper0.Mkdir(ctx, layer.RootIno, "etc", layer.CreateMeta{Mode: 0o755})
+	if err != nil {
+		t.Fatalf("Mkdir etc: %v", err)
+	}
+	appFile, err := upper0.CreateFile(ctx, etcDir.Ino, "app.conf", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile app.conf: %v", err)
+	}
+	if _, err := upper0.WriteAt(ctx, appFile.Ino, []byte("version=1\n"), 0); err != nil {
+		t.Fatalf("WriteAt app.conf: %v", err)
+	}
+	if err := upper0.SetXattr(ctx, appFile.Ino, "user.env", []byte("dev")); err != nil {
+		t.Fatalf("SetXattr app.conf: %v", err)
+	}
+	oldFile, err := upper0.CreateFile(ctx, etcDir.Ino, "obsolete.txt", layer.CreateMeta{Mode: 0o600})
+	if err != nil {
+		t.Fatalf("CreateFile obsolete.txt: %v", err)
+	}
+	if _, err := upper0.WriteAt(ctx, oldFile.Ino, []byte("delete-me"), 0); err != nil {
+		t.Fatalf("WriteAt obsolete.txt: %v", err)
+	}
+	keepFile, err := upper0.CreateFile(ctx, layer.RootIno, "untouched.bin", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile untouched.bin: %v", err)
+	}
+	untouchedPayload := bytes.Repeat([]byte("UNT-"), 2048)
+	if _, err := upper0.WriteAt(ctx, keepFile.Ino, untouchedPayload, 0); err != nil {
+		t.Fatalf("WriteAt untouched.bin: %v", err)
+	}
+	if err := upper0.Close(ctx); err != nil {
+		t.Fatalf("upper0.Close: %v", err)
+	}
+
+	c1, err := env.store.Commit(ctx, vol.ID, vol.DefaultBranch, CommitOptions{
+		ExpectedParent: initCommit.ID,
+		Message:        "c1 base",
+	})
+	if err != nil {
+		t.Fatalf("Commit c1: %v", err)
+	}
+	c1Ready, err := env.store.WaitCommitReady(ctx, vol.ID, c1.ID)
+	if err != nil {
+		t.Fatalf("WaitCommitReady c1: %v", err)
+	}
+
+	ic, err := ext4blk.NewImageCache(filepath.Join(t.TempDir(), "imgcache"), 4)
+	if err != nil {
+		t.Fatalf("NewImageCache: %v", err)
+	}
+	defer ic.Close()
+
+	sharedImg, err := ic.Acquire(ctx, c1Ready.LayerID, func(ctx context.Context) (*ext4meta.Bundle, error) {
+		return env.store.loadExt4Meta(ctx, c1Ready.LayerID)
+	}, env.store)
+	if err != nil {
+		t.Fatalf("ImageCache.Acquire c1: %v", err)
+	}
+	defer sharedImg.Release()
+
+	dev, err := ext4blk.NewCoWDevice(sharedImg, filepath.Join(t.TempDir(), "cow"), "test-e2e", false)
+	if err != nil {
+		t.Fatalf("NewCoWDevice: %v", err)
+	}
+	defer dev.Close()
+
+	payloadDir := t.TempDir()
+	v2Path := filepath.Join(payloadDir, "app_v2.conf")
+	v2Content := []byte("version=2\nfeature=hot-commit\n")
+	if err := os.WriteFile(v2Path, v2Content, 0o644); err != nil {
+		t.Fatalf("WriteFile v2: %v", err)
+	}
+	bigPath := filepath.Join(payloadDir, "big.bin")
+	bigContent := bytes.Repeat([]byte{0x5A, 0xA5, 0x11, 0x22}, 8192)
+	if err := os.WriteFile(bigPath, bigContent, 0o644); err != nil {
+		t.Fatalf("WriteFile big: %v", err)
+	}
+
+	longSymTarget := "/very/long/symlink/target/" + strings.Repeat("segment/", 10) + "leaf.txt"
+
+	applyDebugfsMutations(t, dev, []string{
+		"rm /etc/obsolete.txt",
+		"rm /etc/app.conf",
+		fmt.Sprintf("write %s /etc/app.conf", v2Path),
+		"ea_set /etc/app.conf user.env prod",
+		"ea_set /etc/app.conf user.owner sandbox",
+		"mkdir /data",
+		fmt.Sprintf("write %s /data/big.bin", bigPath),
+		"ln /data/big.bin /data/big_hardlink.bin",
+		"set_inode_field /data/big.bin links_count 2",
+		"symlink /etc/app.link /etc/app.conf",
+		fmt.Sprintf("symlink /data/long.link %s", longSymTarget),
+	})
+
+	snapC2, err := dev.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot C2: %v", err)
+	}
+	upperC2, err := env.store.Upper(ctx, vol.ID, vol.DefaultBranch)
+	if err != nil {
+		t.Fatalf("Upper C2: %v", err)
+	}
+	manifestC2, err := ext4blk.ReplayDiffToUpper(ctx, upperC2, sharedImg.BaseManifest(), snapC2)
+	if err != nil {
+		_ = upperC2.Close(ctx)
+		_ = dev.AbortSnapshot(snapC2)
+		t.Fatalf("ReplayDiffToUpper C2: %v", err)
+	}
+	if err := upperC2.Close(ctx); err != nil {
+		t.Fatalf("upperC2.Close: %v", err)
+	}
+	c2, err := env.store.Commit(ctx, vol.ID, vol.DefaultBranch, CommitOptions{
+		ExpectedParent: c1Ready.ID,
+		Message:        "c2 hot commit",
+	})
+	if err != nil {
+		_ = dev.AbortSnapshot(snapC2)
+		t.Fatalf("Commit C2: %v", err)
+	}
+	if err := dev.CommitSnapshot(snapC2); err != nil {
+		t.Fatalf("CommitSnapshot C2: %v", err)
+	}
+	if c2.Status != CommitStatusProcessing {
+		t.Fatalf("expected C2 to start as processing, got %s", c2.Status)
+	}
+
+	v3Path := filepath.Join(payloadDir, "app_v3.conf")
+	v3Content := []byte("version=3\n")
+	if err := os.WriteFile(v3Path, v3Content, 0o644); err != nil {
+		t.Fatalf("WriteFile v3: %v", err)
+	}
+	applyDebugfsMutations(t, dev, []string{
+		"rm /etc/app.conf",
+		fmt.Sprintf("write %s /etc/app.conf", v3Path),
+		"ea_set /etc/app.conf user.env staging",
+		"ln /data/big.bin /moved_big.bin",
+		"set_inode_field /data/big.bin links_count 3",
+		"rm /data/big.bin",
+	})
+
+	snapC3, err := dev.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot C3: %v", err)
+	}
+	upperC3, err := env.store.Upper(ctx, vol.ID, vol.DefaultBranch)
+	if err != nil {
+		t.Fatalf("Upper C3: %v", err)
+	}
+	_, err = ext4blk.ReplayDiffToUpper(ctx, upperC3, manifestC2, snapC3)
+	if err != nil {
+		_ = upperC3.Close(ctx)
+		_ = dev.AbortSnapshot(snapC3)
+		t.Fatalf("ReplayDiffToUpper C3: %v", err)
+	}
+	if err := upperC3.Close(ctx); err != nil {
+		t.Fatalf("upperC3.Close: %v", err)
+	}
+	c3, err := env.store.Commit(ctx, vol.ID, vol.DefaultBranch, CommitOptions{
+		ExpectedParent: c2.ID,
+		Message:        "c3 consecutive hot commit",
+	})
+	if err != nil {
+		_ = dev.AbortSnapshot(snapC3)
+		t.Fatalf("Commit C3: %v", err)
+	}
+	if err := dev.CommitSnapshot(snapC3); err != nil {
+		t.Fatalf("CommitSnapshot C3: %v", err)
+	}
+
+	c2Ready, err := env.store.WaitCommitReady(ctx, vol.ID, c2.ID)
+	if err != nil {
+		t.Fatalf("WaitCommitReady C2: %v", err)
+	}
+	c3Ready, err := env.store.WaitCommitReady(ctx, vol.ID, c3.ID)
+	if err != nil {
+		t.Fatalf("WaitCommitReady C3: %v", err)
+	}
+
+	gotV2, err := env.store.ReadFile(ctx, vol.ID, string(c2Ready.ID), "/etc/app.conf")
+	if err != nil || !bytes.Equal(gotV2, v2Content) {
+		t.Fatalf("C2 /etc/app.conf mismatch: got=%q err=%v", string(gotV2), err)
+	}
+	gotV3, err := env.store.ReadFile(ctx, vol.ID, string(c3Ready.ID), "/etc/app.conf")
+	if err != nil || !bytes.Equal(gotV3, v3Content) {
+		t.Fatalf("C3 /etc/app.conf mismatch: got=%q err=%v", string(gotV3), err)
+	}
+	gotUntouched, err := env.store.ReadFile(ctx, vol.ID, string(c3Ready.ID), "/untouched.bin")
+	if err != nil || !bytes.Equal(gotUntouched, untouchedPayload) {
+		t.Fatalf("C3 /untouched.bin mismatch: len=%d err=%v", len(gotUntouched), err)
+	}
+	gotBigHardlink, err := env.store.ReadFile(ctx, vol.ID, string(c3Ready.ID), "/data/big_hardlink.bin")
+	if err != nil || !bytes.Equal(gotBigHardlink, bigContent) {
+		t.Fatalf("C3 /data/big_hardlink.bin mismatch: len=%d err=%v", len(gotBigHardlink), err)
+	}
+	gotMovedBig, err := env.store.ReadFile(ctx, vol.ID, string(c3Ready.ID), "/moved_big.bin")
+	if err != nil || !bytes.Equal(gotMovedBig, bigContent) {
+		t.Fatalf("C3 /moved_big.bin mismatch: len=%d err=%v", len(gotMovedBig), err)
+	}
+
+	h1Attr, err := env.store.StatPath(ctx, vol.ID, string(c3Ready.ID), "/data/big_hardlink.bin")
+	if err != nil {
+		t.Fatalf("StatPath hardlink 1: %v", err)
+	}
+	h2Attr, err := env.store.StatPath(ctx, vol.ID, string(c3Ready.ID), "/moved_big.bin")
+	if err != nil {
+		t.Fatalf("StatPath hardlink 2: %v", err)
+	}
+	if h1Attr.Ino != h2Attr.Ino || h1Attr.Nlink != 2 {
+		t.Fatalf("expected hardlinks to share inode with nlink=2, got ino1=%d ino2=%d nlink=%d", h1Attr.Ino, h2Attr.Ino, h1Attr.Nlink)
+	}
+
+	longLinkAttr, err := env.layers.ResolvePath(ctx, c3Ready.LayerID, "/data/long.link", false)
+	if err != nil {
+		t.Fatalf("ResolvePath long.link: %v", err)
+	}
+	gotLongTarget, err := env.layers.ReadLink(ctx, c3Ready.LayerID, longLinkAttr.Ino)
+	if err != nil || gotLongTarget != longSymTarget {
+		t.Fatalf("long symlink mismatch: got=%q want=%q err=%v", gotLongTarget, longSymTarget, err)
+	}
+
+	appC2Attr, err := env.layers.ResolvePath(ctx, c2Ready.LayerID, "/etc/app.conf", true)
+	if err != nil {
+		t.Fatalf("ResolvePath C2 app.conf: %v", err)
+	}
+	envXattr, err := env.layers.GetXattr(ctx, c2Ready.LayerID, appC2Attr.Ino, "user.env")
+	if err != nil || string(envXattr) != "prod" {
+		t.Fatalf("C2 xattr user.env mismatch: got=%q err=%v", string(envXattr), err)
+	}
+	ownerXattr, err := env.layers.GetXattr(ctx, c2Ready.LayerID, appC2Attr.Ino, "user.owner")
+	if err != nil || string(ownerXattr) != "sandbox" {
+		t.Fatalf("C2 xattr user.owner mismatch: got=%q err=%v", string(ownerXattr), err)
+	}
+
+	diffs, err := env.store.Diff(ctx, vol.ID, string(c1Ready.ID), string(c3Ready.ID), "/")
+	if err != nil {
+		t.Fatalf("volume.Diff C1->C3: %v", err)
+	}
+	diffMap := make(map[string]layer.DiffKind, len(diffs))
+	for _, d := range diffs {
+		diffMap[d.Path] = d.Kind
+	}
+	if diffMap["/etc/obsolete.txt"] != layer.DiffDeleted {
+		t.Fatalf("expected /etc/obsolete.txt deleted, diff=%v", diffMap)
+	}
+	if diffMap["/etc/app.conf"] != layer.DiffModified {
+		t.Fatalf("expected /etc/app.conf modified, diff=%v", diffMap)
+	}
+	if diffMap["/data/big_hardlink.bin"] != layer.DiffAdded {
+		t.Fatalf("expected /data/big_hardlink.bin added, diff=%v", diffMap)
+	}
+	if diffMap["/moved_big.bin"] != layer.DiffAdded {
+		t.Fatalf("expected /moved_big.bin added, diff=%v", diffMap)
+	}
+	if _, touched := diffMap["/untouched.bin"]; touched {
+		t.Fatalf("expected /untouched.bin NOT in diff, got %v", diffMap["/untouched.bin"])
+	}
+
+	sharedImgC3, err := ic.Acquire(ctx, c3Ready.LayerID, func(ctx context.Context) (*ext4meta.Bundle, error) {
+		return env.store.loadExt4Meta(ctx, c3Ready.LayerID)
+	}, env.store)
+	if err != nil {
+		t.Fatalf("ImageCache.Acquire C3: %v", err)
+	}
+	defer sharedImgC3.Release()
+
+	parsedC3, err := ext4blk.ReadFS(sharedImgC3)
+	if err != nil {
+		t.Fatalf("ReadFS C3: %v", err)
+	}
+	c3Bytes, err := parsedC3.ReadFile(parsedC3.ByPath["/moved_big.bin"])
+	if err != nil || !bytes.Equal(c3Bytes, bigContent) {
+		t.Fatalf("C3 reloaded ext4 /moved_big.bin mismatch: len=%d err=%v", len(c3Bytes), err)
+	}
+}
+
+type countingExtentReader struct {
+	inner      Store
+	singleCnt  atomic.Int64
+	batchCnt   atomic.Int64
+	batchItems atomic.Int64
+}
+
+func (c *countingExtentReader) ReadExtent(ctx context.Context, ext layer.FileExtent, dst []byte, relOff int64) (int, error) {
+	c.singleCnt.Add(1)
+	return c.inner.ReadExtent(ctx, ext, dst, relOff)
+}
+
+func (c *countingExtentReader) ReadExtentBatch(ctx context.Context, reqs []layer.ExtentReadRequest) ([]layer.ExtentReadResult, error) {
+	c.batchCnt.Add(1)
+	c.batchItems.Add(int64(len(reqs)))
+	return c.inner.ReadExtentBatch(ctx, reqs)
+}
+
+func TestCoWAndSharedImageReadCoalescing(t *testing.T) {
+	env := newBlockTestEnv(t, 128<<20)
+	ctx := context.Background()
+
+	vol, initCommit, err := env.store.CreateVolume(ctx, CreateVolumeOptions{
+		Name: "coalesce-img-vol",
+		Kind: VolumeKindData,
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	if _, err := env.store.WaitCommitReady(ctx, vol.ID, initCommit.ID); err != nil {
+		t.Fatalf("WaitCommitReady(init): %v", err)
+	}
+
+	upper, err := env.store.Upper(ctx, vol.ID, vol.DefaultBranch)
+	if err != nil {
+		t.Fatalf("Upper: %v", err)
+	}
+	bigPayload := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+	bigAttr, err := upper.CreateFile(ctx, layer.RootIno, "big.bin", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile big.bin: %v", err)
+	}
+	if _, err := upper.WriteFile(ctx, bigAttr.Ino, bytes.NewReader(bigPayload)); err != nil {
+		t.Fatalf("WriteFile big.bin: %v", err)
+	}
+	for i := range 4 {
+		name := fmt.Sprintf("small_%d.txt", i)
+		attr, err := upper.CreateFile(ctx, layer.RootIno, name, layer.CreateMeta{Mode: 0o644})
+		if err != nil {
+			t.Fatalf("CreateFile %s: %v", name, err)
+		}
+		content := bytes.Repeat([]byte{byte('a' + i)}, 2048)
+		if _, err := upper.WriteFile(ctx, attr.Ino, bytes.NewReader(content)); err != nil {
+			t.Fatalf("WriteFile %s: %v", name, err)
+		}
+	}
+	if err := upper.Close(ctx); err != nil {
+		t.Fatalf("upper.Close: %v", err)
+	}
+
+	commit, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "seed"})
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, err := env.store.WaitCommitReady(ctx, vol.ID, commit.ID); err != nil {
+		t.Fatalf("WaitCommitReady: %v", err)
+	}
+
+	bundle, err := env.store.loadExt4Meta(ctx, commit.LayerID)
+	if err != nil {
+		t.Fatalf("loadExt4Meta: %v", err)
+	}
+	if len(bundle.DataRuns) < 2 {
+		t.Fatalf("expected >= 2 DataRuns, got %d", len(bundle.DataRuns))
+	}
+
+	ic, err := ext4blk.NewImageCache(filepath.Join(t.TempDir(), "imgcache"), 4)
+	if err != nil {
+		t.Fatalf("NewImageCache: %v", err)
+	}
+	defer func() { _ = ic.Close() }()
+
+	counter := &countingExtentReader{inner: env.store}
+	img, err := ic.Acquire(ctx, commit.LayerID, func(ctx context.Context) (*ext4meta.Bundle, error) {
+		return bundle, nil
+	}, counter)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer img.Release()
+
+	dev, err := ext4blk.NewCoWDevice(img, t.TempDir(), "coalesce-cow", false)
+	if err != nil {
+		t.Fatalf("NewCoWDevice: %v", err)
+	}
+	defer func() { _ = dev.Close() }()
+
+	bs := int64(bundle.BlockSize)
+	var bigRun ext4meta.DataRun
+	foundBig := false
+	for _, r := range bundle.DataRuns {
+		if r.BlockCount >= 8 {
+			bigRun = r
+			foundBig = true
+			break
+		}
+	}
+	if !foundBig {
+		t.Fatalf("expected a multi-block DataRun for big.bin")
+	}
+
+	bigBuf := make([]byte, int(bigRun.BlockCount)*int(bs))
+	if n, err := dev.ReadAt(bigBuf, int64(bigRun.StartLBA)*bs); err != nil || n != len(bigBuf) {
+		t.Fatalf("CoWDevice.ReadAt(bigRun) = (%d, %v)", n, err)
+	}
+	if gotSingle, gotBatch := counter.singleCnt.Load(), counter.batchCnt.Load(); gotSingle != 1 || gotBatch != 0 {
+		t.Fatalf("CoWDevice clean bigRun calls = (single=%d, batch=%d), want (1, 0)", gotSingle, gotBatch)
+	}
+	if !bytes.Equal(bigBuf[:bigRun.ValidBytes], bigPayload[:bigRun.ValidBytes]) {
+		t.Fatalf("bigRun coalesced payload mismatch")
+	}
+
+	dirtyBlk := bytes.Repeat([]byte{0xee}, int(bs))
+	dirtyOff := int64(bigRun.StartLBA+4) * bs
+	if _, err := dev.WriteAt(dirtyBlk, dirtyOff); err != nil {
+		t.Fatalf("WriteAt(middle dirty block): %v", err)
+	}
+	counter.singleCnt.Store(0)
+	counter.batchCnt.Store(0)
+
+	mixedBuf := make([]byte, len(bigBuf))
+	if n, err := dev.ReadAt(mixedBuf, int64(bigRun.StartLBA)*bs); err != nil || n != len(mixedBuf) {
+		t.Fatalf("CoWDevice.ReadAt(mixed bigRun) = (%d, %v)", n, err)
+	}
+	if gotSingle, gotBatch := counter.singleCnt.Load(), counter.batchCnt.Load(); gotSingle != 2 || gotBatch != 0 {
+		t.Fatalf("CoWDevice mixed bigRun calls = (single=%d, batch=%d), want (2, 0)", gotSingle, gotBatch)
+	}
+	wantMixed := append([]byte(nil), bigBuf...)
+	copy(wantMixed[4*bs:5*bs], dirtyBlk)
+	if !bytes.Equal(mixedBuf, wantMixed) {
+		t.Fatalf("CoWDevice mixed bigRun data mismatch")
+	}
+
+	counter.singleCnt.Store(0)
+	counter.batchCnt.Store(0)
+	counter.batchItems.Store(0)
+
+	firstRun := bundle.DataRuns[0]
+	lastRun := bundle.DataRuns[len(bundle.DataRuns)-1]
+	spanStart := int64(firstRun.StartLBA) * bs
+	spanEnd := int64(lastRun.StartLBA+lastRun.BlockCount) * bs
+	spanBuf := make([]byte, spanEnd-spanStart)
+	if n, err := img.ReadAt(spanBuf, spanStart); err != nil || n != len(spanBuf) {
+		t.Fatalf("SharedImage.ReadAt(multi-run span) = (%d, %v)", n, err)
+	}
+	if gotBatch := counter.batchCnt.Load(); gotBatch != 1 {
+		t.Fatalf("multi-run span batchCnt = %d, want 1", gotBatch)
+	}
+	if gotItems := counter.batchItems.Load(); gotItems < 2 {
+		t.Fatalf("multi-run span batchItems = %d, want >= 2", gotItems)
+	}
+	for _, r := range bundle.DataRuns {
+		runOff := int64(r.StartLBA)*bs - spanStart + int64(r.BlockOffset)
+		wantRun := make([]byte, r.ValidBytes)
+		if n, err := env.store.ReadExtent(ctx, r.Extent, wantRun, 0); err != nil || uint64(n) != r.ValidBytes {
+			t.Fatalf("reference ReadExtent = (%d, %v)", n, err)
+		}
+		if !bytes.Equal(spanBuf[runOff:runOff+int64(r.ValidBytes)], wantRun) {
+			t.Fatalf("multi-run span data mismatch for run StartLBA=%d", r.StartLBA)
+		}
 	}
 }

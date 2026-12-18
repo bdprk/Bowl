@@ -266,7 +266,7 @@ func LayerKindToFileType(k layer.Kind) uint8 {
 }
 
 func EncodeDev(major, minor uint32) uint64 {
-	return (uint64(minor&0xff)) |
+	return (uint64(minor & 0xff)) |
 		(uint64(major&0xfff) << 8) |
 		(uint64(minor&^uint32(0xff)) << 12) |
 		(uint64(major&^uint32(0xfff)) << 32)

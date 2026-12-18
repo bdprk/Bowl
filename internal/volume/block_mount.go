@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache/ext4meta"
 	"github.com/starsrc/bowl/internal/volume/ext4blk"
+	"github.com/starsrc/bowl/internal/volume/ext4meta"
 	"github.com/starsrc/bowl/internal/volume/metadata/sqlcgen"
 )
 
@@ -50,8 +50,8 @@ func (s *pgStore) OpenBlockMount(ctx context.Context, opts AcquireMountOptions) 
 	if ctx == nil {
 		return nil, ErrNilContext
 	}
-	if s.layerCache == nil || s.imgCache == nil || s.blockDataDir == "" {
-		return nil, fmt.Errorf("%w: LayerCache and BlockDataDir must be configured for OpenBlockMount", ErrInvalidInput)
+	if s.imgCache == nil || s.blockDataDir == "" {
+		return nil, fmt.Errorf("%w: BlockDataDir must be configured for OpenBlockMount", ErrInvalidInput)
 	}
 
 	mount, err := s.AcquireMount(ctx, opts)
@@ -105,7 +105,7 @@ func (s *pgStore) OpenBlockMount(ctx context.Context, opts AcquireMountOptions) 
 	}
 
 	sharedImg, err = s.imgCache.Acquire(ctx, imageLayerID, func(loadCtx context.Context) (*ext4meta.Bundle, error) {
-		return s.layerCache.LoadExt4Meta(loadCtx, imageLayerID)
+		return s.loadExt4Meta(loadCtx, imageLayerID)
 	}, s)
 	if err != nil {
 		return nil, err

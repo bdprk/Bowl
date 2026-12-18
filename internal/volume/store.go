@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -16,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache"
+	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume/ext4blk"
 	"github.com/starsrc/bowl/internal/volume/metadata"
@@ -27,11 +28,9 @@ const (
 	DefaultVolumeMaxBytes int64 = 16 << 30
 	DefaultMountTTL             = 60 * time.Second
 
-	TaskModule           = "volume"
-	TaskKindReclaimLayer = "reclaim_layer"
-
-	cacheTaskModule    = "layercache"
-	cacheTaskKindBuild = "build_layer_cache"
+	TaskModule              = "volume"
+	TaskKindBuildLayerCache = "build_layer_cache"
+	TaskKindReclaimLayer    = "reclaim_layer"
 )
 
 type VolumeKind string
@@ -66,8 +65,8 @@ const (
 type Options struct {
 	DB                    *pgxpool.Pool
 	Layers                layer.Store
+	Objects               objectstore.Store
 	Tasks                 task.Store
-	LayerCache            layercache.Store
 	BlockDataDir          string
 	MaxCachedImages       int
 	DefaultVolumeMaxBytes int64
@@ -160,10 +159,6 @@ type AcquireMountOptions struct {
 	TTL        time.Duration
 }
 
-type LayerCacheDeleter interface {
-	Delete(ctx context.Context, layerID layer.LayerID) error
-}
-
 type CreateVolumeOptions struct {
 	ID            VolumeID
 	Name          string
@@ -225,6 +220,7 @@ type Store interface {
 	WaitCommitReady(ctx context.Context, volID VolumeID, commitID CommitID) (Commit, error)
 	ReadExtent(ctx context.Context, ext layer.FileExtent, dst []byte, relOff int64) (int, error)
 	ReadExtentBatch(ctx context.Context, reqs []layer.ExtentReadRequest) ([]layer.ExtentReadResult, error)
+	LoadRawTree(ctx context.Context, layerID layer.LayerID) ([]layer.ExportedInode, error)
 
 	CreateBranch(ctx context.Context, volID VolumeID, name, fromRef string) (Branch, error)
 	GetBranch(ctx context.Context, volID VolumeID, name string) (Branch, error)
@@ -258,46 +254,19 @@ type Store interface {
 	DeletePath(ctx context.Context, volID VolumeID, branch, path string) error
 }
 
-type CommitStatusAdapter struct {
-	store Store
-}
-
-func NewCommitStatusAdapter(store Store) *CommitStatusAdapter {
-	return &CommitStatusAdapter{store: store}
-}
-
-func (a *CommitStatusAdapter) MarkCommitReady(ctx context.Context, volID, commitID string) error {
-	if a == nil || a.store == nil {
-		return fmt.Errorf("%w: volume store must not be nil", ErrInvalidInput)
-	}
-	err := a.store.MarkCommitReady(ctx, VolumeID(volID), CommitID(commitID))
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	return err
-}
-
-func (a *CommitStatusAdapter) MarkCommitFailed(ctx context.Context, volID, commitID, reason string) error {
-	if a == nil || a.store == nil {
-		return fmt.Errorf("%w: volume store must not be nil", ErrInvalidInput)
-	}
-	err := a.store.MarkCommitFailed(ctx, VolumeID(volID), CommitID(commitID), reason)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	return err
-}
-
 type pgStore struct {
 	db                    *pgxpool.Pool
 	layers                layer.Store
+	objects               objectstore.Store
 	tasks                 task.Store
-	layerCache            layercache.Store
 	blockDataDir          string
 	imgCache              *ext4blk.ImageCache
 	queries               *sqlcgen.Queries
 	defaultVolumeMaxBytes int64
 	now                   func() time.Time
+
+	buildMu    sync.Mutex
+	buildLocks map[layer.LayerID]*buildLockEntry
 }
 
 func Migrate(ctx context.Context, db *pgxpool.Pool) error {
@@ -325,6 +294,9 @@ func New(ctx context.Context, opts Options) (Store, error) {
 	}
 	if opts.Layers == nil {
 		return nil, fmt.Errorf("%w: Layers must not be nil", ErrInvalidInput)
+	}
+	if opts.Objects == nil {
+		return nil, fmt.Errorf("%w: Objects must not be nil", ErrInvalidInput)
 	}
 	if opts.Tasks == nil {
 		return nil, fmt.Errorf("%w: Tasks must not be nil", ErrInvalidInput)
@@ -366,13 +338,14 @@ func New(ctx context.Context, opts Options) (Store, error) {
 	return &pgStore{
 		db:                    opts.DB,
 		layers:                opts.Layers,
+		objects:               opts.Objects,
 		tasks:                 opts.Tasks,
-		layerCache:            opts.LayerCache,
 		blockDataDir:          blockDataDir,
 		imgCache:              imgCache,
 		queries:               sqlcgen.New(opts.DB),
 		defaultVolumeMaxBytes: defaultMaxBytes,
 		now:                   time.Now,
+		buildLocks:            make(map[layer.LayerID]*buildLockEntry),
 	}, nil
 }
 

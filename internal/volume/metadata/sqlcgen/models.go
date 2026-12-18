@@ -32,6 +32,26 @@ type VolumeCommit struct {
 	StatusError   string
 }
 
+type VolumeLayerCacheEntry struct {
+	LayerID                 string
+	ParentLayerID           string
+	FormatVersion           int32
+	Ext4DiskSizeBytes       int64
+	RawMetaExtents          []byte
+	RawMetaBytes            int64
+	RawMetaCompressedBytes  int64
+	Ext4MetaExtents         []byte
+	Ext4MetaBytes           int64
+	Ext4MetaCompressedBytes int64
+	InodeCount              int64
+	CreatedAtNs             int64
+}
+
+type VolumeLayerCachePendingObjectDelete struct {
+	ObjectKey   string
+	CreatedAtNs int64
+}
+
 type VolumeMount struct {
 	ID            string
 	VolumeID      string

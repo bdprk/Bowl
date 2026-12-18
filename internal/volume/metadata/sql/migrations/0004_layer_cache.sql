@@ -1,6 +1,4 @@
-CREATE SCHEMA IF NOT EXISTS layercache;
-
-CREATE TABLE layercache.entries (
+CREATE TABLE volume.layer_cache_entries (
     layer_id TEXT PRIMARY KEY,
     parent_layer_id TEXT NOT NULL DEFAULT '',
     format_version INT NOT NULL DEFAULT 1,
@@ -15,12 +13,12 @@ CREATE TABLE layercache.entries (
     created_at_ns BIGINT NOT NULL
 );
 
-CREATE TABLE layercache.object_refs (
+CREATE TABLE volume.layer_cache_object_refs (
     object_key TEXT PRIMARY KEY,
     ref_count BIGINT NOT NULL CHECK (ref_count > 0)
 );
 
-CREATE TABLE layercache.pending_object_deletes (
+CREATE TABLE volume.layer_cache_pending_object_deletes (
     object_key TEXT PRIMARY KEY,
     created_at_ns BIGINT NOT NULL
 );

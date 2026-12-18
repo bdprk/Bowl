@@ -49,18 +49,6 @@ sql:
         emit_empty_slices: true
         omit_unused_structs: true
   - engine: "postgresql"
-    schema: "internal/layercache/metadata/sql/migrations"
-    queries: "internal/layercache/metadata/sql/queries"
-    gen:
-      go:
-        package: "sqlcgen"
-        out: "internal/layercache/metadata/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_interface: false
-        emit_json_tags: false
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
     schema: "internal/egress/metadata/sql/migrations"
     queries: "internal/egress/metadata/sql/queries"
     gen:
