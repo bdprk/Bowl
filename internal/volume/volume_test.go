@@ -188,6 +188,32 @@ func (e *testEnv) mustNotExist(t *testing.T, volID VolumeID, ref, p string) {
 	}
 }
 
+func (e *testEnv) mustWriteAndCommit(t *testing.T, volID VolumeID, branch, p string, data []byte, wopts WritePathOptions, copts CommitOptions) Commit {
+	t.Helper()
+	ctx := context.Background()
+	if err := e.store.WriteFile(ctx, volID, branch, p, data, wopts); err != nil {
+		t.Fatalf("WriteFile(%s, %s) error = %v", branch, p, err)
+	}
+	c, err := e.store.Commit(ctx, volID, branch, copts)
+	if err != nil {
+		t.Fatalf("Commit(%s) error = %v", branch, err)
+	}
+	return c
+}
+
+func (e *testEnv) mustDeleteAndCommit(t *testing.T, volID VolumeID, branch, p string, copts CommitOptions) Commit {
+	t.Helper()
+	ctx := context.Background()
+	if err := e.store.DeletePath(ctx, volID, branch, p); err != nil {
+		t.Fatalf("DeletePath(%s, %s) error = %v", branch, p, err)
+	}
+	c, err := e.store.Commit(ctx, volID, branch, copts)
+	if err != nil {
+		t.Fatalf("Commit(%s) error = %v", branch, err)
+	}
+	return c
+}
+
 func TestValidationAndConstructorErrors(t *testing.T) {
 
 	for _, bad := range []string{"", ".", "..", "a/b", "a b", strings.Repeat("a", MaxIDLength+1)} {
@@ -326,6 +352,9 @@ func TestVolumeCRUDQuotaAndDeleteReclaim(t *testing.T) {
 	if vol2.DefaultBranch != "trunk" {
 		t.Fatalf("vol2.DefaultBranch = %q, want trunk", vol2.DefaultBranch)
 	}
+	if vol2.Quota.MaxBytes != DefaultVolumeMaxBytes {
+		t.Fatalf("vol2.Quota.MaxBytes = %d, want DefaultVolumeMaxBytes (%d)", vol2.Quota.MaxBytes, DefaultVolumeMaxBytes)
+	}
 
 	gotVol, err := env.store.GetVolume(ctx, vol1.ID)
 	if err != nil || gotVol.Name != "workspace" || gotVol.Quota != (Quota{MaxBytes: 4096, MaxFiles: 10}) {
@@ -340,6 +369,10 @@ func TestVolumeCRUDQuotaAndDeleteReclaim(t *testing.T) {
 		t.Fatalf("ListVolumes() = (%+v, %v)", list, err)
 	}
 
+	updatedZero, err := env.store.UpdateQuota(ctx, vol1.ID, Quota{MaxBytes: 0, MaxFiles: 15})
+	if err != nil || updatedZero.Quota != (Quota{MaxBytes: DefaultVolumeMaxBytes, MaxFiles: 15}) {
+		t.Fatalf("UpdateQuota(MaxBytes=0) = (%+v, %v), want DefaultVolumeMaxBytes", updatedZero, err)
+	}
 	updated, err := env.store.UpdateQuota(ctx, vol1.ID, Quota{MaxBytes: 8192, MaxFiles: 20})
 	if err != nil || updated.Quota != (Quota{MaxBytes: 8192, MaxFiles: 20}) {
 		t.Fatalf("UpdateQuota() = (%+v, %v)", updated, err)
@@ -351,19 +384,21 @@ func TestVolumeCRUDQuotaAndDeleteReclaim(t *testing.T) {
 		t.Fatalf("UpdateQuota(missing) = %v, want ErrNotFound", err)
 	}
 
-	c1, err := env.store.WriteFile(ctx, vol1.ID, "main", "/hello.txt", []byte("hello"), WritePathOptions{Message: "c1"})
-	if err != nil {
-		t.Fatalf("WriteFile(c1) error = %v", err)
-	}
+	c1 := env.mustWriteAndCommit(t, vol1.ID, "main", "/hello.txt", []byte("hello"), WritePathOptions{}, CommitOptions{Message: "c1"})
 	if _, err := env.store.CreateBranch(ctx, vol1.ID, "dev", "main"); err != nil {
 		t.Fatalf("CreateBranch(dev) error = %v", err)
 	}
-	c2, err := env.store.WriteFile(ctx, vol1.ID, "dev", "/dev.txt", []byte("dev"), WritePathOptions{Message: "c2"})
-	if err != nil {
-		t.Fatalf("WriteFile(c2) error = %v", err)
-	}
+	c2 := env.mustWriteAndCommit(t, vol1.ID, "dev", "/dev.txt", []byte("dev"), WritePathOptions{}, CommitOptions{Message: "c2"})
 	if _, err := env.store.CreateTag(ctx, vol1.ID, "v1", string(c1.ID), "release 1"); err != nil {
 		t.Fatalf("CreateTag(v1) error = %v", err)
+	}
+	mainBr, err := env.store.GetBranch(ctx, vol1.ID, "main")
+	if err != nil {
+		t.Fatalf("GetBranch(main): %v", err)
+	}
+	devBr, err := env.store.GetBranch(ctx, vol1.ID, "dev")
+	if err != nil {
+		t.Fatalf("GetBranch(dev): %v", err)
 	}
 
 	if err := env.store.DeleteVolume(ctx, vol1.ID); err != nil {
@@ -380,6 +415,8 @@ func TestVolumeCRUDQuotaAndDeleteReclaim(t *testing.T) {
 	env.assertLayerMissing(t, root1.LayerID)
 	env.assertLayerMissing(t, c1.LayerID)
 	env.assertLayerMissing(t, c2.LayerID)
+	env.assertLayerMissing(t, mainBr.UpperLayerID)
+	env.assertLayerMissing(t, devBr.UpperLayerID)
 	env.assertLayerExists(t, root2.LayerID)
 }
 
@@ -392,31 +429,22 @@ func TestBranchesTagsResolveRefAndAsyncReclaim(t *testing.T) {
 		t.Fatalf("CreateVolume() error = %v", err)
 	}
 
-	c1, err := env.store.WriteFile(ctx, vol.ID, "main", "/a.txt", []byte("v1"), WritePathOptions{Message: "c1"})
-	if err != nil {
-		t.Fatalf("WriteFile(c1) error = %v", err)
-	}
+	c1 := env.mustWriteAndCommit(t, vol.ID, "main", "/a.txt", []byte("v1"), WritePathOptions{}, CommitOptions{Message: "c1"})
 
 	if err := env.store.DeleteBranch(ctx, vol.ID, "main"); !errors.Is(err, ErrProtectedBranch) {
 		t.Fatalf("DeleteBranch(main) = %v, want ErrProtectedBranch", err)
 	}
 
 	feat, err := env.store.CreateBranch(ctx, vol.ID, "feature", "main")
-	if err != nil || feat.CommitID != c1.ID {
+	if err != nil || feat.CommitID != c1.ID || feat.UpperLayerID == "" || feat.UpperDirty {
 		t.Fatalf("CreateBranch(feature) = (%+v, %v)", feat, err)
 	}
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "feature", "main"); !errors.Is(err, ErrAlreadyExists) {
 		t.Fatalf("CreateBranch(duplicate) = %v, want ErrAlreadyExists", err)
 	}
 
-	f1, err := env.store.WriteFile(ctx, vol.ID, "feature", "/f.txt", []byte("feat1"), WritePathOptions{Message: "f1"})
-	if err != nil {
-		t.Fatalf("WriteFile(f1) error = %v", err)
-	}
-	f2, err := env.store.WriteFile(ctx, vol.ID, "feature", "/f.txt", []byte("feat2"), WritePathOptions{Message: "f2"})
-	if err != nil {
-		t.Fatalf("WriteFile(f2) error = %v", err)
-	}
+	f1 := env.mustWriteAndCommit(t, vol.ID, "feature", "/f.txt", []byte("feat1"), WritePathOptions{}, CommitOptions{Message: "f1"})
+	f2 := env.mustWriteAndCommit(t, vol.ID, "feature", "/f.txt", []byte("feat2"), WritePathOptions{}, CommitOptions{Message: "f2"})
 
 	gotBranch, err := env.store.GetBranch(ctx, vol.ID, "feature")
 	if err != nil || gotBranch.CommitID != f2.ID {
@@ -427,11 +455,13 @@ func TestBranchesTagsResolveRefAndAsyncReclaim(t *testing.T) {
 		t.Fatalf("ListBranches() = (%+v, %v)", branches, err)
 	}
 
+	oldFeatUpper := gotBranch.UpperLayerID
 	resetB, err := env.store.ResetBranch(ctx, vol.ID, "feature", string(f1.ID), ResetBranchOptions{Prune: false})
-	if err != nil || resetB.CommitID != f1.ID {
+	if err != nil || resetB.CommitID != f1.ID || resetB.UpperLayerID == oldFeatUpper || resetB.UpperDirty {
 		t.Fatalf("ResetBranch(Prune:false) = (%+v, %v)", resetB, err)
 	}
 	env.waitReclaim()
+	env.assertLayerMissing(t, oldFeatUpper)
 	if got, err := env.store.GetCommit(ctx, vol.ID, f2.ID); err != nil || got.ID != f2.ID {
 		t.Fatalf("GetCommit(f2) after non-pruning reset = (%+v, %v)", got, err)
 	}
@@ -474,15 +504,17 @@ func TestBranchesTagsResolveRefAndAsyncReclaim(t *testing.T) {
 	env.assertLayerMissing(t, f1.LayerID)
 	env.assertLayerExists(t, c1.LayerID)
 
-	f3, err := env.store.WriteFile(ctx, vol.ID, "feature", "/only-feat.txt", []byte("bye"), WritePathOptions{})
+	f3 := env.mustWriteAndCommit(t, vol.ID, "feature", "/only-feat.txt", []byte("bye"), WritePathOptions{}, CommitOptions{})
+	featBeforeDel, err := env.store.GetBranch(ctx, vol.ID, "feature")
 	if err != nil {
-		t.Fatalf("WriteFile(f3) error = %v", err)
+		t.Fatalf("GetBranch(feature): %v", err)
 	}
 	if err := env.store.DeleteBranch(ctx, vol.ID, "feature"); err != nil {
 		t.Fatalf("DeleteBranch(feature) error = %v", err)
 	}
 	env.waitReclaim()
 	env.assertLayerMissing(t, f3.LayerID)
+	env.assertLayerMissing(t, featBeforeDel.UpperLayerID)
 	env.assertLayerExists(t, c1.LayerID)
 	env.assertLayerExists(t, c0.LayerID)
 
@@ -524,14 +556,26 @@ func TestUpperRealTimeQuotaAndLifecycle(t *testing.T) {
 		t.Fatalf("CreateVolume() error = %v", err)
 	}
 
-	upper, err := env.store.OpenUpper(ctx, vol.ID, "main")
+	upper, err := env.store.Upper(ctx, vol.ID, "main")
 	if err != nil {
-		t.Fatalf("OpenUpper() error = %v", err)
+		t.Fatalf("Upper() error = %v", err)
+	}
+	if upper.Branch() != "main" || upper.Dirty() || upper.Mutated() {
+		t.Fatalf("initial Upper state: branch=%q dirty=%v mutated=%v", upper.Branch(), upper.Dirty(), upper.Mutated())
+	}
+	if maxB, maxF := upper.QuotaLimits(); maxB != 10 || maxF != 4 {
+		t.Fatalf("QuotaLimits() = (%d, %d), want (10, 4)", maxB, maxF)
 	}
 
 	f1, err := upper.CreateFile(ctx, layer.RootIno, "f1", layer.CreateMeta{Mode: 0o644})
 	if err != nil {
 		t.Fatalf("CreateFile(f1) error = %v", err)
+	}
+	if !upper.Dirty() || !upper.Mutated() {
+		t.Fatalf("expected upper Dirty=true Mutated=true after CreateFile")
+	}
+	if bNow, err := env.store.GetBranch(ctx, vol.ID, "main"); err != nil || !bNow.UpperDirty {
+		t.Fatalf("GetBranch(main) after first write = (%+v, %v), want UpperDirty=true", bNow, err)
 	}
 	dir1, err := upper.Mkdir(ctx, layer.RootIno, "d1", layer.CreateMeta{Mode: 0o755})
 	if err != nil {
@@ -709,7 +753,10 @@ func TestUpperRealTimeQuotaAndLifecycle(t *testing.T) {
 	if err := upper.Close(ctx); err != nil {
 		t.Fatalf("second Upper.Close() error = %v", err)
 	}
-	env.assertLayerMissing(t, uncommittedLayerID)
+	env.assertLayerExists(t, uncommittedLayerID)
+	if bSynced, err := env.store.GetBranch(ctx, vol.ID, "main"); err != nil || bSynced.UpperUsage != (Usage{Bytes: 0, Files: 1}) || !bSynced.UpperDirty {
+		t.Fatalf("GetBranch(main) after Close = (%+v, %v), want UpperUsage={0 1} UpperDirty=true", bSynced, err)
+	}
 
 	if _, err := upper.GetAttr(ctx, layer.RootIno); !errors.Is(err, ErrUpperClosed) {
 		t.Fatalf("GetAttr after Close = %v, want ErrUpperClosed", err)
@@ -717,13 +764,21 @@ func TestUpperRealTimeQuotaAndLifecycle(t *testing.T) {
 	if _, err := upper.CreateFile(ctx, layer.RootIno, "x", layer.CreateMeta{Mode: 0o644}); !errors.Is(err, ErrUpperClosed) {
 		t.Fatalf("CreateFile after Close = %v, want ErrUpperClosed", err)
 	}
-	if _, err := env.store.Commit(ctx, vol.ID, "main", upper, CommitOptions{}); !errors.Is(err, ErrUpperClosed) {
-		t.Fatalf("Commit after Close = %v, want ErrUpperClosed", err)
-	}
 
-	u2, err := env.store.OpenUpper(ctx, vol.ID, "main")
+	discardedBr, err := env.store.DiscardUpper(ctx, vol.ID, "main")
 	if err != nil {
-		t.Fatalf("OpenUpper(u2) error = %v", err)
+		t.Fatalf("DiscardUpper() error = %v", err)
+	}
+	if discardedBr.UpperLayerID == uncommittedLayerID || discardedBr.UpperDirty || discardedBr.UpperUsage != (Usage{}) {
+		t.Fatalf("DiscardUpper() = %+v", discardedBr)
+	}
+	env.waitReclaim()
+	env.assertLayerMissing(t, uncommittedLayerID)
+	env.assertLayerExists(t, discardedBr.UpperLayerID)
+
+	u2, err := env.store.Upper(ctx, vol.ID, "main")
+	if err != nil {
+		t.Fatalf("Upper(u2) error = %v", err)
 	}
 	fOk, err := u2.CreateFile(ctx, layer.RootIno, "ok.txt", layer.CreateMeta{Mode: 0o644})
 	if err != nil {
@@ -732,38 +787,42 @@ func TestUpperRealTimeQuotaAndLifecycle(t *testing.T) {
 	if _, err := u2.WriteAt(ctx, fOk.Ino, []byte("123456"), 0); err != nil {
 		t.Fatalf("WriteAt(ok.txt) error = %v", err)
 	}
-	committed, err := env.store.Commit(ctx, vol.ID, "main", u2, CommitOptions{Message: "commit ok"})
+	if usedB, usedF := u2.CurrentUsage(); usedB != 6 || usedF != 1 {
+		t.Fatalf("CurrentUsage() = (%d, %d), want (6, 1)", usedB, usedF)
+	}
+	if err := u2.Close(ctx); err != nil {
+		t.Fatalf("u2.Close() error = %v", err)
+	}
+	committed, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "commit ok"})
 	if err != nil {
-		t.Fatalf("Commit(u2) error = %v", err)
+		t.Fatalf("Commit(main) error = %v", err)
 	}
 	if committed.Usage != (Usage{Bytes: 6, Files: 1}) {
 		t.Fatalf("committed.Usage = %+v, want {Bytes:6 Files:1}", committed.Usage)
 	}
-	if err := u2.Close(ctx); err != nil {
-		t.Fatalf("Close after Commit error = %v", err)
-	}
 	env.assertLayerExists(t, committed.LayerID)
-	if _, err := env.store.Commit(ctx, vol.ID, "main", u2, CommitOptions{}); !errors.Is(err, ErrUpperClosed) {
-		t.Fatalf("second Commit = %v, want ErrUpperClosed", err)
+	mainAfterCommit, err := env.store.GetBranch(ctx, vol.ID, "main")
+	if err != nil || mainAfterCommit.UpperDirty || mainAfterCommit.UpperLayerID == committed.LayerID || mainAfterCommit.UpperUsage != (Usage{Bytes: 6, Files: 1}) {
+		t.Fatalf("branch main after Commit = (%+v, %v)", mainAfterCommit, err)
 	}
 
 	layersBefore := env.countLayers(t)
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/too-big.txt", []byte("12345"), WritePathOptions{}); !errors.Is(err, ErrQuotaExceeded) {
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/too-big.txt", []byte("12345"), WritePathOptions{}); !errors.Is(err, ErrQuotaExceeded) {
 		t.Fatalf("WriteFile exceeding quota = %v, want ErrQuotaExceeded", err)
 	}
 	if got := env.countLayers(t); got != layersBefore {
 		t.Fatalf("layer count after failed WriteFile = %d, want %d (leaked layer)", got, layersBefore)
 	}
+	if _, err := env.store.DiscardUpper(ctx, vol.ID, "main"); err != nil {
+		t.Fatalf("DiscardUpper after failed WriteFile: %v", err)
+	}
+	env.waitReclaim()
 
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "feat", "main"); err != nil {
 		t.Fatalf("CreateBranch(feat) error = %v", err)
 	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "feat", "/f.txt", []byte("1234"), WritePathOptions{}); err != nil {
-		t.Fatalf("WriteFile(feat/f.txt) error = %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/m.txt", []byte("1234"), WritePathOptions{}); err != nil {
-		t.Fatalf("WriteFile(main/m.txt) error = %v", err)
-	}
+	env.mustWriteAndCommit(t, vol.ID, "feat", "/f.txt", []byte("1234"), WritePathOptions{}, CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "main", "/m.txt", []byte("1234"), WritePathOptions{}, CommitOptions{})
 
 	layersBefore = env.countLayers(t)
 	if _, err := env.store.Merge(ctx, vol.ID, "main", "feat", MergeOptions{}); !errors.Is(err, ErrQuotaExceeded) {
@@ -785,7 +844,7 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestOpenUpperCommitLogAndDiff(t *testing.T) {
+func TestUpperCommitLogAndDiff(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 
@@ -794,9 +853,9 @@ func TestOpenUpperCommitLogAndDiff(t *testing.T) {
 		t.Fatalf("CreateVolume() error = %v", err)
 	}
 
-	upper, err := env.store.OpenUpper(ctx, vol.ID, "main")
+	upper, err := env.store.Upper(ctx, vol.ID, "main")
 	if err != nil {
-		t.Fatalf("OpenUpper() error = %v", err)
+		t.Fatalf("Upper() error = %v", err)
 	}
 	dir, err := upper.Mkdir(ctx, layer.RootIno, "src", layer.CreateMeta{Mode: 0o755})
 	if err != nil {
@@ -843,7 +902,20 @@ func TestOpenUpperCommitLogAndDiff(t *testing.T) {
 		t.Fatalf("upper.ReadDir(/) = (%+v, %v)", entries, err)
 	}
 
-	c1, err := env.store.Commit(ctx, vol.ID, "main", upper, CommitOptions{Message: "add src", Author: "bob"})
+	if err := upper.Close(ctx); err != nil {
+		t.Fatalf("upper.Close() error = %v", err)
+	}
+
+	if got := env.mustReadFile(t, vol.ID, "main", "/src/main.go"); got != "package main\n" {
+		t.Fatalf("ReadFile(main uncommitted) = %q", got)
+	}
+	env.mustNotExist(t, vol.ID, string(c0.ID), "/src/main.go")
+	uncommittedDiff, err := env.store.Diff(ctx, vol.ID, string(c0.ID), "main", "/")
+	if err != nil || len(uncommittedDiff) != 3 {
+		t.Fatalf("Diff(c0..main uncommitted) = (%+v, %v), want 3 entries", uncommittedDiff, err)
+	}
+
+	c1, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "add src", Author: "bob"})
 	if err != nil {
 		t.Fatalf("Commit(c1) error = %v", err)
 	}
@@ -857,14 +929,8 @@ func TestOpenUpperCommitLogAndDiff(t *testing.T) {
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "feat", "main"); err != nil {
 		t.Fatalf("CreateBranch(feat) error = %v", err)
 	}
-	c2, err := env.store.WriteFile(ctx, vol.ID, "main", "/README.md", []byte("# hi\n"), WritePathOptions{Message: "readme"})
-	if err != nil {
-		t.Fatalf("WriteFile(c2) error = %v", err)
-	}
-	f1, err := env.store.WriteFile(ctx, vol.ID, "feat", "/src/util.go", []byte("package main\n"), WritePathOptions{Message: "util"})
-	if err != nil {
-		t.Fatalf("WriteFile(f1) error = %v", err)
-	}
+	c2 := env.mustWriteAndCommit(t, vol.ID, "main", "/README.md", []byte("# hi\n"), WritePathOptions{}, CommitOptions{Message: "readme"})
+	f1 := env.mustWriteAndCommit(t, vol.ID, "feat", "/src/util.go", []byte("package main\n"), WritePathOptions{}, CommitOptions{Message: "util"})
 	mRes, err := env.store.Merge(ctx, vol.ID, "main", "feat", MergeOptions{Message: "merge feat"})
 	if err != nil {
 		t.Fatalf("Merge() error = %v", err)
@@ -930,19 +996,10 @@ func TestMergeFullScenariosAndConflicts(t *testing.T) {
 		t.Fatalf("CreateVolume() error = %v", err)
 	}
 
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/shared.txt", []byte("base"), WritePathOptions{}); err != nil {
-		t.Fatalf("write /shared.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/keep-del.txt", []byte("old"), WritePathOptions{}); err != nil {
-		t.Fatalf("write /keep-del.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/same-edit.txt", []byte("v0"), WritePathOptions{}); err != nil {
-		t.Fatalf("write /same-edit.txt: %v", err)
-	}
-	baseHead, err := env.store.WriteFile(ctx, vol.ID, "main", "/dir/base.txt", []byte("b"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("write /dir/base.txt: %v", err)
-	}
+	env.mustWriteAndCommit(t, vol.ID, "main", "/shared.txt", []byte("base"), WritePathOptions{}, CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "main", "/keep-del.txt", []byte("old"), WritePathOptions{}, CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "main", "/same-edit.txt", []byte("v0"), WritePathOptions{}, CommitOptions{})
+	baseHead := env.mustWriteAndCommit(t, vol.ID, "main", "/dir/base.txt", []byte("b"), WritePathOptions{}, CommitOptions{})
 
 	if _, err := env.store.Merge(ctx, vol.ID, "main", "main", MergeOptions{Strategy: "bogus"}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("Merge(bogus strategy) = %v, want ErrInvalidInput", err)
@@ -956,26 +1013,47 @@ func TestMergeFullScenariosAndConflicts(t *testing.T) {
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "ff-branch", "main"); err != nil {
 		t.Fatalf("CreateBranch(ff-branch): %v", err)
 	}
-	ffCommit, err := env.store.WriteFile(ctx, vol.ID, "ff-branch", "/ff.txt", []byte("fast"), WritePathOptions{})
+	ffCommit := env.mustWriteAndCommit(t, vol.ID, "ff-branch", "/ff.txt", []byte("fast"), WritePathOptions{}, CommitOptions{})
+
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/uncommitted.txt", []byte("dirty"), WritePathOptions{}); err != nil {
+		t.Fatalf("WriteFile(main dirty): %v", err)
+	}
+	if _, err := env.store.Merge(ctx, vol.ID, "main", "ff-branch", MergeOptions{}); !errors.Is(err, ErrUpperDirty) {
+		t.Fatalf("Merge(dirty target) = %v, want ErrUpperDirty", err)
+	}
+	if _, err := env.store.MergeSubpath(ctx, vol.ID, "main", "ff-branch", "/ff.txt", MergeOptions{}); !errors.Is(err, ErrUpperDirty) {
+		t.Fatalf("MergeSubpath(dirty target) = %v, want ErrUpperDirty", err)
+	}
+	if _, err := env.store.DiscardUpper(ctx, vol.ID, "main"); err != nil {
+		t.Fatalf("DiscardUpper(main): %v", err)
+	}
+	env.waitReclaim()
+
+	mainBeforeFF, err := env.store.GetBranch(ctx, vol.ID, "main")
 	if err != nil {
-		t.Fatalf("WriteFile(ff.txt): %v", err)
+		t.Fatalf("GetBranch(main before FF): %v", err)
 	}
 	res, err = env.store.Merge(ctx, vol.ID, "main", "ff-branch", MergeOptions{})
 	if err != nil || !res.FastForward || res.AlreadyUpToDate || res.Commit.ID != ffCommit.ID {
 		t.Fatalf("Merge(FF) = (%+v, %v), want FastForward to %s", res, err, ffCommit.ID)
 	}
+	env.waitReclaim()
+	env.assertLayerMissing(t, mainBeforeFF.UpperLayerID)
 
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "noff-branch", "main"); err != nil {
 		t.Fatalf("CreateBranch(noff-branch): %v", err)
 	}
-	noffTip, err := env.store.WriteFile(ctx, vol.ID, "noff-branch", "/noff.txt", []byte("noff"), WritePathOptions{})
+	noffTip := env.mustWriteAndCommit(t, vol.ID, "noff-branch", "/noff.txt", []byte("noff"), WritePathOptions{}, CommitOptions{})
+	mainBefore3Way, err := env.store.GetBranch(ctx, vol.ID, "main")
 	if err != nil {
-		t.Fatalf("WriteFile(noff.txt): %v", err)
+		t.Fatalf("GetBranch(main before 3-way): %v", err)
 	}
 	res, err = env.store.Merge(ctx, vol.ID, "main", "noff-branch", MergeOptions{NoFastForward: true, Message: "no-ff"})
 	if err != nil || res.FastForward || res.AlreadyUpToDate {
 		t.Fatalf("Merge(NoFastForward) = (%+v, %v)", res, err)
 	}
+	env.waitReclaim()
+	env.assertLayerMissing(t, mainBefore3Way.UpperLayerID)
 	if !slices.Equal(res.Commit.ParentIDs, []CommitID{ffCommit.ID, noffTip.ID}) || res.Commit.MergedSubpath != "" {
 		t.Fatalf("NoFastForward commit parents/subpath = (%v, %q)", res.Commit.ParentIDs, res.Commit.MergedSubpath)
 	}
@@ -992,19 +1070,13 @@ func TestMergeFullScenariosAndConflicts(t *testing.T) {
 		t.Fatalf("CreateBranch(clean-feat): %v", err)
 	}
 
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/ours.txt", []byte("ours-only"), WritePathOptions{}); err != nil {
-		t.Fatalf("write /ours.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/same-edit.txt", []byte("v1"), WritePathOptions{}); err != nil {
-		t.Fatalf("write main /same-edit.txt: %v", err)
-	}
-	if _, err := env.store.DeletePath(ctx, vol.ID, "main", "/ff.txt", WritePathOptions{}); err != nil {
-		t.Fatalf("delete main /ff.txt: %v", err)
-	}
+	env.mustWriteAndCommit(t, vol.ID, "main", "/ours.txt", []byte("ours-only"), WritePathOptions{}, CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "main", "/same-edit.txt", []byte("v1"), WritePathOptions{}, CommitOptions{})
+	env.mustDeleteAndCommit(t, vol.ID, "main", "/ff.txt", CommitOptions{})
 
-	uFeat, err := env.store.OpenUpper(ctx, vol.ID, "clean-feat")
+	uFeat, err := env.store.Upper(ctx, vol.ID, "clean-feat")
 	if err != nil {
-		t.Fatalf("OpenUpper(clean-feat): %v", err)
+		t.Fatalf("Upper(clean-feat): %v", err)
 	}
 	sameAttr, err := uFeat.ResolvePath(ctx, "/same-edit.txt", false)
 	if err != nil {
@@ -1039,7 +1111,10 @@ func TestMergeFullScenariosAndConflicts(t *testing.T) {
 	if _, err := uFeat.Symlink(ctx, thDir.Ino, "link", "/ours.txt", layer.CreateMeta{Mode: 0o777}); err != nil {
 		t.Fatalf("Symlink(link): %v", err)
 	}
-	if _, err := env.store.Commit(ctx, vol.ID, "clean-feat", uFeat, CommitOptions{Message: "clean feat"}); err != nil {
+	if err := uFeat.Close(ctx); err != nil {
+		t.Fatalf("uFeat.Close: %v", err)
+	}
+	if _, err := env.store.Commit(ctx, vol.ID, "clean-feat", CommitOptions{Message: "clean feat"}); err != nil {
 		t.Fatalf("Commit(clean-feat): %v", err)
 	}
 
@@ -1091,37 +1166,17 @@ func TestMergeFullScenariosAndConflicts(t *testing.T) {
 		t.Fatalf("CreateBranch(conflict-theirs): %v", err)
 	}
 
-	if _, err := env.store.WriteFile(ctx, vol.ID, "conflict-ours", "/shared.txt", []byte("ours-mod"), WritePathOptions{}); err != nil {
-		t.Fatalf("ours /shared.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "conflict-ours", "/both-added.txt", []byte("ours-add"), WritePathOptions{}); err != nil {
-		t.Fatalf("ours /both-added.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "conflict-ours", "/dir/base.txt", []byte("ours-keep"), WritePathOptions{}); err != nil {
-		t.Fatalf("ours /dir/base.txt: %v", err)
-	}
-	if _, err := env.store.DeletePath(ctx, vol.ID, "conflict-ours", "/ours.txt", WritePathOptions{}); err != nil {
-		t.Fatalf("ours delete /ours.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "conflict-ours", "/type-node", []byte("ours-file"), WritePathOptions{}); err != nil {
-		t.Fatalf("ours /type-node: %v", err)
-	}
+	env.mustWriteAndCommit(t, vol.ID, "conflict-ours", "/shared.txt", []byte("ours-mod"), WritePathOptions{}, CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "conflict-ours", "/both-added.txt", []byte("ours-add"), WritePathOptions{}, CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "conflict-ours", "/dir/base.txt", []byte("ours-keep"), WritePathOptions{}, CommitOptions{})
+	env.mustDeleteAndCommit(t, vol.ID, "conflict-ours", "/ours.txt", CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "conflict-ours", "/type-node", []byte("ours-file"), WritePathOptions{}, CommitOptions{})
 
-	if _, err := env.store.WriteFile(ctx, vol.ID, "conflict-theirs", "/shared.txt", []byte("theirs-mod"), WritePathOptions{}); err != nil {
-		t.Fatalf("theirs /shared.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "conflict-theirs", "/both-added.txt", []byte("theirs-add"), WritePathOptions{}); err != nil {
-		t.Fatalf("theirs /both-added.txt: %v", err)
-	}
-	if _, err := env.store.DeletePath(ctx, vol.ID, "conflict-theirs", "/dir/base.txt", WritePathOptions{}); err != nil {
-		t.Fatalf("theirs delete /dir/base.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "conflict-theirs", "/ours.txt", []byte("theirs-mod"), WritePathOptions{}); err != nil {
-		t.Fatalf("theirs /ours.txt: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "conflict-theirs", "/type-node/child.txt", []byte("theirs-child"), WritePathOptions{}); err != nil {
-		t.Fatalf("theirs /type-node/child.txt: %v", err)
-	}
+	env.mustWriteAndCommit(t, vol.ID, "conflict-theirs", "/shared.txt", []byte("theirs-mod"), WritePathOptions{}, CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "conflict-theirs", "/both-added.txt", []byte("theirs-add"), WritePathOptions{}, CommitOptions{})
+	env.mustDeleteAndCommit(t, vol.ID, "conflict-theirs", "/dir/base.txt", CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "conflict-theirs", "/ours.txt", []byte("theirs-mod"), WritePathOptions{}, CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "conflict-theirs", "/type-node/child.txt", []byte("theirs-child"), WritePathOptions{}, CommitOptions{})
 
 	layersBefore := env.countLayers(t)
 	_, err = env.store.Merge(ctx, vol.ID, "conflict-ours", "conflict-theirs", MergeOptions{Strategy: ConflictFail})
@@ -1189,24 +1244,16 @@ func TestMergeFullScenariosAndConflicts(t *testing.T) {
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "anc-base", "main"); err != nil {
 		t.Fatalf("CreateBranch(anc-base): %v", err)
 	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "anc-base", "/anc/init.txt", []byte("i"), WritePathOptions{}); err != nil {
-		t.Fatalf("write /anc/init.txt: %v", err)
-	}
+	env.mustWriteAndCommit(t, vol.ID, "anc-base", "/anc/init.txt", []byte("i"), WritePathOptions{}, CommitOptions{})
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "anc-ours", "anc-base"); err != nil {
 		t.Fatalf("CreateBranch(anc-ours): %v", err)
 	}
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "anc-theirs", "anc-base"); err != nil {
 		t.Fatalf("CreateBranch(anc-theirs): %v", err)
 	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "anc-ours", "/anc/new.txt", []byte("n"), WritePathOptions{}); err != nil {
-		t.Fatalf("write anc-ours /anc/new.txt: %v", err)
-	}
-	if _, err := env.store.DeletePath(ctx, vol.ID, "anc-theirs", "/anc", WritePathOptions{}); err != nil {
-		t.Fatalf("delete anc-theirs /anc: %v", err)
-	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "anc-theirs", "/anc", []byte("file-now"), WritePathOptions{}); err != nil {
-		t.Fatalf("write anc-theirs /anc: %v", err)
-	}
+	env.mustWriteAndCommit(t, vol.ID, "anc-ours", "/anc/new.txt", []byte("n"), WritePathOptions{}, CommitOptions{})
+	env.mustDeleteAndCommit(t, vol.ID, "anc-theirs", "/anc", CommitOptions{})
+	env.mustWriteAndCommit(t, vol.ID, "anc-theirs", "/anc", []byte("file-now"), WritePathOptions{}, CommitOptions{})
 	_, err = env.store.Merge(ctx, vol.ID, "anc-ours", "anc-theirs", MergeOptions{Strategy: ConflictFail})
 	var ancCE *ConflictError
 	if !errors.As(err, &ancCE) || len(ancCE.Conflicts) != 1 || ancCE.Conflicts[0] != (Conflict{Path: "/anc", Reason: ConflictTypeMismatch}) {
@@ -1239,13 +1286,8 @@ func TestMergeSubpathAndPathAwareLCA(t *testing.T) {
 		if _, err := env.store.CreateBranch(ctx, vol.ID, "feature", "main"); err != nil {
 			t.Fatalf("CreateBranch(feature): %v", err)
 		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/sub/a.txt", []byte("v1"), WritePathOptions{}); err != nil {
-			t.Fatalf("write /sub/a.txt: %v", err)
-		}
-		f1, err := env.store.WriteFile(ctx, vol.ID, "feature", "/other/b.txt", []byte("hello"), WritePathOptions{})
-		if err != nil {
-			t.Fatalf("write /other/b.txt: %v", err)
-		}
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/sub/a.txt", []byte("v1"), WritePathOptions{}, CommitOptions{})
+		f1 := env.mustWriteAndCommit(t, vol.ID, "feature", "/other/b.txt", []byte("hello"), WritePathOptions{}, CommitOptions{})
 
 		m1Res, err := env.store.MergeSubpath(ctx, vol.ID, "main", "feature", "/sub", MergeOptions{Message: "merge /sub"})
 		if err != nil {
@@ -1271,10 +1313,7 @@ func TestMergeSubpathAndPathAwareLCA(t *testing.T) {
 			t.Fatalf("repeat MergeSubpath(/sub) = (%+v, %v), want AlreadyUpToDate", again, err)
 		}
 
-		f2, err := env.store.WriteFile(ctx, vol.ID, "feature", "/sub/a.txt", []byte("v2"), WritePathOptions{Message: "f2"})
-		if err != nil {
-			t.Fatalf("write F2 /sub/a.txt: %v", err)
-		}
+		f2 := env.mustWriteAndCommit(t, vol.ID, "feature", "/sub/a.txt", []byte("v2"), WritePathOptions{}, CommitOptions{Message: "f2"})
 
 		m2Res, err := env.store.Merge(ctx, vol.ID, "main", "feature", MergeOptions{Message: "full merge"})
 		if err != nil {
@@ -1306,12 +1345,8 @@ func TestMergeSubpathAndPathAwareLCA(t *testing.T) {
 		if _, err := env.store.CreateBranch(ctx, vol.ID, "feature", "main"); err != nil {
 			t.Fatalf("CreateBranch(feature): %v", err)
 		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/sub/x.txt", []byte("temp"), WritePathOptions{}); err != nil {
-			t.Fatalf("write /sub/x.txt: %v", err)
-		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/other/keep.txt", []byte("ok"), WritePathOptions{}); err != nil {
-			t.Fatalf("write /other/keep.txt: %v", err)
-		}
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/sub/x.txt", []byte("temp"), WritePathOptions{}, CommitOptions{})
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/other/keep.txt", []byte("ok"), WritePathOptions{}, CommitOptions{})
 		if _, err := env.store.MergeSubpath(ctx, vol.ID, "main", "feature", "/sub", MergeOptions{}); err != nil {
 			t.Fatalf("MergeSubpath(/sub): %v", err)
 		}
@@ -1319,9 +1354,7 @@ func TestMergeSubpathAndPathAwareLCA(t *testing.T) {
 			t.Fatalf("main /sub/x.txt = %q, want temp", got)
 		}
 
-		if _, err := env.store.DeletePath(ctx, vol.ID, "feature", "/sub/x.txt", WritePathOptions{}); err != nil {
-			t.Fatalf("DeletePath(/sub/x.txt): %v", err)
-		}
+		env.mustDeleteAndCommit(t, vol.ID, "feature", "/sub/x.txt", CommitOptions{})
 
 		if _, err := env.store.Merge(ctx, vol.ID, "main", "feature", MergeOptions{}); err != nil {
 			t.Fatalf("Merge(main, feature) after subpath delete error = %v", err)
@@ -1340,12 +1373,8 @@ func TestMergeSubpathAndPathAwareLCA(t *testing.T) {
 		if _, err := env.store.CreateBranch(ctx, vol.ID, "feature", "main"); err != nil {
 			t.Fatalf("CreateBranch(feature): %v", err)
 		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/sub/a.txt", []byte("a1"), WritePathOptions{}); err != nil {
-			t.Fatalf("write /sub/a.txt: %v", err)
-		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/other/b.txt", []byte("b1"), WritePathOptions{}); err != nil {
-			t.Fatalf("write /other/b.txt: %v", err)
-		}
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/sub/a.txt", []byte("a1"), WritePathOptions{}, CommitOptions{})
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/other/b.txt", []byte("b1"), WritePathOptions{}, CommitOptions{})
 
 		m1, err := env.store.MergeSubpath(ctx, vol.ID, "main", "feature", "/sub", MergeOptions{})
 		if err != nil || m1.Commit.MergedSubpath != "/sub" {
@@ -1367,12 +1396,8 @@ func TestMergeSubpathAndPathAwareLCA(t *testing.T) {
 			t.Fatalf("/other/b.txt = %q", got)
 		}
 
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/sub/a.txt", []byte("a2"), WritePathOptions{}); err != nil {
-			t.Fatalf("write /sub/a.txt=a2: %v", err)
-		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/other/b.txt", []byte("b2"), WritePathOptions{}); err != nil {
-			t.Fatalf("write /other/b.txt=b2: %v", err)
-		}
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/sub/a.txt", []byte("a2"), WritePathOptions{}, CommitOptions{})
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/other/b.txt", []byte("b2"), WritePathOptions{}, CommitOptions{})
 		if _, err := env.store.Merge(ctx, vol.ID, "main", "feature", MergeOptions{}); err != nil {
 			t.Fatalf("full Merge after sequential MergeSubpath error = %v", err)
 		}
@@ -1392,12 +1417,8 @@ func TestMergeSubpathAndPathAwareLCA(t *testing.T) {
 		if _, err := env.store.CreateBranch(ctx, vol.ID, "feature", "main"); err != nil {
 			t.Fatalf("CreateBranch(feature): %v", err)
 		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/a/b/c.txt", []byte("ours"), WritePathOptions{}); err != nil {
-			t.Fatalf("write main /a/b/c.txt: %v", err)
-		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/a", []byte("theirs-file"), WritePathOptions{}); err != nil {
-			t.Fatalf("write feature /a: %v", err)
-		}
+		env.mustWriteAndCommit(t, vol.ID, "main", "/a/b/c.txt", []byte("ours"), WritePathOptions{}, CommitOptions{})
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/a", []byte("theirs-file"), WritePathOptions{}, CommitOptions{})
 
 		res, err := env.store.MergeSubpath(ctx, vol.ID, "main", "feature", "/a/b", MergeOptions{Strategy: ConflictFail})
 		if err != nil {
@@ -1416,21 +1437,13 @@ func TestMergeSubpathAndPathAwareLCA(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateVolume(): %v", err)
 		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/sub/a.txt", []byte("base"), WritePathOptions{}); err != nil {
-			t.Fatalf("write base /sub/a.txt: %v", err)
-		}
+		env.mustWriteAndCommit(t, vol.ID, "main", "/sub/a.txt", []byte("base"), WritePathOptions{}, CommitOptions{})
 		if _, err := env.store.CreateBranch(ctx, vol.ID, "feature", "main"); err != nil {
 			t.Fatalf("CreateBranch(feature): %v", err)
 		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/sub/a.txt", []byte("ours"), WritePathOptions{}); err != nil {
-			t.Fatalf("write main /sub/a.txt: %v", err)
-		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/sub/a.txt", []byte("theirs"), WritePathOptions{}); err != nil {
-			t.Fatalf("write feature /sub/a.txt: %v", err)
-		}
-		if _, err := env.store.WriteFile(ctx, vol.ID, "feature", "/other/b.txt", []byte("other"), WritePathOptions{}); err != nil {
-			t.Fatalf("write feature /other/b.txt: %v", err)
-		}
+		env.mustWriteAndCommit(t, vol.ID, "main", "/sub/a.txt", []byte("ours"), WritePathOptions{}, CommitOptions{})
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/sub/a.txt", []byte("theirs"), WritePathOptions{}, CommitOptions{})
+		env.mustWriteAndCommit(t, vol.ID, "feature", "/other/b.txt", []byte("other"), WritePathOptions{}, CommitOptions{})
 
 		m1Res, err := env.store.MergeSubpath(ctx, vol.ID, "main", "feature", "/sub", MergeOptions{Strategy: ConflictOurs})
 		if err != nil {
@@ -1459,36 +1472,40 @@ func TestPathDirectAPIs(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 
-	vol, _, err := env.store.CreateVolume(ctx, CreateVolumeOptions{Name: "path-ops"})
+	vol, c0, err := env.store.CreateVolume(ctx, CreateVolumeOptions{Name: "path-ops"})
 	if err != nil {
 		t.Fatalf("CreateVolume(): %v", err)
 	}
 
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/", []byte("x"), WritePathOptions{}); !errors.Is(err, ErrInvalidInput) {
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/", []byte("x"), WritePathOptions{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("WriteFile(/) = %v, want ErrInvalidInput", err)
 	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/a.txt", []byte("x"), WritePathOptions{Mode: 0o10000}); !errors.Is(err, ErrInvalidInput) {
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/a.txt", []byte("x"), WritePathOptions{Mode: 0o10000}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("WriteFile(mode>07777) = %v, want ErrInvalidInput", err)
 	}
 
-	c1, err := env.store.WriteFile(ctx, vol.ID, "main", "/a/b/empty.txt", nil, WritePathOptions{Message: "empty"})
-	if err != nil {
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/a/b/empty.txt", nil, WritePathOptions{}); err != nil {
 		t.Fatalf("WriteFile(empty) error = %v", err)
 	}
-	if c1.Usage != (Usage{Bytes: 0, Files: 3}) {
-		t.Fatalf("c1.Usage = %+v, want {Bytes:0 Files:3}", c1.Usage)
+	br, err := env.store.GetBranch(ctx, vol.ID, "main")
+	if err != nil || br.CommitID != c0.ID || !br.UpperDirty || br.UpperUsage != (Usage{Bytes: 0, Files: 3}) {
+		t.Fatalf("branch after uncommitted WriteFile = (%+v, %v), want CommitID=%s UpperDirty=true UpperUsage={0 3}", br, err, c0.ID)
 	}
 	attr, err := env.store.StatPath(ctx, vol.ID, "main", "/a/b/empty.txt")
 	if err != nil || attr.Mode != 0o644 || attr.Size != 0 {
 		t.Fatalf("StatPath(empty.txt) = (%+v, %v)", attr, err)
 	}
+	env.mustNotExist(t, vol.ID, string(c0.ID), "/a/b/empty.txt")
 	if got := env.mustReadFile(t, vol.ID, "main", "/a/b/empty.txt"); got != "" {
 		t.Fatalf("ReadFile(empty.txt) = %q, want empty", got)
 	}
 
-	c2, err := env.store.WriteFile(ctx, vol.ID, "main", "/a/b/empty.txt", []byte("hello world"), WritePathOptions{Mode: 0o600})
-	if err != nil {
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/a/b/empty.txt", []byte("hello world"), WritePathOptions{Mode: 0o600}); err != nil {
 		t.Fatalf("WriteFile(overwrite) error = %v", err)
+	}
+	c2, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "overwrite"})
+	if err != nil {
+		t.Fatalf("Commit(c2) error = %v", err)
 	}
 	if c2.Usage != (Usage{Bytes: 11, Files: 3}) {
 		t.Fatalf("c2.Usage = %+v, want {Bytes:11 Files:3}", c2.Usage)
@@ -1515,30 +1532,40 @@ func TestPathDirectAPIs(t *testing.T) {
 		t.Fatalf("ReadFile(missing) = %v, want ErrNotFound", err)
 	}
 
-	if _, err := env.store.DeletePath(ctx, vol.ID, "main", "/", WritePathOptions{}); !errors.Is(err, ErrInvalidInput) {
+	if err := env.store.DeletePath(ctx, vol.ID, "main", "/"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("DeletePath(/) = %v, want ErrInvalidInput", err)
 	}
-	if _, err := env.store.WriteFile(ctx, vol.ID, "main", "/a/other.txt", []byte("1234"), WritePathOptions{}); err != nil {
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/a/other.txt", []byte("1234"), WritePathOptions{}); err != nil {
 		t.Fatalf("WriteFile(/a/other.txt): %v", err)
 	}
-	cDelFile, err := env.store.DeletePath(ctx, vol.ID, "main", "/a/other.txt", WritePathOptions{Message: "del file"})
-	if err != nil {
+	if err := env.store.DeletePath(ctx, vol.ID, "main", "/a/other.txt"); err != nil {
 		t.Fatalf("DeletePath(/a/other.txt) error = %v", err)
+	}
+	cDelFile, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "del file"})
+	if err != nil {
+		t.Fatalf("Commit(del file) error = %v", err)
 	}
 	if cDelFile.Usage != (Usage{Bytes: 11, Files: 3}) {
 		t.Fatalf("cDelFile.Usage = %+v, want {Bytes:11 Files:3}", cDelFile.Usage)
 	}
 	env.mustNotExist(t, vol.ID, "main", "/a/other.txt")
 
-	cDelDir, err := env.store.DeletePath(ctx, vol.ID, "main", "/a", WritePathOptions{Message: "del dir"})
-	if err != nil {
+	if err := env.store.DeletePath(ctx, vol.ID, "main", "/a"); err != nil {
 		t.Fatalf("DeletePath(/a) error = %v", err)
+	}
+	env.mustNotExist(t, vol.ID, "main", "/a")
+	if got := env.mustReadFile(t, vol.ID, string(cDelFile.ID), "/a/b/empty.txt"); got != "hello world" {
+		t.Fatalf("ReadFile(cDelFile, /a/b/empty.txt) = %q, want hello world", got)
+	}
+	cDelDir, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "del dir"})
+	if err != nil {
+		t.Fatalf("Commit(del dir) error = %v", err)
 	}
 	if cDelDir.Usage != (Usage{Bytes: 0, Files: 0}) {
 		t.Fatalf("cDelDir.Usage = %+v, want {Bytes:0 Files:0}", cDelDir.Usage)
 	}
 	env.mustNotExist(t, vol.ID, "main", "/a")
-	if _, err := env.store.DeletePath(ctx, vol.ID, "main", "/a", WritePathOptions{}); !errors.Is(err, ErrNotFound) {
+	if err := env.store.DeletePath(ctx, vol.ID, "main", "/a"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("DeletePath(missing) = %v, want ErrNotFound", err)
 	}
 }
@@ -1579,9 +1606,16 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateVolume(): %v", err)
 	}
-	c1, err := volStore.WriteFile(ctx, vol.ID, "main", "/x.txt", []byte("data"), WritePathOptions{})
-	if err != nil {
+	if err := volStore.WriteFile(ctx, vol.ID, "main", "/x.txt", []byte("data"), WritePathOptions{}); err != nil {
 		t.Fatalf("WriteFile(): %v", err)
+	}
+	c1, err := volStore.Commit(ctx, vol.ID, "main", CommitOptions{})
+	if err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+	mainBr, err := volStore.GetBranch(ctx, vol.ID, "main")
+	if err != nil {
+		t.Fatalf("GetBranch(main): %v", err)
 	}
 	if err := volStore.DeleteVolume(ctx, vol.ID); err != nil {
 		t.Fatalf("DeleteVolume(): %v", err)
@@ -1625,7 +1659,7 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	for _, lid := range []layer.LayerID{c0.LayerID, c1.LayerID} {
+	for _, lid := range []layer.LayerID{c0.LayerID, c1.LayerID, mainBr.UpperLayerID} {
 		if _, err := layerStore.StatLayer(ctx, lid); !errors.Is(err, layer.ErrNotFound) {
 			t.Fatalf("StatLayer(%s) after durable reclaim = %v, want layer.ErrNotFound", lid, err)
 		}

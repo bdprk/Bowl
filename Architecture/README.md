@@ -34,10 +34,10 @@ flowchart TD
     control --> egress
 
     sandbox --> volume
-    sandbox --> layercache
     sandbox --> egress
 
     volume --> layer
+    volume --> layercache
     volume --> task
 
     layercache --> layer
@@ -56,8 +56,8 @@ flowchart TD
 | `layer` | `object-store` | Pure CoW POSIX snapshots, O(1) clone, persistent upper, batch writes, tree/delta export, pack & seal, diff, refcounted reclaim |
 | `oci` | `layer` | Multi-arch OCI image pull, ChainID layer materialization, digest verification, tag catalog & GC |
 | `layercache` | `layer`, `object-store`, `task` | Automatic incremental zstd raw metadata & pre-synthesized ext4 metadata caching with independent object refcounting |
-| `volume` | `layer`, `task` | Logical volumes (`data`/`rootfs`), commit DAG & async ready state machine, branches, tags, mount leases, real-time quotas, diff, merge & durable reclaim |
-| `sandbox` | `volume`, `layercache`, `egress` | Stateless isolated sandbox runtime (`ext4blk`, `vhost-user-blk`, `vmm`, `agentproto`), exec, zero-blocking hot-commit & fork |
+| `volume` | `layer`, `layercache`, `task` | Logical volumes (`data`/`rootfs`), commit DAG & async ready state machine, branches with persistent `base + upper`, tags, mount leases, `ext4blk` CoW block mounts & host `.delta` persistence, real-time quotas, diff, merge & durable reclaim |
+| `sandbox` | `volume`, `egress` | Stateless isolated sandbox runtime (`vhost-user-blk`, `vmm`, `agentproto`), exec, zero-blocking hot-commit & fork |
 | `control` | `volume`, `oci`, `sandbox`, `layer`, `layercache`, `task`, `egress` | Sessions/leases, sandbox orchestration, coordinated GC & API |
 | `mount` | `control` | Per-mount POSIX sync filesystem process |
 | `bowl-cli` | `control`, `mount` | Host CLI entrypoint |

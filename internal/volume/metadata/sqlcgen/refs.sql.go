@@ -46,7 +46,9 @@ func (q *Queries) DeleteTag(ctx context.Context, arg DeleteTagParams) (int64, er
 }
 
 const getBranch = `-- name: GetBranch :one
-SELECT volume_id, name, commit_id, created_at_ns, updated_at_ns
+SELECT
+    volume_id, name, commit_id, created_at_ns, updated_at_ns,
+    upper_layer_id, upper_bytes, upper_files, upper_dirty
 FROM volume.branches
 WHERE volume_id = $1 AND name = $2
 `
@@ -65,12 +67,18 @@ func (q *Queries) GetBranch(ctx context.Context, arg GetBranchParams) (VolumeBra
 		&i.CommitID,
 		&i.CreatedAtNs,
 		&i.UpdatedAtNs,
+		&i.UpperLayerID,
+		&i.UpperBytes,
+		&i.UpperFiles,
+		&i.UpperDirty,
 	)
 	return i, err
 }
 
 const getBranchForUpdate = `-- name: GetBranchForUpdate :one
-SELECT volume_id, name, commit_id, created_at_ns, updated_at_ns
+SELECT
+    volume_id, name, commit_id, created_at_ns, updated_at_ns,
+    upper_layer_id, upper_bytes, upper_files, upper_dirty
 FROM volume.branches
 WHERE volume_id = $1 AND name = $2
 FOR UPDATE
@@ -90,6 +98,10 @@ func (q *Queries) GetBranchForUpdate(ctx context.Context, arg GetBranchForUpdate
 		&i.CommitID,
 		&i.CreatedAtNs,
 		&i.UpdatedAtNs,
+		&i.UpperLayerID,
+		&i.UpperBytes,
+		&i.UpperFiles,
+		&i.UpperDirty,
 	)
 	return i, err
 }
@@ -120,19 +132,27 @@ func (q *Queries) GetTag(ctx context.Context, arg GetTagParams) (VolumeTag, erro
 
 const insertBranch = `-- name: InsertBranch :one
 INSERT INTO volume.branches (
-    volume_id, name, commit_id, created_at_ns, updated_at_ns
+    volume_id, name, commit_id, created_at_ns, updated_at_ns,
+    upper_layer_id, upper_bytes, upper_files, upper_dirty
 ) VALUES (
-    $1, $2, $3, $4, $5
+    $1, $2, $3, $4, $5,
+    $6, $7, $8, $9
 )
-RETURNING volume_id, name, commit_id, created_at_ns, updated_at_ns
+RETURNING
+    volume_id, name, commit_id, created_at_ns, updated_at_ns,
+    upper_layer_id, upper_bytes, upper_files, upper_dirty
 `
 
 type InsertBranchParams struct {
-	VolumeID    string
-	Name        string
-	CommitID    string
-	CreatedAtNs int64
-	UpdatedAtNs int64
+	VolumeID     string
+	Name         string
+	CommitID     string
+	CreatedAtNs  int64
+	UpdatedAtNs  int64
+	UpperLayerID string
+	UpperBytes   int64
+	UpperFiles   int64
+	UpperDirty   bool
 }
 
 func (q *Queries) InsertBranch(ctx context.Context, arg InsertBranchParams) (VolumeBranch, error) {
@@ -142,6 +162,10 @@ func (q *Queries) InsertBranch(ctx context.Context, arg InsertBranchParams) (Vol
 		arg.CommitID,
 		arg.CreatedAtNs,
 		arg.UpdatedAtNs,
+		arg.UpperLayerID,
+		arg.UpperBytes,
+		arg.UpperFiles,
+		arg.UpperDirty,
 	)
 	var i VolumeBranch
 	err := row.Scan(
@@ -150,6 +174,10 @@ func (q *Queries) InsertBranch(ctx context.Context, arg InsertBranchParams) (Vol
 		&i.CommitID,
 		&i.CreatedAtNs,
 		&i.UpdatedAtNs,
+		&i.UpperLayerID,
+		&i.UpperBytes,
+		&i.UpperFiles,
+		&i.UpperDirty,
 	)
 	return i, err
 }
@@ -191,7 +219,9 @@ func (q *Queries) InsertTag(ctx context.Context, arg InsertTagParams) (VolumeTag
 }
 
 const listBranches = `-- name: ListBranches :many
-SELECT volume_id, name, commit_id, created_at_ns, updated_at_ns
+SELECT
+    volume_id, name, commit_id, created_at_ns, updated_at_ns,
+    upper_layer_id, upper_bytes, upper_files, upper_dirty
 FROM volume.branches
 WHERE volume_id = $1
 ORDER BY name ASC
@@ -212,6 +242,10 @@ func (q *Queries) ListBranches(ctx context.Context, volumeID string) ([]VolumeBr
 			&i.CommitID,
 			&i.CreatedAtNs,
 			&i.UpdatedAtNs,
+			&i.UpperLayerID,
+			&i.UpperBytes,
+			&i.UpperFiles,
+			&i.UpperDirty,
 		); err != nil {
 			return nil, err
 		}
@@ -256,25 +290,58 @@ func (q *Queries) ListTags(ctx context.Context, volumeID string) ([]VolumeTag, e
 	return items, nil
 }
 
-const updateBranchHead = `-- name: UpdateBranchHead :one
+const markBranchUpperDirty = `-- name: MarkBranchUpperDirty :execrows
 UPDATE volume.branches
-SET commit_id = $3, updated_at_ns = $4
+SET upper_dirty = TRUE,
+    updated_at_ns = $3
 WHERE volume_id = $1 AND name = $2
-RETURNING volume_id, name, commit_id, created_at_ns, updated_at_ns
 `
 
-type UpdateBranchHeadParams struct {
+type MarkBranchUpperDirtyParams struct {
 	VolumeID    string
 	Name        string
-	CommitID    string
 	UpdatedAtNs int64
 }
 
-func (q *Queries) UpdateBranchHead(ctx context.Context, arg UpdateBranchHeadParams) (VolumeBranch, error) {
-	row := q.db.QueryRow(ctx, updateBranchHead,
+func (q *Queries) MarkBranchUpperDirty(ctx context.Context, arg MarkBranchUpperDirtyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markBranchUpperDirty, arg.VolumeID, arg.Name, arg.UpdatedAtNs)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const swapBranchUpper = `-- name: SwapBranchUpper :one
+UPDATE volume.branches
+SET upper_layer_id = $3,
+    upper_bytes = $4,
+    upper_files = $5,
+    upper_dirty = $6,
+    updated_at_ns = $7
+WHERE volume_id = $1 AND name = $2
+RETURNING
+    volume_id, name, commit_id, created_at_ns, updated_at_ns,
+    upper_layer_id, upper_bytes, upper_files, upper_dirty
+`
+
+type SwapBranchUpperParams struct {
+	VolumeID     string
+	Name         string
+	UpperLayerID string
+	UpperBytes   int64
+	UpperFiles   int64
+	UpperDirty   bool
+	UpdatedAtNs  int64
+}
+
+func (q *Queries) SwapBranchUpper(ctx context.Context, arg SwapBranchUpperParams) (VolumeBranch, error) {
+	row := q.db.QueryRow(ctx, swapBranchUpper,
 		arg.VolumeID,
 		arg.Name,
-		arg.CommitID,
+		arg.UpperLayerID,
+		arg.UpperBytes,
+		arg.UpperFiles,
+		arg.UpperDirty,
 		arg.UpdatedAtNs,
 	)
 	var i VolumeBranch
@@ -284,6 +351,96 @@ func (q *Queries) UpdateBranchHead(ctx context.Context, arg UpdateBranchHeadPara
 		&i.CommitID,
 		&i.CreatedAtNs,
 		&i.UpdatedAtNs,
+		&i.UpperLayerID,
+		&i.UpperBytes,
+		&i.UpperFiles,
+		&i.UpperDirty,
 	)
 	return i, err
+}
+
+const updateBranchHead = `-- name: UpdateBranchHead :one
+UPDATE volume.branches
+SET commit_id = $3,
+    upper_layer_id = $4,
+    upper_bytes = $5,
+    upper_files = $6,
+    upper_dirty = $7,
+    updated_at_ns = $8
+WHERE volume_id = $1 AND name = $2
+RETURNING
+    volume_id, name, commit_id, created_at_ns, updated_at_ns,
+    upper_layer_id, upper_bytes, upper_files, upper_dirty
+`
+
+type UpdateBranchHeadParams struct {
+	VolumeID     string
+	Name         string
+	CommitID     string
+	UpperLayerID string
+	UpperBytes   int64
+	UpperFiles   int64
+	UpperDirty   bool
+	UpdatedAtNs  int64
+}
+
+func (q *Queries) UpdateBranchHead(ctx context.Context, arg UpdateBranchHeadParams) (VolumeBranch, error) {
+	row := q.db.QueryRow(ctx, updateBranchHead,
+		arg.VolumeID,
+		arg.Name,
+		arg.CommitID,
+		arg.UpperLayerID,
+		arg.UpperBytes,
+		arg.UpperFiles,
+		arg.UpperDirty,
+		arg.UpdatedAtNs,
+	)
+	var i VolumeBranch
+	err := row.Scan(
+		&i.VolumeID,
+		&i.Name,
+		&i.CommitID,
+		&i.CreatedAtNs,
+		&i.UpdatedAtNs,
+		&i.UpperLayerID,
+		&i.UpperBytes,
+		&i.UpperFiles,
+		&i.UpperDirty,
+	)
+	return i, err
+}
+
+const updateBranchUpperUsage = `-- name: UpdateBranchUpperUsage :execrows
+UPDATE volume.branches
+SET upper_bytes = $4,
+    upper_files = $5,
+    upper_dirty = $6,
+    updated_at_ns = $7
+WHERE volume_id = $1 AND name = $2 AND upper_layer_id = $3
+`
+
+type UpdateBranchUpperUsageParams struct {
+	VolumeID     string
+	Name         string
+	UpperLayerID string
+	UpperBytes   int64
+	UpperFiles   int64
+	UpperDirty   bool
+	UpdatedAtNs  int64
+}
+
+func (q *Queries) UpdateBranchUpperUsage(ctx context.Context, arg UpdateBranchUpperUsageParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateBranchUpperUsage,
+		arg.VolumeID,
+		arg.Name,
+		arg.UpperLayerID,
+		arg.UpperBytes,
+		arg.UpperFiles,
+		arg.UpperDirty,
+		arg.UpdatedAtNs,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

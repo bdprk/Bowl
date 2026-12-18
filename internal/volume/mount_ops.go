@@ -66,6 +66,7 @@ func (s *pgStore) AcquireMount(ctx context.Context, opts AcquireMountOptions) (M
 
 	var (
 		mountRow  sqlcgen.VolumeMount
+		branchRow sqlcgen.VolumeBranch
 		commitRow sqlcgen.VolumeCommit
 	)
 	err = s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
@@ -76,7 +77,8 @@ func (s *pgStore) AcquireMount(ctx context.Context, opts AcquireMountOptions) (M
 			}
 			return err
 		}
-		branchRow, err := q.GetBranchForUpdate(ctx, sqlcgen.GetBranchForUpdateParams{
+		var err error
+		branchRow, err = q.GetBranchForUpdate(ctx, sqlcgen.GetBranchForUpdateParams{
 			VolumeID: string(opts.VolumeID),
 			Name:     opts.Branch,
 		})
@@ -135,7 +137,13 @@ func (s *pgStore) AcquireMount(ctx context.Context, opts AcquireMountOptions) (M
 	if err != nil {
 		return Mount{}, err
 	}
-	return mountRowToMount(mountRow, CommitID(commitRow.ID), layer.LayerID(commitRow.LayerID)), nil
+	return mountRowToMount(
+		mountRow,
+		CommitID(commitRow.ID),
+		layer.LayerID(commitRow.LayerID),
+		layer.LayerID(branchRow.UpperLayerID),
+		branchRow.UpperDirty,
+	), nil
 }
 
 func (s *pgStore) HeartbeatMount(ctx context.Context, id MountID, ttl time.Duration) (Mount, error) {
@@ -154,6 +162,7 @@ func (s *pgStore) HeartbeatMount(ctx context.Context, id MountID, ttl time.Durat
 
 	var (
 		mountRow  sqlcgen.VolumeMount
+		branchRow sqlcgen.VolumeBranch
 		commitRow sqlcgen.VolumeCommit
 	)
 	err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
@@ -170,7 +179,7 @@ func (s *pgStore) HeartbeatMount(ctx context.Context, id MountID, ttl time.Durat
 			}
 			return err
 		}
-		branchRow, err := q.GetBranch(ctx, sqlcgen.GetBranchParams{
+		branchRow, err = q.GetBranch(ctx, sqlcgen.GetBranchParams{
 			VolumeID: mountRow.VolumeID,
 			Name:     mountRow.Branch,
 		})
@@ -195,7 +204,13 @@ func (s *pgStore) HeartbeatMount(ctx context.Context, id MountID, ttl time.Durat
 	if err != nil {
 		return Mount{}, err
 	}
-	return mountRowToMount(mountRow, CommitID(commitRow.ID), layer.LayerID(commitRow.LayerID)), nil
+	return mountRowToMount(
+		mountRow,
+		CommitID(commitRow.ID),
+		layer.LayerID(commitRow.LayerID),
+		layer.LayerID(branchRow.UpperLayerID),
+		branchRow.UpperDirty,
+	), nil
 }
 
 func (s *pgStore) ReleaseMount(ctx context.Context, id MountID) error {
@@ -225,8 +240,10 @@ func (s *pgStore) ListMounts(ctx context.Context, volID VolumeID) ([]Mount, erro
 	}
 
 	type branchHead struct {
-		commitID CommitID
-		layerID  layer.LayerID
+		commitID     CommitID
+		layerID      layer.LayerID
+		upperLayerID layer.LayerID
+		upperDirty   bool
 	}
 
 	var out []Mount
@@ -270,12 +287,14 @@ func (s *pgStore) ListMounts(ctx context.Context, volID VolumeID) ([]Mount, erro
 					return err
 				}
 				h = branchHead{
-					commitID: CommitID(c.ID),
-					layerID:  layer.LayerID(c.LayerID),
+					commitID:     CommitID(c.ID),
+					layerID:      layer.LayerID(c.LayerID),
+					upperLayerID: layer.LayerID(b.UpperLayerID),
+					upperDirty:   b.UpperDirty,
 				}
 				heads[row.Branch] = h
 			}
-			out[i] = mountRowToMount(row, h.commitID, h.layerID)
+			out[i] = mountRowToMount(row, h.commitID, h.layerID, h.upperLayerID, h.upperDirty)
 		}
 		return nil
 	})

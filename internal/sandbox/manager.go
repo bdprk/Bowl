@@ -16,15 +16,13 @@ import (
 	"time"
 
 	"github.com/starsrc/bowl/internal/egress"
-	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache"
-	"github.com/starsrc/bowl/internal/layercache/ext4meta"
 	"github.com/starsrc/bowl/internal/sandbox/agentproto"
-	"github.com/starsrc/bowl/internal/sandbox/ext4blk"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
 	"github.com/starsrc/bowl/internal/volume"
 )
+
+var _ vhostblk.BlockBackend = (*volume.BlockMount)(nil)
 
 const (
 	cleanupTimeout       = 10 * time.Second
@@ -37,7 +35,6 @@ type instance struct {
 	id          SandboxID
 	volumeID    volume.VolumeID
 	branch      string
-	mountID     volume.MountID
 	readOnly    bool
 	workDir     string
 	vhostSocket string
@@ -45,8 +42,7 @@ type instance struct {
 	egressAtt   *egress.Attachment
 	createdAt   time.Time
 
-	sharedImg *ext4blk.SharedImage
-	cow       *ext4blk.CoWDevice
+	blk       *volume.BlockMount
 	blkServer vhostblk.Server
 	vm        vmm.VM
 	agent     *agentproto.Client
@@ -54,17 +50,12 @@ type instance struct {
 	hbCancel context.CancelFunc
 	hbDone   chan struct{}
 
-	commitMu     sync.Mutex
-	baseCommitID volume.CommitID
-	baseLayerID  layer.LayerID
-	lastManifest *ext4meta.BaseManifest
-	destroyed    bool
+	commitMu  sync.Mutex
+	destroyed bool
 }
 
 func (inst *instance) info() Sandbox {
 	inst.commitMu.Lock()
-	baseCommitID := inst.baseCommitID
-	baseLayerID := inst.baseLayerID
 	destroyed := inst.destroyed
 	inst.commitMu.Unlock()
 
@@ -92,9 +83,9 @@ func (inst *instance) info() Sandbox {
 		Status:       status,
 		VolumeID:     inst.volumeID,
 		Branch:       inst.branch,
-		BaseCommitID: baseCommitID,
-		BaseLayerID:  baseLayerID,
-		MountID:      inst.mountID,
+		BaseCommitID: inst.blk.BaseCommitID(),
+		BaseLayerID:  inst.blk.BaseLayerID(),
+		MountID:      inst.blk.Mount().ID,
 		ReadOnly:     inst.readOnly,
 		WorkDir:      inst.workDir,
 		VhostSocket:  inst.vhostSocket,
@@ -105,14 +96,12 @@ func (inst *instance) info() Sandbox {
 
 type Manager struct {
 	volumes     volume.Store
-	layerCache  layercache.Store
 	egressMgr   egress.Manager
 	vmmDriver   vmm.Driver
 	blockServer vhostblk.Driver
 	images      ImageResolver
 	workDir     string
 	leaseTTL    time.Duration
-	imgCache    *ext4blk.ImageCache
 	nextCID     atomic.Uint32
 
 	mu        sync.RWMutex
@@ -123,9 +112,6 @@ type Manager struct {
 func NewManager(opts Options) (*Manager, error) {
 	if opts.Volumes == nil {
 		return nil, fmt.Errorf("%w: Volumes must not be nil", ErrInvalidInput)
-	}
-	if opts.LayerCache == nil {
-		return nil, fmt.Errorf("%w: LayerCache must not be nil", ErrInvalidInput)
 	}
 	if opts.VMM == nil {
 		return nil, fmt.Errorf("%w: VMM must not be nil", ErrInvalidInput)
@@ -139,37 +125,24 @@ func NewManager(opts Options) (*Manager, error) {
 	if opts.LeaseTTL < 0 {
 		return nil, fmt.Errorf("%w: LeaseTTL must not be negative", ErrInvalidInput)
 	}
-	if opts.MaxCachedImages < 0 {
-		return nil, fmt.Errorf("%w: MaxCachedImages must not be negative", ErrInvalidInput)
-	}
 
 	leaseTTL := opts.LeaseTTL
 	if leaseTTL == 0 {
 		leaseTTL = volume.DefaultMountTTL
 	}
-	maxCached := opts.MaxCachedImages
-	if maxCached == 0 {
-		maxCached = ext4blk.DefaultMaxIdleImages
-	}
 
 	if err := os.MkdirAll(filepath.Join(opts.WorkDir, "sandboxes"), 0o755); err != nil {
-		return nil, err
-	}
-	imgCache, err := ext4blk.NewImageCache(filepath.Join(opts.WorkDir, "image-cache"), maxCached)
-	if err != nil {
 		return nil, err
 	}
 
 	return &Manager{
 		volumes:     opts.Volumes,
-		layerCache:  opts.LayerCache,
 		egressMgr:   opts.Egress,
 		vmmDriver:   opts.VMM,
 		blockServer: opts.BlockServer,
 		images:      opts.Images,
 		workDir:     opts.WorkDir,
 		leaseTTL:    leaseTTL,
-		imgCache:    imgCache,
 		sandboxes:   make(map[SandboxID]*instance),
 	}, nil
 }
@@ -285,9 +258,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 
 	committed := false
 	var (
-		mountID   volume.MountID
-		sharedImg *ext4blk.SharedImage
-		cowDev    *ext4blk.CoWDevice
+		blk       *volume.BlockMount
 		blkSrv    vhostblk.Server
 		egressAtt *egress.Attachment
 		vmInst    vmm.VM
@@ -314,11 +285,8 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		if egressAtt != nil && m.egressMgr != nil {
 			_ = m.egressMgr.Detach(cleanCtx, string(id))
 		}
-		if cowDev != nil {
-			_ = cowDev.Close()
-		}
-		if sharedImg != nil {
-			_ = sharedImg.Release()
+		if blk != nil {
+			_ = blk.Close(cleanCtx)
 		}
 		if vhostSock != "" {
 			_ = os.Remove(vhostSock)
@@ -328,9 +296,6 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		}
 		if sbWorkDir != "" {
 			_ = os.RemoveAll(sbWorkDir)
-		}
-		if mountID != "" {
-			_ = m.volumes.ReleaseMount(cleanCtx, mountID)
 		}
 		m.mu.Lock()
 		if m.sandboxes[id] == nil {
@@ -344,7 +309,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	if readOnly {
 		mountMode = volume.MountModeRO
 	}
-	mount, err := m.volumes.AcquireMount(ctx, volume.AcquireMountOptions{
+	blk, err := m.volumes.OpenBlockMount(ctx, volume.AcquireMountOptions{
 		VolumeID:   volID,
 		Branch:     branch,
 		Mode:       mountMode,
@@ -355,28 +320,15 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	if err != nil {
 		return Sandbox{}, err
 	}
-	mountID = mount.ID
-
-	sharedImg, err = m.imgCache.Acquire(ctx, mount.LayerID, func(loadCtx context.Context) (*ext4meta.Bundle, error) {
-		return m.layerCache.LoadExt4Meta(loadCtx, mount.LayerID)
-	}, m.volumes)
-	if err != nil {
-		return Sandbox{}, err
-	}
 
 	sbWorkDir = filepath.Join(m.workDir, "sandboxes", string(id))
 	if err := os.MkdirAll(sbWorkDir, 0o755); err != nil {
 		return Sandbox{}, err
 	}
 
-	cowDev, err = ext4blk.NewCoWDevice(sharedImg, filepath.Join(sbWorkDir, "cow"), string(id), readOnly)
-	if err != nil {
-		return Sandbox{}, err
-	}
-
 	vhostSock = shortUDSPath(sbWorkDir, id, "blk")
 	vsockPath = shortUDSPath(sbWorkDir, id, "vsock")
-	blkSrv, err = m.blockServer.Serve(ctx, vhostSock, cowDev)
+	blkSrv, err = m.blockServer.Serve(ctx, vhostSock, blk)
 	if err != nil {
 		return Sandbox{}, err
 	}
@@ -441,29 +393,24 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 
 	hbCtx, hbCancel := context.WithCancel(context.Background())
 	hbDone := make(chan struct{})
-	go m.heartbeatLoop(hbCtx, hbDone, mount.ID)
+	go m.heartbeatLoop(hbCtx, hbDone, blk)
 
 	inst := &instance{
-		id:           id,
-		volumeID:     volID,
-		branch:       branch,
-		mountID:      mount.ID,
-		readOnly:     readOnly,
-		workDir:      sbWorkDir,
-		vhostSocket:  blkSrv.SocketPath(),
-		vsockSocket:  vsockPath,
-		egressAtt:    egressAtt,
-		createdAt:    time.Now().UTC(),
-		sharedImg:    sharedImg,
-		cow:          cowDev,
-		blkServer:    blkSrv,
-		vm:           vmInst,
-		agent:        agentCli,
-		hbCancel:     hbCancel,
-		hbDone:       hbDone,
-		baseCommitID: mount.CommitID,
-		baseLayerID:  mount.LayerID,
-		lastManifest: sharedImg.BaseManifest(),
+		id:          id,
+		volumeID:    volID,
+		branch:      branch,
+		readOnly:    readOnly,
+		workDir:     sbWorkDir,
+		vhostSocket: blkSrv.SocketPath(),
+		vsockSocket: vsockPath,
+		egressAtt:   egressAtt,
+		createdAt:   time.Now().UTC(),
+		blk:         blk,
+		blkServer:   blkSrv,
+		vm:          vmInst,
+		agent:       agentCli,
+		hbCancel:    hbCancel,
+		hbDone:      hbDone,
 	}
 
 	m.mu.Lock()
@@ -480,7 +427,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	return inst.info(), nil
 }
 
-func (m *Manager) heartbeatLoop(ctx context.Context, done chan struct{}, mountID volume.MountID) {
+func (m *Manager) heartbeatLoop(ctx context.Context, done chan struct{}, blk *volume.BlockMount) {
 	defer close(done)
 	interval := m.leaseTTL / 3
 	if interval < minHeartbeatInterval {
@@ -494,7 +441,7 @@ func (m *Manager) heartbeatLoop(ctx context.Context, done chan struct{}, mountID
 			return
 		case <-ticker.C:
 			hbCtx, cancel := context.WithTimeout(ctx, interval)
-			_, _ = m.volumes.HeartbeatMount(hbCtx, mountID, m.leaseTTL)
+			_, _ = blk.Heartbeat(hbCtx, m.leaseTTL)
 			cancel()
 		}
 	}
@@ -569,12 +516,12 @@ func (m *Manager) List(ctx context.Context) ([]Sandbox, error) {
 	return out, nil
 }
 
-func (m *Manager) BlockDevice(id SandboxID) (*ext4blk.CoWDevice, error) {
+func (m *Manager) BlockDevice(id SandboxID) (*volume.BlockMount, error) {
 	inst, err := m.getInstance(id)
 	if err != nil {
 		return nil, err
 	}
-	return inst.cow, nil
+	return inst.blk, nil
 }
 
 func (m *Manager) Exec(ctx context.Context, id SandboxID, req ExecRequest) (ExecResponse, error) {
@@ -615,7 +562,7 @@ func (m *Manager) Commit(ctx context.Context, id SandboxID, opts CommitOptions) 
 	if _, err := inst.agent.Freeze(ctx, "/"); err != nil {
 		return volume.Commit{}, err
 	}
-	snap, snapErr := inst.cow.Snapshot()
+	snap, snapErr := inst.blk.Snapshot()
 
 	thawCtx, thawCancel := context.WithTimeout(context.Background(), thawTimeout)
 	_, thawErr := inst.agent.Thaw(thawCtx, "/")
@@ -625,44 +572,19 @@ func (m *Manager) Commit(ctx context.Context, id SandboxID, opts CommitOptions) 
 		return volume.Commit{}, snapErr
 	}
 	if thawErr != nil {
-		_ = inst.cow.AbortSnapshot(snap)
+		_ = inst.blk.AbortSnapshot(snap)
 		return volume.Commit{}, thawErr
 	}
 
-	upper, err := m.volumes.OpenUpper(ctx, inst.volumeID, string(inst.baseCommitID))
-	if err != nil {
-		_ = inst.cow.AbortSnapshot(snap)
-		return volume.Commit{}, err
-	}
-
-	nextManifest, err := ext4blk.ReplayDiffToUpper(ctx, upper, inst.lastManifest, snap)
-	if err != nil {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		_ = upper.Close(closeCtx)
-		closeCancel()
-		_ = inst.cow.AbortSnapshot(snap)
-		return volume.Commit{}, err
-	}
-
-	commit, err := m.volumes.Commit(ctx, inst.volumeID, inst.branch, upper, volume.CommitOptions{
-		ExpectedParent: inst.baseCommitID,
+	commit, err := inst.blk.Commit(ctx, snap, volume.CommitOptions{
+		ExpectedParent: inst.blk.BaseCommitID(),
 		Message:        opts.Message,
 		Author:         opts.Author,
 	})
 	if err != nil {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		_ = upper.Close(closeCtx)
-		closeCancel()
-		_ = inst.cow.AbortSnapshot(snap)
-		return volume.Commit{}, err
-	}
-
-	if err := inst.cow.CommitSnapshot(snap); err != nil {
+		_ = inst.blk.AbortSnapshot(snap)
 		return commit, err
 	}
-	inst.baseCommitID = commit.ID
-	inst.baseLayerID = commit.LayerID
-	inst.lastManifest = nextManifest
 	return commit, nil
 }
 
@@ -771,11 +693,6 @@ func (m *Manager) teardownInstance(ctx context.Context, inst *instance) error {
 	inst.destroyed = true
 	inst.commitMu.Unlock()
 
-	if inst.hbCancel != nil {
-		inst.hbCancel()
-		<-inst.hbDone
-	}
-
 	cleanCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	stopCtx := ctx
@@ -790,6 +707,11 @@ func (m *Manager) teardownInstance(ctx context.Context, inst *instance) error {
 		}
 	}
 
+	if !inst.readOnly && inst.agent != nil {
+		freezeCtx, freezeCancel := context.WithTimeout(stopCtx, thawTimeout)
+		_, _ = inst.agent.Freeze(freezeCtx, "/")
+		freezeCancel()
+	}
 	if inst.agent != nil {
 		recordErr(inst.agent.Close())
 	}
@@ -802,8 +724,12 @@ func (m *Manager) teardownInstance(ctx context.Context, inst *instance) error {
 	if m.egressMgr != nil && inst.egressAtt != nil {
 		recordErr(m.egressMgr.Detach(cleanCtx, string(inst.id)))
 	}
-	if inst.cow != nil {
-		recordErr(inst.cow.Close())
+	if inst.hbCancel != nil {
+		inst.hbCancel()
+		<-inst.hbDone
+	}
+	if inst.blk != nil {
+		recordErr(inst.blk.Close(cleanCtx))
 	}
 	if inst.workDir != "" {
 		recordErr(os.RemoveAll(inst.workDir))
@@ -813,12 +739,6 @@ func (m *Manager) teardownInstance(ctx context.Context, inst *instance) error {
 	}
 	if inst.vsockSocket != "" {
 		_ = os.Remove(inst.vsockSocket)
-	}
-	if inst.sharedImg != nil {
-		recordErr(inst.sharedImg.Release())
-	}
-	if inst.mountID != "" {
-		recordErr(m.volumes.ReleaseMount(cleanCtx, inst.mountID))
 	}
 	return firstErr
 }
@@ -855,9 +775,6 @@ func (m *Manager) Close() error {
 		if err := m.teardownInstance(ctx, inst); err != nil && firstErr == nil {
 			firstErr = err
 		}
-	}
-	if err := m.imgCache.Close(); err != nil && firstErr == nil {
-		firstErr = err
 	}
 	return firstErr
 }

@@ -5,11 +5,15 @@
 package sqlcgen
 
 type VolumeBranch struct {
-	VolumeID    string
-	Name        string
-	CommitID    string
-	CreatedAtNs int64
-	UpdatedAtNs int64
+	VolumeID     string
+	Name         string
+	CommitID     string
+	CreatedAtNs  int64
+	UpdatedAtNs  int64
+	UpperLayerID string
+	UpperBytes   int64
+	UpperFiles   int64
+	UpperDirty   bool
 }
 
 type VolumeCommit struct {

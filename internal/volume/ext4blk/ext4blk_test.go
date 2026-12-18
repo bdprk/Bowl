@@ -22,11 +22,12 @@ import (
 	"github.com/starsrc/bowl/internal/layercache/ext4meta"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
-	"github.com/starsrc/bowl/internal/sandbox/ext4blk"
-	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume"
+	"github.com/starsrc/bowl/internal/volume/ext4blk"
 )
+
+var _ ext4blk.UpperWriter = (*volume.Upper)(nil)
 
 type ext4TestEnv struct {
 	pool    *pgxpool.Pool
@@ -74,10 +75,10 @@ func setupExt4TestEnv(t *testing.T) *ext4TestEnv {
 	}
 
 	volumes, err := volume.New(ctx, volume.Options{
-		DB:                  pool,
-		Layers:              layers,
-		Tasks:               tasks,
-		DefaultExt4DiskSize: 128 << 20,
+		DB:                    pool,
+		Layers:                layers,
+		Tasks:                 tasks,
+		DefaultVolumeMaxBytes: 128 << 20,
 	})
 	if err != nil {
 		t.Fatalf("volume.New: %v", err)
@@ -254,14 +255,8 @@ func TestImageCacheSingleflightAndLRU(t *testing.T) {
 	}
 }
 
-func TestCoWDeviceWriteDiscardSnapshotCommitAbort(t *testing.T) {
-	ctx := context.Background()
-	ic, err := ext4blk.NewImageCache(t.TempDir(), 4)
-	if err != nil {
-		t.Fatalf("NewImageCache: %v", err)
-	}
-	defer ic.Close()
-
+func makeEmptyBaseImage(t *testing.T, ic *ext4blk.ImageCache) *ext4blk.SharedImage {
+	t.Helper()
 	baseBundle, err := ext4meta.SynthesizeBundle([]layer.ExportedInode{
 		{
 			Attr: layer.Attr{
@@ -280,21 +275,40 @@ func TestCoWDeviceWriteDiscardSnapshotCommitAbort(t *testing.T) {
 		t.Fatalf("SynthesizeBundle: %v", err)
 	}
 	id, _ := layer.GenerateLayerID()
-	img, err := ic.Acquire(ctx, id, func(context.Context) (*ext4meta.Bundle, error) { return baseBundle, nil }, nil)
+	img, err := ic.Acquire(context.Background(), id, func(context.Context) (*ext4meta.Bundle, error) {
+		return baseBundle, nil
+	}, nil)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
+	return img
+}
+
+func TestCoWDeviceWriteDiscardSnapshotCommitAbort(t *testing.T) {
+	ic, err := ext4blk.NewImageCache(t.TempDir(), 4)
+	if err != nil {
+		t.Fatalf("NewImageCache: %v", err)
+	}
+	defer ic.Close()
+
+	img := makeEmptyBaseImage(t, ic)
 	defer img.Release()
 
 	roDev, err := ext4blk.NewCoWDevice(img, "", "ro-dev", true)
 	if err != nil {
 		t.Fatalf("NewCoWDevice ro: %v", err)
 	}
-	if _, err := roDev.WriteAt([]byte("x"), 0); !errors.Is(err, vhostblk.ErrReadOnly) {
+	if _, err := roDev.WriteAt([]byte("x"), 0); !errors.Is(err, ext4blk.ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly on WriteAt, got %v", err)
 	}
-	if err := roDev.Discard(0, 4096); !errors.Is(err, vhostblk.ErrReadOnly) {
+	if err := roDev.Discard(0, 4096); !errors.Is(err, ext4blk.ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly on Discard, got %v", err)
+	}
+	if _, err := roDev.Snapshot(); !errors.Is(err, ext4blk.ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on Snapshot, got %v", err)
+	}
+	if err := roDev.Detach(); !errors.Is(err, ext4blk.ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on Detach, got %v", err)
 	}
 	_ = roDev.Close()
 
@@ -390,6 +404,192 @@ func TestCoWDeviceWriteDiscardSnapshotCommitAbort(t *testing.T) {
 	remFiles, _ := os.ReadDir(workDir)
 	if len(remFiles) != 0 {
 		t.Fatalf("expected 0 delta files after Close, got %d", len(remFiles))
+	}
+}
+
+func TestCoWDeviceDetachAndOpenPersistence(t *testing.T) {
+	ic, err := ext4blk.NewImageCache(t.TempDir(), 4)
+	if err != nil {
+		t.Fatalf("NewImageCache: %v", err)
+	}
+	defer ic.Close()
+
+	img := makeEmptyBaseImage(t, ic)
+	defer img.Release()
+
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	roMissing, err := ext4blk.OpenCoWDevice(img, missingDir, "ro-missing", true)
+	if err != nil {
+		t.Fatalf("OpenCoWDevice(RO, missingDir): %v", err)
+	}
+	if roMissing.HasUncommittedDelta() {
+		t.Fatalf("expected HasUncommittedDelta=false on empty RO device")
+	}
+	if err := roMissing.Close(); err != nil {
+		t.Fatalf("Close roMissing: %v", err)
+	}
+	if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RO OpenCoWDevice should not create missing workDir, stat err=%v", err)
+	}
+
+	workDir := filepath.Join(t.TempDir(), "branch-delta")
+	dev1, err := ext4blk.OpenCoWDevice(img, workDir, "dev-1", false)
+	if err != nil {
+		t.Fatalf("OpenCoWDevice rw 1: %v", err)
+	}
+	if dev1.HasUncommittedDelta() {
+		t.Fatalf("expected HasUncommittedDelta=false initially")
+	}
+	blk20 := bytes.Repeat([]byte{0x21}, 4096)
+	blk21 := bytes.Repeat([]byte{0x22}, 4096)
+	if _, err := dev1.WriteAt(blk20, 20*4096); err != nil {
+		t.Fatalf("WriteAt blk20: %v", err)
+	}
+	if _, err := dev1.WriteAt(blk21, 21*4096); err != nil {
+		t.Fatalf("WriteAt blk21: %v", err)
+	}
+	if !dev1.HasUncommittedDelta() {
+		t.Fatalf("expected HasUncommittedDelta=true after WriteAt")
+	}
+	if err := dev1.Detach(); err != nil {
+		t.Fatalf("Detach 1: %v", err)
+	}
+	if err := dev1.Close(); err != nil {
+		t.Fatalf("Close after Detach 1: %v", err)
+	}
+	for _, name := range []string{"active.delta", "active.idx"} {
+		if _, err := os.Stat(filepath.Join(workDir, name)); err != nil {
+			t.Fatalf("expected %s to exist after Detach: %v", name, err)
+		}
+	}
+
+	roDev, err := ext4blk.OpenCoWDevice(img, workDir, "dev-ro", true)
+	if err != nil {
+		t.Fatalf("OpenCoWDevice ro: %v", err)
+	}
+	got20 := make([]byte, 4096)
+	if _, err := roDev.ReadAt(got20, 20*4096); err != nil {
+		t.Fatalf("ro ReadAt blk20: %v", err)
+	}
+	if !bytes.Equal(got20, blk20) {
+		t.Fatalf("ro ReadAt blk20 mismatch")
+	}
+	if _, err := roDev.WriteAt([]byte("nope"), 0); !errors.Is(err, ext4blk.ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on ro WriteAt, got %v", err)
+	}
+	if err := roDev.Close(); err != nil {
+		t.Fatalf("ro Close: %v", err)
+	}
+	for _, name := range []string{"active.delta", "active.idx"} {
+		if _, err := os.Stat(filepath.Join(workDir, name)); err != nil {
+			t.Fatalf("RO Close must not delete %s: %v", name, err)
+		}
+	}
+
+	dev2, err := ext4blk.OpenCoWDevice(img, workDir, "dev-2", false)
+	if err != nil {
+		t.Fatalf("OpenCoWDevice rw 2: %v", err)
+	}
+	if !dev2.HasUncommittedDelta() {
+		t.Fatalf("expected HasUncommittedDelta=true after loading active.idx")
+	}
+	snap, err := dev2.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if !dev2.HasUncommittedDelta() {
+		t.Fatalf("expected HasUncommittedDelta=true while frozen snapshot has dirty slots")
+	}
+	if err := dev2.CommitSnapshot(snap); err != nil {
+		t.Fatalf("CommitSnapshot: %v", err)
+	}
+	if dev2.HasUncommittedDelta() {
+		t.Fatalf("expected HasUncommittedDelta=false after CommitSnapshot with empty active")
+	}
+
+	blk20New := bytes.Repeat([]byte{0x99}, 4096)
+	if _, err := dev2.WriteAt(blk20New, 20*4096); err != nil {
+		t.Fatalf("WriteAt blk20New: %v", err)
+	}
+	if err := dev2.Discard(21*4096, 4096); err != nil {
+		t.Fatalf("Discard blk21: %v", err)
+	}
+	blk22 := bytes.Repeat([]byte{0x44}, 4096)
+	if _, err := dev2.WriteAt(blk22, 22*4096); err != nil {
+		t.Fatalf("WriteAt blk22: %v", err)
+	}
+	if err := dev2.Detach(); err != nil {
+		t.Fatalf("Detach 2: %v", err)
+	}
+
+	for _, name := range []string{"committed.delta", "committed.idx", "active.delta", "active.idx"} {
+		if _, err := os.Stat(filepath.Join(workDir, name)); err != nil {
+			t.Fatalf("expected %s after Detach 2: %v", name, err)
+		}
+	}
+
+	dev3, err := ext4blk.OpenCoWDevice(img, workDir, "dev-3", false)
+	if err != nil {
+		t.Fatalf("OpenCoWDevice rw 3: %v", err)
+	}
+	got20 = make([]byte, 4096)
+	got21 := make([]byte, 4096)
+	got22 := make([]byte, 4096)
+	_, _ = dev3.ReadAt(got20, 20*4096)
+	_, _ = dev3.ReadAt(got21, 21*4096)
+	_, _ = dev3.ReadAt(got22, 22*4096)
+	if !bytes.Equal(got20, blk20New) {
+		t.Fatalf("reopened blk20 should reflect active override")
+	}
+	if !bytes.Equal(got21, make([]byte, 4096)) {
+		t.Fatalf("reopened blk21 should reflect active discard over committed")
+	}
+	if !bytes.Equal(got22, blk22) {
+		t.Fatalf("reopened blk22 mismatch")
+	}
+
+	if err := dev3.Close(); err != nil {
+		t.Fatalf("Close dev3: %v", err)
+	}
+	rem, err := os.ReadDir(workDir)
+	if err != nil {
+		t.Fatalf("ReadDir workDir: %v", err)
+	}
+	if len(rem) != 0 {
+		t.Fatalf("expected 0 files after RW Close, got %d", len(rem))
+	}
+
+	dev4, err := ext4blk.OpenCoWDevice(img, workDir, "dev-4", false)
+	if err != nil {
+		t.Fatalf("OpenCoWDevice rw 4: %v", err)
+	}
+	if err := dev4.Discard(0, 4096); err != nil {
+		t.Fatalf("Discard blk0: %v", err)
+	}
+	if err := dev4.Detach(); err != nil {
+		t.Fatalf("Detach 4: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "active.delta")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("discard-only active should not leave active.delta, stat err=%v", err)
+	}
+	dev5, err := ext4blk.OpenCoWDevice(img, workDir, "dev-5", true)
+	if err != nil {
+		t.Fatalf("OpenCoWDevice ro discard-only: %v", err)
+	}
+	got0 := make([]byte, 4096)
+	if _, err := dev5.ReadAt(got0, 0); err != nil {
+		t.Fatalf("ReadAt discarded blk0: %v", err)
+	}
+	if !bytes.Equal(got0, make([]byte, 4096)) {
+		t.Fatalf("expected discarded blk0 to read all zeros")
+	}
+	_ = dev5.Close()
+
+	if err := os.WriteFile(filepath.Join(workDir, "active.idx"), []byte("bad"), 0o644); err != nil {
+		t.Fatalf("WriteFile corrupt idx: %v", err)
+	}
+	if _, err := ext4blk.OpenCoWDevice(img, workDir, "dev-bad", true); !errors.Is(err, ext4blk.ErrInvalidFormat) {
+		t.Fatalf("expected ErrInvalidFormat on corrupt idx, got %v", err)
 	}
 }
 
@@ -509,6 +709,173 @@ func TestReadFSValidationAndUnwrittenExtents(t *testing.T) {
 	}
 }
 
+type mockUpperWriter struct {
+	maxBytes  int64
+	maxFiles  int64
+	usedBytes int64
+	usedFiles int64
+	nextIno   layer.Ino
+	mutations int
+}
+
+func (m *mockUpperWriter) QuotaLimits() (int64, int64)  { return m.maxBytes, m.maxFiles }
+func (m *mockUpperWriter) CurrentUsage() (int64, int64) { return m.usedBytes, m.usedFiles }
+
+func (m *mockUpperWriter) alloc(kind layer.Kind) layer.Attr {
+	m.mutations++
+	if m.nextIno < 2 {
+		m.nextIno = 2
+	}
+	ino := m.nextIno
+	m.nextIno++
+	return layer.Attr{Ino: ino, Kind: kind}
+}
+
+func (m *mockUpperWriter) CreateFile(_ context.Context, _ layer.Ino, _ string, _ layer.CreateMeta) (layer.Attr, error) {
+	return m.alloc(layer.KindRegular), nil
+}
+func (m *mockUpperWriter) Mkdir(_ context.Context, _ layer.Ino, _ string, _ layer.CreateMeta) (layer.Attr, error) {
+	return m.alloc(layer.KindDir), nil
+}
+func (m *mockUpperWriter) Symlink(_ context.Context, _ layer.Ino, _, _ string, _ layer.CreateMeta) (layer.Attr, error) {
+	return m.alloc(layer.KindSymlink), nil
+}
+func (m *mockUpperWriter) Mknod(_ context.Context, _ layer.Ino, _ string, kind layer.Kind, _ layer.CreateMeta) (layer.Attr, error) {
+	return m.alloc(kind), nil
+}
+func (m *mockUpperWriter) Link(_ context.Context, _ layer.Ino, _ string, targetIno layer.Ino) (layer.Attr, error) {
+	m.mutations++
+	return layer.Attr{Ino: targetIno}, nil
+}
+func (m *mockUpperWriter) Unlink(_ context.Context, _ layer.Ino, _ string) error {
+	m.mutations++
+	return nil
+}
+func (m *mockUpperWriter) Rmdir(_ context.Context, _ layer.Ino, _ string) error {
+	m.mutations++
+	return nil
+}
+func (m *mockUpperWriter) Rename(_ context.Context, _ layer.Ino, _ string, _ layer.Ino, _ string) error {
+	m.mutations++
+	return nil
+}
+func (m *mockUpperWriter) WriteFilesBatch(_ context.Context, _ []layer.FileDataWrite) error {
+	m.mutations++
+	return nil
+}
+func (m *mockUpperWriter) SetAttr(_ context.Context, ino layer.Ino, _ layer.SetAttrInput) (layer.Attr, error) {
+	m.mutations++
+	return layer.Attr{Ino: ino}, nil
+}
+func (m *mockUpperWriter) SetXattr(_ context.Context, _ layer.Ino, _ string, _ []byte) error {
+	m.mutations++
+	return nil
+}
+func (m *mockUpperWriter) RemoveXattr(_ context.Context, _ layer.Ino, _ string) error {
+	m.mutations++
+	return nil
+}
+
+func TestReplayDiffToUpperQuotaPreCheck(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0).UTC()
+
+	inodes := []layer.ExportedInode{
+		{
+			Attr: layer.Attr{
+				Ino: layer.RootIno, Kind: layer.KindDir, Mode: 0o755, Nlink: 2,
+				Ctime: now, Mtime: now, Atime: now,
+			},
+			ParentIno: layer.RootIno,
+			Entries: []layer.DirEntry{
+				{Name: "a.bin", Ino: 2, Kind: layer.KindRegular},
+				{Name: "b.bin", Ino: 3, Kind: layer.KindRegular},
+			},
+		},
+		{
+			Attr: layer.Attr{
+				Ino: 2, Kind: layer.KindRegular, Mode: 0o644, Nlink: 1, Size: 2048,
+				Ctime: now, Mtime: now, Atime: now,
+			},
+			ParentIno: layer.RootIno,
+		},
+		{
+			Attr: layer.Attr{
+				Ino: 3, Kind: layer.KindRegular, Mode: 0o644, Nlink: 1, Size: 1024,
+				Ctime: now, Mtime: now, Atime: now,
+			},
+			ParentIno: layer.RootIno,
+		},
+	}
+	bundle, err := ext4meta.SynthesizeBundle(inodes, 128<<20)
+	if err != nil {
+		t.Fatalf("SynthesizeBundle: %v", err)
+	}
+
+	ic, err := ext4blk.NewImageCache(t.TempDir(), 2)
+	if err != nil {
+		t.Fatalf("NewImageCache: %v", err)
+	}
+	defer ic.Close()
+
+	id, _ := layer.GenerateLayerID()
+	img, err := ic.Acquire(ctx, id, func(context.Context) (*ext4meta.Bundle, error) { return bundle, nil }, nil)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer img.Release()
+
+	dev, err := ext4blk.NewCoWDevice(img, t.TempDir(), "quota-dev", false)
+	if err != nil {
+		t.Fatalf("NewCoWDevice: %v", err)
+	}
+	defer dev.Close()
+
+	snap, err := dev.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer dev.AbortSnapshot(snap)
+
+	emptyPrev := &ext4meta.BaseManifest{
+		Entries: []ext4meta.ManifestEntry{
+			{
+				Ext4Ino:  ext4meta.RootIno,
+				LayerIno: layer.RootIno,
+				Attr:     layer.Attr{Ino: layer.RootIno, Kind: layer.KindDir},
+			},
+		},
+	}
+
+	uFiles := &mockUpperWriter{maxFiles: 2, usedFiles: 1}
+	if _, err := ext4blk.ReplayDiffToUpper(ctx, uFiles, emptyPrev, snap); !errors.Is(err, ext4blk.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded on MaxFiles, got %v", err)
+	}
+	if uFiles.mutations != 0 {
+		t.Fatalf("expected 0 mutations on upper after MaxFiles pre-check failure, got %d", uFiles.mutations)
+	}
+
+	uBytes := &mockUpperWriter{maxBytes: 4000, usedBytes: 1000}
+	if _, err := ext4blk.ReplayDiffToUpper(ctx, uBytes, emptyPrev, snap); !errors.Is(err, ext4blk.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded on MaxBytes, got %v", err)
+	}
+	if uBytes.mutations != 0 {
+		t.Fatalf("expected 0 mutations on upper after MaxBytes pre-check failure, got %d", uBytes.mutations)
+	}
+
+	uOK := &mockUpperWriter{maxBytes: 4096, maxFiles: 5, usedBytes: 1000, usedFiles: 1}
+	manifest, err := ext4blk.ReplayDiffToUpper(ctx, uOK, emptyPrev, snap)
+	if err != nil {
+		t.Fatalf("expected ReplayDiffToUpper within quota to succeed, got %v", err)
+	}
+	if uOK.mutations == 0 {
+		t.Fatalf("expected mutations on upper when within quota")
+	}
+	if manifest == nil || len(manifest.Entries) != 3 {
+		t.Fatalf("expected 3 manifest entries (root + 2 files), got %v", manifest)
+	}
+}
+
 func applyDebugfsMutations(t *testing.T, dev *ext4blk.CoWDevice, cmds []string) {
 	t.Helper()
 	if _, err := exec.LookPath("debugfs"); err != nil {
@@ -607,9 +974,9 @@ func TestEndToEndMultiRoundHotCommitReplayAndDiff(t *testing.T) {
 		t.Fatalf("WaitCommitReady init: %v", err)
 	}
 
-	upper0, err := env.volumes.OpenUpper(ctx, vol.ID, vol.DefaultBranch)
+	upper0, err := env.volumes.Upper(ctx, vol.ID, vol.DefaultBranch)
 	if err != nil {
-		t.Fatalf("OpenUpper: %v", err)
+		t.Fatalf("Upper: %v", err)
 	}
 	etcDir, err := upper0.Mkdir(ctx, layer.RootIno, "etc", layer.CreateMeta{Mode: 0o755})
 	if err != nil {
@@ -640,8 +1007,11 @@ func TestEndToEndMultiRoundHotCommitReplayAndDiff(t *testing.T) {
 	if _, err := upper0.WriteAt(ctx, keepFile.Ino, untouchedPayload, 0); err != nil {
 		t.Fatalf("WriteAt untouched.bin: %v", err)
 	}
+	if err := upper0.Close(ctx); err != nil {
+		t.Fatalf("upper0.Close: %v", err)
+	}
 
-	c1, err := env.volumes.Commit(ctx, vol.ID, vol.DefaultBranch, upper0, volume.CommitOptions{
+	c1, err := env.volumes.Commit(ctx, vol.ID, vol.DefaultBranch, volume.CommitOptions{
 		ExpectedParent: initCommit.ID,
 		Message:        "c1 base",
 	})
@@ -705,9 +1075,9 @@ func TestEndToEndMultiRoundHotCommitReplayAndDiff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot C2: %v", err)
 	}
-	upperC2, err := env.volumes.OpenUpper(ctx, vol.ID, string(c1Ready.ID))
+	upperC2, err := env.volumes.Upper(ctx, vol.ID, vol.DefaultBranch)
 	if err != nil {
-		t.Fatalf("OpenUpper C2: %v", err)
+		t.Fatalf("Upper C2: %v", err)
 	}
 	manifestC2, err := ext4blk.ReplayDiffToUpper(ctx, upperC2, sharedImg.BaseManifest(), snapC2)
 	if err != nil {
@@ -715,7 +1085,10 @@ func TestEndToEndMultiRoundHotCommitReplayAndDiff(t *testing.T) {
 		_ = dev.AbortSnapshot(snapC2)
 		t.Fatalf("ReplayDiffToUpper C2: %v", err)
 	}
-	c2, err := env.volumes.Commit(ctx, vol.ID, vol.DefaultBranch, upperC2, volume.CommitOptions{
+	if err := upperC2.Close(ctx); err != nil {
+		t.Fatalf("upperC2.Close: %v", err)
+	}
+	c2, err := env.volumes.Commit(ctx, vol.ID, vol.DefaultBranch, volume.CommitOptions{
 		ExpectedParent: c1Ready.ID,
 		Message:        "c2 hot commit",
 	})
@@ -748,9 +1121,9 @@ func TestEndToEndMultiRoundHotCommitReplayAndDiff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot C3: %v", err)
 	}
-	upperC3, err := env.volumes.OpenUpper(ctx, vol.ID, string(c2.ID))
+	upperC3, err := env.volumes.Upper(ctx, vol.ID, vol.DefaultBranch)
 	if err != nil {
-		t.Fatalf("OpenUpper C3: %v", err)
+		t.Fatalf("Upper C3: %v", err)
 	}
 	_, err = ext4blk.ReplayDiffToUpper(ctx, upperC3, manifestC2, snapC3)
 	if err != nil {
@@ -758,7 +1131,10 @@ func TestEndToEndMultiRoundHotCommitReplayAndDiff(t *testing.T) {
 		_ = dev.AbortSnapshot(snapC3)
 		t.Fatalf("ReplayDiffToUpper C3: %v", err)
 	}
-	c3, err := env.volumes.Commit(ctx, vol.ID, vol.DefaultBranch, upperC3, volume.CommitOptions{
+	if err := upperC3.Close(ctx); err != nil {
+		t.Fatalf("upperC3.Close: %v", err)
+	}
+	c3, err := env.volumes.Commit(ctx, vol.ID, vol.DefaultBranch, volume.CommitOptions{
 		ExpectedParent: c2.ID,
 		Message:        "c3 consecutive hot commit",
 	})
@@ -909,31 +1285,34 @@ func TestCoWAndSharedImageReadCoalescing(t *testing.T) {
 		t.Fatalf("WaitCommitReady(init): %v", err)
 	}
 
-	upper, err := env.volumes.OpenUpper(ctx, vol.ID, vol.DefaultBranch)
+	upper, err := env.volumes.Upper(ctx, vol.ID, vol.DefaultBranch)
 	if err != nil {
-		t.Fatalf("OpenUpper: %v", err)
+		t.Fatalf("Upper: %v", err)
 	}
 	bigPayload := bytes.Repeat([]byte("0123456789abcdef"), 4096)
-	bigAttr, err := env.layers.CreateFile(ctx, upper.LayerID(), layer.RootIno, "big.bin", layer.CreateMeta{Mode: 0o644})
+	bigAttr, err := upper.CreateFile(ctx, layer.RootIno, "big.bin", layer.CreateMeta{Mode: 0o644})
 	if err != nil {
 		t.Fatalf("CreateFile big.bin: %v", err)
 	}
-	if _, err := env.layers.WriteFile(ctx, upper.LayerID(), bigAttr.Ino, bytes.NewReader(bigPayload)); err != nil {
+	if _, err := upper.WriteFile(ctx, bigAttr.Ino, bytes.NewReader(bigPayload)); err != nil {
 		t.Fatalf("WriteFile big.bin: %v", err)
 	}
 	for i := range 4 {
 		name := fmt.Sprintf("small_%d.txt", i)
-		attr, err := env.layers.CreateFile(ctx, upper.LayerID(), layer.RootIno, name, layer.CreateMeta{Mode: 0o644})
+		attr, err := upper.CreateFile(ctx, layer.RootIno, name, layer.CreateMeta{Mode: 0o644})
 		if err != nil {
 			t.Fatalf("CreateFile %s: %v", name, err)
 		}
 		content := bytes.Repeat([]byte{byte('a' + i)}, 2048)
-		if _, err := env.layers.WriteFile(ctx, upper.LayerID(), attr.Ino, bytes.NewReader(content)); err != nil {
+		if _, err := upper.WriteFile(ctx, attr.Ino, bytes.NewReader(content)); err != nil {
 			t.Fatalf("WriteFile %s: %v", name, err)
 		}
 	}
+	if err := upper.Close(ctx); err != nil {
+		t.Fatalf("upper.Close: %v", err)
+	}
 
-	commit, err := env.volumes.Commit(ctx, vol.ID, "main", upper, volume.CommitOptions{Message: "seed"})
+	commit, err := env.volumes.Commit(ctx, vol.ID, "main", volume.CommitOptions{Message: "seed"})
 	if err != nil {
 		t.Fatalf("Commit: %v", err)
 	}

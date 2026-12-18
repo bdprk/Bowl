@@ -6,7 +6,6 @@ import (
 
 	"github.com/starsrc/bowl/internal/egress"
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/layercache"
 	"github.com/starsrc/bowl/internal/sandbox/agentproto"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
@@ -24,15 +23,13 @@ func (f ImageResolverFunc) Resolve(ctx context.Context, imageRef string) (volume
 }
 
 type Options struct {
-	Volumes         volume.Store
-	LayerCache      layercache.Store
-	Egress          egress.Manager
-	VMM             vmm.Driver
-	BlockServer     vhostblk.Driver
-	Images          ImageResolver
-	WorkDir         string
-	LeaseTTL        time.Duration
-	MaxCachedImages int
+	Volumes     volume.Store
+	Egress      egress.Manager
+	VMM         vmm.Driver
+	BlockServer vhostblk.Driver
+	Images      ImageResolver
+	WorkDir     string
+	LeaseTTL    time.Duration
 }
 
 type ExistingVolumeSpec struct {

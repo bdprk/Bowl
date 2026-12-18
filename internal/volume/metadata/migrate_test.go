@@ -58,8 +58,8 @@ func TestMigrateIdempotentAndConcurrent(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM volume.schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("schema_migrations count = %d, want 2", count)
+	if count != 3 {
+		t.Fatalf("schema_migrations count = %d, want 3", count)
 	}
 }
 
@@ -185,18 +185,69 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 
 	if _, err := q.InsertBranch(ctx, sqlcgen.InsertBranchParams{
 		VolumeID: "vol-1", Name: "main", CommitID: "m1", CreatedAtNs: 10, UpdatedAtNs: 10,
+		UpperLayerID: "upper-vol1-main", UpperBytes: 4, UpperFiles: 1, UpperDirty: false,
 	}); err != nil {
 		t.Fatalf("InsertBranch main: %v", err)
 	}
 	if _, err := q.InsertBranch(ctx, sqlcgen.InsertBranchParams{
 		VolumeID: "vol-1", Name: "feature", CommitID: "f2", CreatedAtNs: 11, UpdatedAtNs: 11,
+		UpperLayerID: "upper-vol1-feature", UpperBytes: 5, UpperFiles: 1, UpperDirty: false,
 	}); err != nil {
 		t.Fatalf("InsertBranch feature: %v", err)
 	}
 	if _, err := q.InsertBranch(ctx, sqlcgen.InsertBranchParams{
 		VolumeID: "vol-2", Name: "main", CommitID: "v2-c0", CreatedAtNs: 12, UpdatedAtNs: 12,
+		UpperLayerID: "upper-vol2-main", UpperBytes: 1, UpperFiles: 1, UpperDirty: false,
 	}); err != nil {
 		t.Fatalf("InsertBranch vol-2 main: %v", err)
+	}
+
+	if _, err := q.InsertBranch(ctx, sqlcgen.InsertBranchParams{
+		VolumeID: "vol-2", Name: "dup-upper", CommitID: "v2-c0", CreatedAtNs: 12, UpdatedAtNs: 12,
+		UpperLayerID: "upper-vol1-main",
+	}); err == nil {
+		t.Fatalf("expected unique violation on duplicate upper_layer_id")
+	} else {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			t.Fatalf("duplicate upper_layer_id err = %v, want 23505", err)
+		}
+	}
+
+	n, err = q.UpdateBranchUpperUsage(ctx, sqlcgen.UpdateBranchUpperUsageParams{
+		VolumeID: "vol-1", Name: "main", UpperLayerID: "wrong-upper",
+		UpperBytes: 99, UpperFiles: 9, UpperDirty: true, UpdatedAtNs: 14,
+	})
+	if err != nil || n != 0 {
+		t.Fatalf("UpdateBranchUpperUsage(mismatch) = (%d, %v), want (0, nil)", n, err)
+	}
+	n, err = q.UpdateBranchUpperUsage(ctx, sqlcgen.UpdateBranchUpperUsageParams{
+		VolumeID: "vol-1", Name: "main", UpperLayerID: "upper-vol1-main",
+		UpperBytes: 42, UpperFiles: 3, UpperDirty: true, UpdatedAtNs: 15,
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("UpdateBranchUpperUsage(match) = (%d, %v), want (1, nil)", n, err)
+	}
+	gotMainBranch, err := q.GetBranch(ctx, sqlcgen.GetBranchParams{VolumeID: "vol-1", Name: "main"})
+	if err != nil || gotMainBranch.UpperBytes != 42 || gotMainBranch.UpperFiles != 3 || !gotMainBranch.UpperDirty {
+		t.Fatalf("GetBranch(main) after UpdateBranchUpperUsage = (%+v, %v)", gotMainBranch, err)
+	}
+	swapped, err := q.SwapBranchUpper(ctx, sqlcgen.SwapBranchUpperParams{
+		VolumeID: "vol-1", Name: "main", UpperLayerID: "upper-vol1-main-2",
+		UpperBytes: 4, UpperFiles: 1, UpperDirty: false, UpdatedAtNs: 16,
+	})
+	if err != nil || swapped.UpperLayerID != "upper-vol1-main-2" || swapped.UpperDirty {
+		t.Fatalf("SwapBranchUpper = (%+v, %v)", swapped, err)
+	}
+	n, err = q.MarkBranchUpperDirty(ctx, sqlcgen.MarkBranchUpperDirtyParams{
+		VolumeID: "vol-1", Name: "main", UpdatedAtNs: 17,
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("MarkBranchUpperDirty = (%d, %v), want (1, nil)", n, err)
+	}
+	uppers, err := q.ListVolumeBranchUppersForReclaim(ctx, "vol-1")
+	if err != nil || !slices.Equal(uppers, []string{"upper-vol1-feature", "upper-vol1-main-2"}) {
+		t.Fatalf("ListVolumeBranchUppersForReclaim(vol-1) = (%v, %v)", uppers, err)
 	}
 	if _, err := q.InsertTag(ctx, sqlcgen.InsertTagParams{
 		VolumeID: "vol-1", Name: "v1", CommitID: "t1", Message: "release 1", CreatedAtNs: 13,
@@ -352,12 +403,16 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 	}
 
 	updatedBranch, err := q.UpdateBranchHead(ctx, sqlcgen.UpdateBranchHeadParams{
-		VolumeID:    "vol-1",
-		Name:        "main",
-		CommitID:    "c0",
-		UpdatedAtNs: 20,
+		VolumeID:     "vol-1",
+		Name:         "main",
+		CommitID:     "c0",
+		UpperLayerID: "upper-vol1-main-3",
+		UpperBytes:   1,
+		UpperFiles:   1,
+		UpperDirty:   false,
+		UpdatedAtNs:  20,
 	})
-	if err != nil || updatedBranch.CommitID != "c0" {
+	if err != nil || updatedBranch.CommitID != "c0" || updatedBranch.UpperLayerID != "upper-vol1-main-3" {
 		t.Fatalf("UpdateBranchHead = (%+v, %v)", updatedBranch, err)
 	}
 	reclaimed, err = q.DeleteUnreachableCommits(ctx, "vol-1")

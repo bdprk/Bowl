@@ -89,8 +89,8 @@ func TestCreateVolumeRootfsAndOutboxPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateVolume(data): %v", err)
 	}
-	if dataVol.Kind != VolumeKindData || dataVol.ImageRef != "" {
-		t.Fatalf("unexpected dataVol: %+v", dataVol)
+	if dataVol.Kind != VolumeKindData || dataVol.ImageRef != "" || dataVol.Quota.MaxBytes != DefaultVolumeMaxBytes {
+		t.Fatalf("unexpected dataVol: %+v (want MaxBytes=%d)", dataVol, DefaultVolumeMaxBytes)
 	}
 	if dataCommit.Status != CommitStatusProcessing || dataCommit.CacheTaskID == "" || dataCommit.StatusError != "" {
 		t.Fatalf("unexpected dataCommit: %+v", dataCommit)
@@ -110,7 +110,7 @@ func TestCreateVolumeRootfsAndOutboxPayloads(t *testing.T) {
 		dataPayload.CommitID != string(dataCommit.ID) ||
 		dataPayload.LayerID != dataCommit.LayerID ||
 		dataPayload.ParentLayerID != "" ||
-		dataPayload.DiskSizeBytes != DefaultExt4DiskSizeBytes {
+		dataPayload.DiskSizeBytes != DefaultVolumeMaxBytes {
 		t.Fatalf("unexpected dataPayload: %+v", dataPayload)
 	}
 
@@ -145,7 +145,7 @@ func TestCreateVolumeRootfsAndOutboxPayloads(t *testing.T) {
 	if err := json.Unmarshal(rootfsTask.Payload, &rootfsPayload); err != nil {
 		t.Fatalf("unmarshal rootfsTask payload: %v", err)
 	}
-	wantDiskSize := int64(256 << 20)
+	wantDiskSize := int64(200 << 20)
 	if rootfsPayload.ParentLayerID != baseLayer.ID || rootfsPayload.DiskSizeBytes != wantDiskSize {
 		t.Fatalf("unexpected rootfsPayload: %+v (want parent=%s disk=%d)", rootfsPayload, baseLayer.ID, wantDiskSize)
 	}
@@ -159,10 +159,7 @@ func TestReadExtentPassthrough(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateVolume(): %v", err)
 	}
-	c1, err := env.store.WriteFile(ctx, vol.ID, "main", "/data.bin", []byte("0123456789abcdef"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(): %v", err)
-	}
+	c1 := env.mustWriteAndCommit(t, vol.ID, "main", "/data.bin", []byte("0123456789abcdef"), WritePathOptions{}, CommitOptions{})
 
 	exported, err := env.layers.ExportTree(ctx, c1.LayerID)
 	if err != nil {
@@ -224,14 +221,8 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 		t.Fatalf("CreateVolume(): %v", err)
 	}
 
-	c1, err := env.store.WriteFile(ctx, vol.ID, "main", "/f1.txt", []byte("one"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(c1): %v", err)
-	}
-	c2, err := env.store.WriteFile(ctx, vol.ID, "main", "/f2.txt", []byte("two"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(c2): %v", err)
-	}
+	c1 := env.mustWriteAndCommit(t, vol.ID, "main", "/f1.txt", []byte("one"), WritePathOptions{}, CommitOptions{})
+	c2 := env.mustWriteAndCommit(t, vol.ID, "main", "/f2.txt", []byte("two"), WritePathOptions{}, CommitOptions{})
 
 	t0, err := env.tasks.Get(ctx, c0.CacheTaskID)
 	if err != nil {
@@ -337,17 +328,11 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 		t.Fatalf("RetryCommitCache(success c1) = %v, want ErrConflict", err)
 	}
 
-	c3, err := env.store.WriteFile(ctx, vol.ID, "main", "/f3.txt", []byte("three"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(c3): %v", err)
-	}
+	c3 := env.mustWriteAndCommit(t, vol.ID, "main", "/f3.txt", []byte("three"), WritePathOptions{}, CommitOptions{})
 	if err := env.store.MarkCommitReady(ctx, vol.ID, c3.ID); err != nil {
 		t.Fatalf("MarkCommitReady(c3): %v", err)
 	}
-	c4, err := env.store.WriteFile(ctx, vol.ID, "main", "/f4.txt", []byte("four"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(c4): %v", err)
-	}
+	c4 := env.mustWriteAndCommit(t, vol.ID, "main", "/f4.txt", []byte("four"), WritePathOptions{}, CommitOptions{})
 	t4, err := env.tasks.Get(ctx, c4.CacheTaskID)
 	if err != nil {
 		t.Fatalf("tasks.Get(t4): %v", err)
@@ -366,9 +351,9 @@ func TestCommitExpectedParentAndMergeCAS(t *testing.T) {
 		t.Fatalf("CreateVolume(): %v", err)
 	}
 
-	u1, err := env.store.OpenUpper(ctx, vol.ID, "main")
+	u1, err := env.store.Upper(ctx, vol.ID, "main")
 	if err != nil {
-		t.Fatalf("OpenUpper(u1): %v", err)
+		t.Fatalf("Upper(u1): %v", err)
 	}
 	f1, err := u1.CreateFile(ctx, layer.RootIno, "a.txt", layer.CreateMeta{Mode: 0o644})
 	if err != nil {
@@ -377,41 +362,35 @@ func TestCommitExpectedParentAndMergeCAS(t *testing.T) {
 	if _, err := u1.WriteAt(ctx, f1.Ino, []byte("a"), 0); err != nil {
 		t.Fatalf("u1.WriteAt: %v", err)
 	}
+	if err := u1.Close(ctx); err != nil {
+		t.Fatalf("u1.Close: %v", err)
+	}
 
-	u2, err := env.store.OpenUpper(ctx, vol.ID, "main")
+	c1, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{ExpectedParent: c0.ID, Message: "c1"})
 	if err != nil {
-		t.Fatalf("OpenUpper(u2): %v", err)
+		t.Fatalf("Commit(ExpectedParent=c0): %v", err)
 	}
-	f2, err := u2.CreateFile(ctx, layer.RootIno, "b.txt", layer.CreateMeta{Mode: 0o644})
+
+	bAfterC1, err := env.store.GetBranch(ctx, vol.ID, "main")
+	if err != nil || bAfterC1.CommitID != c1.ID {
+		t.Fatalf("branch main head = (%+v, %v), want %s", bAfterC1, err, c1.ID)
+	}
+	if _, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{ExpectedParent: c0.ID, Message: "stale"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Commit(stale ExpectedParent) = %v, want ErrConflict", err)
+	}
+	metaPre, err := env.layers.StatLayer(ctx, bAfterC1.UpperLayerID)
+	if err != nil || metaPre.State != layer.StateWritable {
+		t.Fatalf("upper layer after pre-check conflict = (%+v, %v), want writable", metaPre, err)
+	}
+
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/pending.txt", []byte("keep-me"), WritePathOptions{}); err != nil {
+		t.Fatalf("WriteFile(/pending.txt): %v", err)
+	}
+	bBeforeRace, err := env.store.GetBranch(ctx, vol.ID, "main")
 	if err != nil {
-		t.Fatalf("u2.CreateFile: %v", err)
+		t.Fatalf("GetBranch(before race): %v", err)
 	}
-	if _, err := u2.WriteAt(ctx, f2.Ino, []byte("b"), 0); err != nil {
-		t.Fatalf("u2.WriteAt: %v", err)
-	}
-
-	c1, err := env.store.Commit(ctx, vol.ID, "main", u1, CommitOptions{ExpectedParent: c0.ID, Message: "c1"})
-	if err != nil {
-		t.Fatalf("Commit(u1, ExpectedParent=c0): %v", err)
-	}
-
-	if _, err := env.store.Commit(ctx, vol.ID, "main", u2, CommitOptions{ExpectedParent: c0.ID, Message: "stale"}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("Commit(u2, stale ExpectedParent) = %v, want ErrConflict", err)
-	}
-	if err := u2.Close(ctx); err != nil {
-		t.Fatalf("u2.Close(): %v", err)
-	}
-
-	b, err := env.store.GetBranch(ctx, vol.ID, "main")
-	if err != nil || b.CommitID != c1.ID {
-		t.Fatalf("branch main head = (%+v, %v), want %s", b, err, c1.ID)
-	}
-
-	uRace, err := env.store.OpenUpper(ctx, vol.ID, "main")
-	if err != nil {
-		t.Fatalf("OpenUpper(uRace): %v", err)
-	}
-	raceLayerID := uRace.LayerID()
+	raceLayerID := bBeforeRace.UpperLayerID
 
 	lockTx, err := env.pool.Begin(ctx)
 	if err != nil {
@@ -424,7 +403,7 @@ func TestCommitExpectedParentAndMergeCAS(t *testing.T) {
 
 	commitErrCh := make(chan error, 1)
 	go func() {
-		_, err := env.store.Commit(ctx, vol.ID, "main", uRace, CommitOptions{ExpectedParent: c1.ID, Message: "race"})
+		_, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{ExpectedParent: c1.ID, Message: "race"})
 		commitErrCh <- err
 	}()
 
@@ -448,8 +427,22 @@ func TestCommitExpectedParentAndMergeCAS(t *testing.T) {
 	if err := <-commitErrCh; !errors.Is(err, ErrConflict) {
 		t.Fatalf("post-seal CAS Commit = %v, want ErrConflict", err)
 	}
-	if !uRace.closed {
-		t.Fatalf("expected uRace to be closed after post-seal tx error")
+	bAfterRace, err := env.store.GetBranch(ctx, vol.ID, "main")
+	if err != nil {
+		t.Fatalf("GetBranch(after race): %v", err)
+	}
+	if bAfterRace.UpperLayerID == raceLayerID || !bAfterRace.UpperDirty {
+		t.Fatalf("expected recovered writable upper layer != %s with UpperDirty=true, got %+v", raceLayerID, bAfterRace)
+	}
+	metaRecovered, err := env.layers.StatLayer(ctx, bAfterRace.UpperLayerID)
+	if err != nil || metaRecovered.State != layer.StateWritable {
+		t.Fatalf("recovered upper layer state = (%+v, %v), want writable", metaRecovered, err)
+	}
+	if got := env.mustReadFile(t, vol.ID, "main", "/pending.txt"); got != "keep-me" {
+		t.Fatalf("recovered upper /pending.txt = %q, want keep-me", got)
+	}
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/after-race.txt", []byte("ok"), WritePathOptions{}); err != nil {
+		t.Fatalf("WriteFile after post-seal recovery failed: %v", err)
 	}
 	env.waitReclaim()
 	env.assertLayerMissing(t, raceLayerID)
@@ -460,10 +453,7 @@ func TestCommitExpectedParentAndMergeCAS(t *testing.T) {
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "ff-src", string(c1.ID)); err != nil {
 		t.Fatalf("CreateBranch(ff-src): %v", err)
 	}
-	ffOther, err := env.store.WriteFile(ctx, vol.ID, "ff-src", "/other.txt", []byte("x"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(ff-src): %v", err)
-	}
+	ffOther := env.mustWriteAndCommit(t, vol.ID, "ff-src", "/other.txt", []byte("x"), WritePathOptions{}, CommitOptions{})
 
 	lockTx2, err := env.pool.Begin(ctx)
 	if err != nil {
@@ -556,7 +546,11 @@ func TestMountGatingLeasesAndActiveMountProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireMount(rw): %v", err)
 	}
-	if mRW.CommitID != c0.ID || mRW.LayerID != c0.LayerID || mRW.Mode != MountModeRW || mRW.HolderKind != MountHolderSandbox || mRW.HolderID != "sb-1" {
+	mainBranch, err := env.store.GetBranch(ctx, vol.ID, "main")
+	if err != nil {
+		t.Fatalf("GetBranch(main): %v", err)
+	}
+	if mRW.CommitID != c0.ID || mRW.LayerID != c0.LayerID || mRW.UpperLayerID != mainBranch.UpperLayerID || mRW.UpperDirty != mainBranch.UpperDirty || mRW.Mode != MountModeRW || mRW.HolderKind != MountHolderSandbox || mRW.HolderID != "sb-1" {
 		t.Fatalf("unexpected mRW: %+v", mRW)
 	}
 
@@ -609,7 +603,7 @@ func TestMountGatingLeasesAndActiveMountProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HeartbeatMount(): %v", err)
 	}
-	if !hbRW.ExpiresAt.After(mRW.ExpiresAt) || hbRW.CommitID != c0.ID || hbRW.LayerID != c0.LayerID {
+	if !hbRW.ExpiresAt.After(mRW.ExpiresAt) || hbRW.CommitID != c0.ID || hbRW.LayerID != c0.LayerID || hbRW.UpperLayerID != mainBranch.UpperLayerID {
 		t.Fatalf("unexpected hbRW: %+v", hbRW)
 	}
 
@@ -618,6 +612,9 @@ func TestMountGatingLeasesAndActiveMountProtection(t *testing.T) {
 	}
 	if _, err := env.store.ResetBranch(ctx, vol.ID, "main", string(c0.ID), ResetBranchOptions{}); !errors.Is(err, ErrMountActive) {
 		t.Fatalf("ResetBranch with active mounts = %v, want ErrMountActive", err)
+	}
+	if _, err := env.store.DiscardUpper(ctx, vol.ID, "main"); !errors.Is(err, ErrMountActive) {
+		t.Fatalf("DiscardUpper with active mounts = %v, want ErrMountActive", err)
 	}
 
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "feat", "main"); err != nil {
@@ -698,9 +695,9 @@ func TestUpperWriteFilesBatchNetQuota(t *testing.T) {
 		t.Fatalf("CreateVolume(): %v", err)
 	}
 
-	upper, err := env.store.OpenUpper(ctx, vol.ID, "main")
+	upper, err := env.store.Upper(ctx, vol.ID, "main")
 	if err != nil {
-		t.Fatalf("OpenUpper(): %v", err)
+		t.Fatalf("Upper(): %v", err)
 	}
 	defer func() {
 		_ = upper.Close(context.Background())
@@ -753,7 +750,10 @@ func TestUpperWriteFilesBatchNetQuota(t *testing.T) {
 		t.Fatalf("usage after truncate+append batch = %d, want 5", u.Bytes)
 	}
 
-	c, err := env.store.Commit(ctx, vol.ID, "main", upper, CommitOptions{Message: "batch"})
+	if err := upper.Sync(ctx); err != nil {
+		t.Fatalf("upper.Sync(): %v", err)
+	}
+	c, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "batch"})
 	if err != nil {
 		t.Fatalf("Commit(): %v", err)
 	}
@@ -780,10 +780,7 @@ func TestDurableReclaimPendingFailedAndProcessing(t *testing.T) {
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "b-pending", "main"); err != nil {
 		t.Fatalf("CreateBranch(b-pending): %v", err)
 	}
-	cPending, err := env.store.WriteFile(ctx, vol.ID, "b-pending", "/p.txt", []byte("pending"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(b-pending): %v", err)
-	}
+	cPending := env.mustWriteAndCommit(t, vol.ID, "b-pending", "/p.txt", []byte("pending"), WritePathOptions{}, CommitOptions{})
 	if err := env.store.DeleteBranch(ctx, vol.ID, "b-pending"); err != nil {
 		t.Fatalf("DeleteBranch(b-pending): %v", err)
 	}
@@ -800,10 +797,7 @@ func TestDurableReclaimPendingFailedAndProcessing(t *testing.T) {
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "b-failed", "main"); err != nil {
 		t.Fatalf("CreateBranch(b-failed): %v", err)
 	}
-	cFailed, err := env.store.WriteFile(ctx, vol.ID, "b-failed", "/f.txt", []byte("failed"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(b-failed): %v", err)
-	}
+	cFailed := env.mustWriteAndCommit(t, vol.ID, "b-failed", "/f.txt", []byte("failed"), WritePathOptions{}, CommitOptions{})
 	if _, err := env.pool.Exec(ctx, `UPDATE task.tasks SET status = 'failed', last_error = 'boom' WHERE id = $1`, string(cFailed.CacheTaskID)); err != nil {
 		t.Fatalf("mark cFailed task failed: %v", err)
 	}
@@ -819,10 +813,7 @@ func TestDurableReclaimPendingFailedAndProcessing(t *testing.T) {
 	if _, err := env.store.CreateBranch(ctx, vol.ID, "b-proc", "main"); err != nil {
 		t.Fatalf("CreateBranch(b-proc): %v", err)
 	}
-	cProc, err := env.store.WriteFile(ctx, vol.ID, "b-proc", "/proc.txt", []byte("proc"), WritePathOptions{})
-	if err != nil {
-		t.Fatalf("WriteFile(b-proc): %v", err)
-	}
+	cProc := env.mustWriteAndCommit(t, vol.ID, "b-proc", "/proc.txt", []byte("proc"), WritePathOptions{}, CommitOptions{})
 
 	startedCh := make(chan struct{})
 	releaseCh := make(chan struct{})

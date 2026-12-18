@@ -17,6 +17,7 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 	if err := validateQuota(opts.Quota); err != nil {
 		return Volume{}, Commit{}, err
 	}
+	quota := s.normalizeQuota(opts.Quota)
 
 	kind := opts.Kind
 	if kind == "" {
@@ -45,10 +46,10 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 		if opts.Rootfs.BaseUsage.Bytes < 0 || opts.Rootfs.BaseUsage.Files < 0 {
 			return Volume{}, Commit{}, fmt.Errorf("%w: rootfs base usage must not be negative", ErrInvalidInput)
 		}
-		if opts.Quota.MaxBytes > 0 && opts.Rootfs.BaseUsage.Bytes > opts.Quota.MaxBytes {
+		if quota.MaxBytes > 0 && opts.Rootfs.BaseUsage.Bytes > quota.MaxBytes {
 			return Volume{}, Commit{}, ErrQuotaExceeded
 		}
-		if opts.Quota.MaxFiles > 0 && opts.Rootfs.BaseUsage.Files > opts.Quota.MaxFiles {
+		if quota.MaxFiles > 0 && opts.Rootfs.BaseUsage.Files > quota.MaxFiles {
 			return Volume{}, Commit{}, ErrQuotaExceeded
 		}
 		imageRef = opts.Rootfs.ImageRef
@@ -95,7 +96,13 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 		return Volume{}, Commit{}, mapLayerErr(err)
 	}
 	if _, err := s.layers.Seal(ctx, layerMeta.ID); err != nil {
-		_ = s.layers.Delete(context.Background(), layerMeta.ID)
+		s.cleanupLayerNowOrReclaim(layerMeta.ID)
+		return Volume{}, Commit{}, mapLayerErr(err)
+	}
+
+	upperMeta, err := s.layers.Clone(ctx, layerMeta.ID)
+	if err != nil {
+		s.cleanupLayerNowOrReclaim(layerMeta.ID)
 		return Volume{}, Commit{}, mapLayerErr(err)
 	}
 
@@ -104,7 +111,6 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 		commitRow sqlcgen.VolumeCommit
 	)
 	now := s.nowNS()
-	diskSize := s.ext4DiskSizeBytes(opts.Quota.MaxBytes)
 	err = s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		var err error
 		volRow, err = q.InsertVolume(ctx, sqlcgen.InsertVolumeParams{
@@ -113,8 +119,8 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 			Kind:          string(kind),
 			ImageRef:      imageRef,
 			DefaultBranch: defaultBranch,
-			MaxBytes:      opts.Quota.MaxBytes,
-			MaxFiles:      opts.Quota.MaxFiles,
+			MaxBytes:      quota.MaxBytes,
+			MaxFiles:      quota.MaxFiles,
 			CreatedAtNs:   now,
 			UpdatedAtNs:   now,
 		})
@@ -125,7 +131,7 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 			return err
 		}
 
-		cacheTask, err := s.enqueueBuildCacheTx(ctx, tx, volID, commitID, layerMeta.ID, parentLayerID, diskSize, "")
+		cacheTask, err := s.enqueueBuildCacheTx(ctx, tx, volID, commitID, layerMeta.ID, parentLayerID, quota.MaxBytes, "")
 		if err != nil {
 			return err
 		}
@@ -150,18 +156,21 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 		}
 
 		_, err = q.InsertBranch(ctx, sqlcgen.InsertBranchParams{
-			VolumeID:    string(volID),
-			Name:        defaultBranch,
-			CommitID:    string(commitID),
-			CreatedAtNs: now,
-			UpdatedAtNs: now,
+			VolumeID:     string(volID),
+			Name:         defaultBranch,
+			CommitID:     string(commitID),
+			CreatedAtNs:  now,
+			UpdatedAtNs:  now,
+			UpperLayerID: string(upperMeta.ID),
+			UpperBytes:   initialUsage.Bytes,
+			UpperFiles:   initialUsage.Files,
+			UpperDirty:   false,
 		})
 		return err
 	})
 	if err != nil {
-		if delErr := s.layers.Delete(context.Background(), layerMeta.ID); delErr != nil && !errors.Is(delErr, layer.ErrNotFound) {
-			s.enqueueStandaloneReclaim(layerMeta.ID)
-		}
+		s.cleanupLayerNowOrReclaim(upperMeta.ID)
+		s.cleanupLayerNowOrReclaim(layerMeta.ID)
 		return Volume{}, Commit{}, err
 	}
 
@@ -221,6 +230,7 @@ func (s *pgStore) UpdateQuota(ctx context.Context, id VolumeID, quota Quota) (Vo
 	if err := ctx.Err(); err != nil {
 		return Volume{}, err
 	}
+	quota = s.normalizeQuota(quota)
 
 	var row sqlcgen.VolumeVolume
 	err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
@@ -253,7 +263,7 @@ func (s *pgStore) DeleteVolume(ctx context.Context, id VolumeID) error {
 		return err
 	}
 
-	return s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
+	err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		if _, err := q.GetVolumeForUpdate(ctx, string(id)); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
@@ -274,13 +284,25 @@ func (s *pgStore) DeleteVolume(ctx context.Context, id VolumeID) error {
 		if activeMounts > 0 {
 			return ErrMountActive
 		}
-		layers, err := q.ListVolumeLayersForReclaim(ctx, string(id))
+		commitLayers, err := q.ListVolumeLayersForReclaim(ctx, string(id))
+		if err != nil {
+			return err
+		}
+		upperLayers, err := q.ListVolumeBranchUppersForReclaim(ctx, string(id))
 		if err != nil {
 			return err
 		}
 		if _, err := q.DeleteVolume(ctx, string(id)); err != nil {
 			return err
 		}
-		return s.scheduleReclaimTx(ctx, tx, reclaimTargetsFromVolumeLayers(layers))
+		targets := make([]reclaimTarget, 0, len(upperLayers)+len(commitLayers))
+		targets = append(targets, reclaimTargetsFromLayerIDs(upperLayers)...)
+		targets = append(targets, reclaimTargetsFromVolumeLayers(commitLayers)...)
+		return s.scheduleReclaimTx(ctx, tx, targets)
 	})
+	if err != nil {
+		return err
+	}
+	s.removeVolumeDeltaDir(id)
+	return nil
 }

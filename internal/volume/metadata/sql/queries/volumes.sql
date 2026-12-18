@@ -28,6 +28,12 @@ SET max_bytes = $2, max_files = $3, updated_at_ns = $4
 WHERE id = $1
 RETURNING id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns, kind, image_ref;
 
+-- name: ListVolumeBranchUppersForReclaim :many
+SELECT upper_layer_id
+FROM volume.branches
+WHERE volume_id = $1 AND upper_layer_id <> ''
+ORDER BY name ASC;
+
 -- name: DeleteVolume :execrows
 DELETE FROM volume.volumes
 WHERE id = $1;

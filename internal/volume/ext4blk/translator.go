@@ -11,8 +11,24 @@ import (
 
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/layercache/ext4meta"
-	"github.com/starsrc/bowl/internal/volume"
 )
+
+type UpperWriter interface {
+	CreateFile(ctx context.Context, dirIno layer.Ino, name string, meta layer.CreateMeta) (layer.Attr, error)
+	Mkdir(ctx context.Context, dirIno layer.Ino, name string, meta layer.CreateMeta) (layer.Attr, error)
+	Symlink(ctx context.Context, dirIno layer.Ino, name, target string, meta layer.CreateMeta) (layer.Attr, error)
+	Mknod(ctx context.Context, dirIno layer.Ino, name string, kind layer.Kind, meta layer.CreateMeta) (layer.Attr, error)
+	Link(ctx context.Context, dirIno layer.Ino, name string, targetIno layer.Ino) (layer.Attr, error)
+	Unlink(ctx context.Context, dirIno layer.Ino, name string) error
+	Rmdir(ctx context.Context, dirIno layer.Ino, name string) error
+	Rename(ctx context.Context, oldDirIno layer.Ino, oldName string, newDirIno layer.Ino, newName string) error
+	WriteFilesBatch(ctx context.Context, writes []layer.FileDataWrite) error
+	SetAttr(ctx context.Context, ino layer.Ino, in layer.SetAttrInput) (layer.Attr, error)
+	SetXattr(ctx context.Context, ino layer.Ino, name string, value []byte) error
+	RemoveXattr(ctx context.Context, ino layer.Ino, name string) error
+	QuotaLimits() (maxBytes, maxFiles int64)
+	CurrentUsage() (usedBytes, usedFiles int64)
+}
 
 type upperLink struct {
 	parent layer.Ino
@@ -156,9 +172,52 @@ func (t *upperTracker) depthOfDir(dir layer.Ino) int {
 	return depth
 }
 
+func checkReplayQuota(upper UpperWriter, prevManifest *ext4meta.BaseManifest, curFS *ParsedFS) error {
+	maxBytes, maxFiles := upper.QuotaLimits()
+	if maxBytes <= 0 && maxFiles <= 0 {
+		return nil
+	}
+
+	var curFiles, curBytes int64
+	for ext4Ino, ino := range curFS.ByExt4Ino {
+		if ext4Ino == ext4meta.RootIno {
+			continue
+		}
+		curFiles++
+		if ino.Kind == layer.KindRegular && ino.Size > 0 {
+			curBytes += ino.Size
+		}
+	}
+
+	var prevFiles, prevBytes int64
+	if prevManifest != nil {
+		for i := range prevManifest.Entries {
+			e := &prevManifest.Entries[i]
+			if e.Ext4Ino == ext4meta.RootIno || e.LayerIno == layer.RootIno {
+				continue
+			}
+			prevFiles++
+			if e.Attr.Kind == layer.KindRegular && e.Attr.Size > 0 {
+				prevBytes += e.Attr.Size
+			}
+		}
+	}
+
+	usedBytes, usedFiles := upper.CurrentUsage()
+	deltaFiles := curFiles - prevFiles
+	if maxFiles > 0 && deltaFiles > 0 && (usedFiles >= maxFiles || deltaFiles > maxFiles-usedFiles) {
+		return ErrQuotaExceeded
+	}
+	deltaBytes := curBytes - prevBytes
+	if maxBytes > 0 && deltaBytes > 0 && (usedBytes >= maxBytes || deltaBytes > maxBytes-usedBytes) {
+		return ErrQuotaExceeded
+	}
+	return nil
+}
+
 func ReplayDiffToUpper(
 	ctx context.Context,
-	upper *volume.Upper,
+	upper UpperWriter,
 	prevManifest *ext4meta.BaseManifest,
 	snap *FrozenSnapshot,
 ) (*ext4meta.BaseManifest, error) {
@@ -177,6 +236,9 @@ func ReplayDiffToUpper(
 
 	curFS, err := ReadFS(snap)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkReplayQuota(upper, prevManifest, curFS); err != nil {
 		return nil, err
 	}
 
@@ -604,7 +666,7 @@ func regularContentChanged(cur *ParsedInode, prev *ext4meta.ManifestEntry, snap 
 
 func syncXattrs(
 	ctx context.Context,
-	upper *volume.Upper,
+	upper UpperWriter,
 	ino layer.Ino,
 	prev map[string][]byte,
 	cur map[string][]byte,

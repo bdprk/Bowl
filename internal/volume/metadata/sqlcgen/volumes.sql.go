@@ -117,6 +117,33 @@ func (q *Queries) InsertVolume(ctx context.Context, arg InsertVolumeParams) (Vol
 	return i, err
 }
 
+const listVolumeBranchUppersForReclaim = `-- name: ListVolumeBranchUppersForReclaim :many
+SELECT upper_layer_id
+FROM volume.branches
+WHERE volume_id = $1 AND upper_layer_id <> ''
+ORDER BY name ASC
+`
+
+func (q *Queries) ListVolumeBranchUppersForReclaim(ctx context.Context, volumeID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listVolumeBranchUppersForReclaim, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var upper_layer_id string
+		if err := rows.Scan(&upper_layer_id); err != nil {
+			return nil, err
+		}
+		items = append(items, upper_layer_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listVolumes = `-- name: ListVolumes :many
 SELECT id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns, kind, image_ref
 FROM volume.volumes
