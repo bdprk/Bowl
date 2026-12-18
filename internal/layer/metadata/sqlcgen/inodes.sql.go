@@ -151,6 +151,57 @@ func (q *Queries) GetInodeForUpdate(ctx context.Context, id int64) (LayerInode, 
 	return i, err
 }
 
+const getInodesByIDs = `-- name: GetInodesByIDs :many
+SELECT
+    id, ref_count, ino, kind, mode, uid, gid, nlink, size, rdev,
+    atime_ns, mtime_ns, ctime_ns, parent_ino, entry_count, dir_root_id,
+    symlink_target, xattrs, extents, object_keys
+FROM layer.inodes
+WHERE id = ANY($1::BIGINT[])
+ORDER BY ino ASC
+`
+
+func (q *Queries) GetInodesByIDs(ctx context.Context, ids []int64) ([]LayerInode, error) {
+	rows, err := q.db.Query(ctx, getInodesByIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LayerInode{}
+	for rows.Next() {
+		var i LayerInode
+		if err := rows.Scan(
+			&i.ID,
+			&i.RefCount,
+			&i.Ino,
+			&i.Kind,
+			&i.Mode,
+			&i.Uid,
+			&i.Gid,
+			&i.Nlink,
+			&i.Size,
+			&i.Rdev,
+			&i.AtimeNs,
+			&i.MtimeNs,
+			&i.CtimeNs,
+			&i.ParentIno,
+			&i.EntryCount,
+			&i.DirRootID,
+			&i.SymlinkTarget,
+			&i.Xattrs,
+			&i.Extents,
+			&i.ObjectKeys,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const incInodeRefs = `-- name: IncInodeRefs :exec
 WITH input AS (
     SELECT k.id, SUM(d.delta)::BIGINT AS delta

@@ -139,6 +139,29 @@ type DiffEntry struct {
 	NewKind Kind
 }
 
+type ExportedInode struct {
+	Attr          Attr
+	ParentIno     Ino
+	SymlinkTarget string
+	Xattrs        map[string][]byte
+	Extents       []FileExtent
+	Entries       []DirEntry
+}
+
+type TreeDelta struct {
+	SameTree    bool
+	DeletedInos []Ino
+	Upserted    []ExportedInode
+}
+
+type FileDataWrite struct {
+	Ino     Ino
+	Offset  int64
+	Size    int64
+	Reader  io.Reader
+	Replace bool
+}
+
 type Options struct {
 	DB            *pgxpool.Pool
 	Objects       objectstore.Store
@@ -189,8 +212,12 @@ type Store interface {
 	WriteAt(ctx context.Context, id LayerID, ino Ino, src []byte, off int64) (int, error)
 	Truncate(ctx context.Context, id LayerID, ino Ino, size int64) error
 	WriteFile(ctx context.Context, id LayerID, ino Ino, r io.Reader) (int64, error)
+	WriteFilesBatch(ctx context.Context, id LayerID, writes []FileDataWrite) error
 
 	Diff(ctx context.Context, baseID, targetID LayerID, subpath string) ([]DiffEntry, error)
+	ExportTree(ctx context.Context, id LayerID) ([]ExportedInode, error)
+	ExportTreeDelta(ctx context.Context, baseID, targetID LayerID) (TreeDelta, error)
+	ReadExtent(ctx context.Context, ext FileExtent, dst []byte, relOff int64) (int, error)
 }
 
 var _ Store = (*pgStore)(nil)

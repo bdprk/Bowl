@@ -3,8 +3,10 @@ package volume
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/volume/metadata/sqlcgen"
 )
 
@@ -14,6 +16,46 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 	}
 	if err := validateQuota(opts.Quota); err != nil {
 		return Volume{}, Commit{}, err
+	}
+
+	kind := opts.Kind
+	if kind == "" {
+		kind = VolumeKindData
+	}
+	var (
+		imageRef      string
+		parentLayerID layer.LayerID
+		initialUsage  Usage
+	)
+	switch kind {
+	case VolumeKindData:
+		if opts.Rootfs != nil {
+			return Volume{}, Commit{}, fmt.Errorf("%w: rootfs source is only valid for rootfs volumes", ErrInvalidInput)
+		}
+	case VolumeKindRootfs:
+		if opts.Rootfs == nil {
+			return Volume{}, Commit{}, fmt.Errorf("%w: rootfs source is required for rootfs volumes", ErrInvalidInput)
+		}
+		if err := validateNonEmptyText("image_ref", opts.Rootfs.ImageRef); err != nil {
+			return Volume{}, Commit{}, err
+		}
+		if err := layer.ValidateLayerID(opts.Rootfs.BaseLayerID); err != nil {
+			return Volume{}, Commit{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
+		if opts.Rootfs.BaseUsage.Bytes < 0 || opts.Rootfs.BaseUsage.Files < 0 {
+			return Volume{}, Commit{}, fmt.Errorf("%w: rootfs base usage must not be negative", ErrInvalidInput)
+		}
+		if opts.Quota.MaxBytes > 0 && opts.Rootfs.BaseUsage.Bytes > opts.Quota.MaxBytes {
+			return Volume{}, Commit{}, ErrQuotaExceeded
+		}
+		if opts.Quota.MaxFiles > 0 && opts.Rootfs.BaseUsage.Files > opts.Quota.MaxFiles {
+			return Volume{}, Commit{}, ErrQuotaExceeded
+		}
+		imageRef = opts.Rootfs.ImageRef
+		parentLayerID = opts.Rootfs.BaseLayerID
+		initialUsage = opts.Rootfs.BaseUsage
+	default:
+		return Volume{}, Commit{}, fmt.Errorf("%w: invalid volume kind %q", ErrInvalidInput, kind)
 	}
 
 	volID := opts.ID
@@ -43,13 +85,18 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 		return Volume{}, Commit{}, err
 	}
 
-	layerMeta, err := s.layers.Create(ctx)
+	var layerMeta layer.LayerMeta
+	if kind == VolumeKindRootfs {
+		layerMeta, err = s.layers.Clone(ctx, parentLayerID)
+	} else {
+		layerMeta, err = s.layers.Create(ctx)
+	}
 	if err != nil {
-		return Volume{}, Commit{}, err
+		return Volume{}, Commit{}, mapLayerErr(err)
 	}
 	if _, err := s.layers.Seal(ctx, layerMeta.ID); err != nil {
 		_ = s.layers.Delete(context.Background(), layerMeta.ID)
-		return Volume{}, Commit{}, err
+		return Volume{}, Commit{}, mapLayerErr(err)
 	}
 
 	var (
@@ -57,11 +104,14 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 		commitRow sqlcgen.VolumeCommit
 	)
 	now := s.nowNS()
-	err = s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	diskSize := s.ext4DiskSizeBytes(opts.Quota.MaxBytes)
+	err = s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		var err error
 		volRow, err = q.InsertVolume(ctx, sqlcgen.InsertVolumeParams{
 			ID:            string(volID),
 			Name:          opts.Name,
+			Kind:          string(kind),
+			ImageRef:      imageRef,
 			DefaultBranch: defaultBranch,
 			MaxBytes:      opts.Quota.MaxBytes,
 			MaxFiles:      opts.Quota.MaxFiles,
@@ -75,6 +125,11 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 			return err
 		}
 
+		cacheTask, err := s.enqueueBuildCacheTx(ctx, tx, volID, commitID, layerMeta.ID, parentLayerID, diskSize, "")
+		if err != nil {
+			return err
+		}
+
 		commitRow, err = q.InsertCommit(ctx, sqlcgen.InsertCommitParams{
 			ID:            string(commitID),
 			VolumeID:      string(volID),
@@ -83,9 +138,12 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 			MergedSubpath: "",
 			Message:       opts.Message,
 			Author:        opts.Author,
-			SnapshotBytes: 0,
-			SnapshotFiles: 0,
+			SnapshotBytes: initialUsage.Bytes,
+			SnapshotFiles: initialUsage.Files,
 			CreatedAtNs:   now,
+			Status:        string(CommitStatusProcessing),
+			CacheTaskID:   string(cacheTask.ID),
+			StatusError:   "",
 		})
 		if err != nil {
 			return err
@@ -101,7 +159,9 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 		return err
 	})
 	if err != nil {
-		_ = s.layers.Delete(context.Background(), layerMeta.ID)
+		if delErr := s.layers.Delete(context.Background(), layerMeta.ID); delErr != nil && !errors.Is(delErr, layer.ErrNotFound) {
+			s.enqueueStandaloneReclaim(layerMeta.ID)
+		}
 		return Volume{}, Commit{}, err
 	}
 
@@ -163,7 +223,7 @@ func (s *pgStore) UpdateQuota(ctx context.Context, id VolumeID, quota Quota) (Vo
 	}
 
 	var row sqlcgen.VolumeVolume
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		var err error
 		row, err = q.UpdateVolumeQuota(ctx, sqlcgen.UpdateVolumeQuotaParams{
 			ID:          string(id),
@@ -193,25 +253,34 @@ func (s *pgStore) DeleteVolume(ctx context.Context, id VolumeID) error {
 		return err
 	}
 
-	var layerIDs []string
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	return s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		if _, err := q.GetVolumeForUpdate(ctx, string(id)); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
 			return err
 		}
-		var err error
-		layerIDs, err = q.ListVolumeLayerIDs(ctx, string(id))
+		now := s.nowNS()
+		if _, err := q.DeleteExpiredMounts(ctx, now); err != nil {
+			return err
+		}
+		activeMounts, err := q.CountActiveVolumeMounts(ctx, sqlcgen.CountActiveVolumeMountsParams{
+			VolumeID:    string(id),
+			ExpiresAtNs: now,
+		})
 		if err != nil {
 			return err
 		}
-		_, err = q.DeleteVolume(ctx, string(id))
-		return err
+		if activeMounts > 0 {
+			return ErrMountActive
+		}
+		layers, err := q.ListVolumeLayersForReclaim(ctx, string(id))
+		if err != nil {
+			return err
+		}
+		if _, err := q.DeleteVolume(ctx, string(id)); err != nil {
+			return err
+		}
+		return s.scheduleReclaimTx(ctx, tx, reclaimTargetsFromVolumeLayers(layers))
 	})
-	if err != nil {
-		return err
-	}
-	s.enqueueLayerDeletes(layerIDs)
-	return nil
 }

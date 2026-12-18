@@ -23,7 +23,7 @@ func (q *Queries) DeleteVolume(ctx context.Context, id string) (int64, error) {
 }
 
 const getVolume = `-- name: GetVolume :one
-SELECT id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns
+SELECT id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns, kind, image_ref
 FROM volume.volumes
 WHERE id = $1
 `
@@ -39,12 +39,14 @@ func (q *Queries) GetVolume(ctx context.Context, id string) (VolumeVolume, error
 		&i.MaxFiles,
 		&i.CreatedAtNs,
 		&i.UpdatedAtNs,
+		&i.Kind,
+		&i.ImageRef,
 	)
 	return i, err
 }
 
 const getVolumeForUpdate = `-- name: GetVolumeForUpdate :one
-SELECT id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns
+SELECT id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns, kind, image_ref
 FROM volume.volumes
 WHERE id = $1
 FOR UPDATE
@@ -61,17 +63,19 @@ func (q *Queries) GetVolumeForUpdate(ctx context.Context, id string) (VolumeVolu
 		&i.MaxFiles,
 		&i.CreatedAtNs,
 		&i.UpdatedAtNs,
+		&i.Kind,
+		&i.ImageRef,
 	)
 	return i, err
 }
 
 const insertVolume = `-- name: InsertVolume :one
 INSERT INTO volume.volumes (
-    id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns
+    id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns, kind, image_ref
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
+    $1, $2, $3, $4, $5, $6, $7, $8, $9
 )
-RETURNING id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns
+RETURNING id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns, kind, image_ref
 `
 
 type InsertVolumeParams struct {
@@ -82,6 +86,8 @@ type InsertVolumeParams struct {
 	MaxFiles      int64
 	CreatedAtNs   int64
 	UpdatedAtNs   int64
+	Kind          string
+	ImageRef      string
 }
 
 func (q *Queries) InsertVolume(ctx context.Context, arg InsertVolumeParams) (VolumeVolume, error) {
@@ -93,6 +99,8 @@ func (q *Queries) InsertVolume(ctx context.Context, arg InsertVolumeParams) (Vol
 		arg.MaxFiles,
 		arg.CreatedAtNs,
 		arg.UpdatedAtNs,
+		arg.Kind,
+		arg.ImageRef,
 	)
 	var i VolumeVolume
 	err := row.Scan(
@@ -103,12 +111,14 @@ func (q *Queries) InsertVolume(ctx context.Context, arg InsertVolumeParams) (Vol
 		&i.MaxFiles,
 		&i.CreatedAtNs,
 		&i.UpdatedAtNs,
+		&i.Kind,
+		&i.ImageRef,
 	)
 	return i, err
 }
 
 const listVolumes = `-- name: ListVolumes :many
-SELECT id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns
+SELECT id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns, kind, image_ref
 FROM volume.volumes
 ORDER BY created_at_ns ASC, id ASC
 `
@@ -130,6 +140,8 @@ func (q *Queries) ListVolumes(ctx context.Context) ([]VolumeVolume, error) {
 			&i.MaxFiles,
 			&i.CreatedAtNs,
 			&i.UpdatedAtNs,
+			&i.Kind,
+			&i.ImageRef,
 		); err != nil {
 			return nil, err
 		}
@@ -145,7 +157,7 @@ const updateVolumeQuota = `-- name: UpdateVolumeQuota :one
 UPDATE volume.volumes
 SET max_bytes = $2, max_files = $3, updated_at_ns = $4
 WHERE id = $1
-RETURNING id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns
+RETURNING id, name, default_branch, max_bytes, max_files, created_at_ns, updated_at_ns, kind, image_ref
 `
 
 type UpdateVolumeQuotaParams struct {
@@ -171,6 +183,8 @@ func (q *Queries) UpdateVolumeQuota(ctx context.Context, arg UpdateVolumeQuotaPa
 		&i.MaxFiles,
 		&i.CreatedAtNs,
 		&i.UpdatedAtNs,
+		&i.Kind,
+		&i.ImageRef,
 	)
 	return i, err
 }

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
 	"github.com/starsrc/bowl/internal/volume/metadata"
 	"github.com/starsrc/bowl/internal/volume/metadata/sqlcgen"
@@ -57,8 +58,8 @@ func TestMigrateIdempotentAndConcurrent(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM volume.schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("schema_migrations count = %d, want 1", count)
+	if count != 2 {
+		t.Fatalf("schema_migrations count = %d, want 2", count)
 	}
 }
 
@@ -79,15 +80,17 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 		MaxFiles:      10,
 		CreatedAtNs:   100,
 		UpdatedAtNs:   100,
+		Kind:          "data",
+		ImageRef:      "",
 	})
 	if err != nil {
 		t.Fatalf("InsertVolume vol-1: %v", err)
 	}
-	if v1.ID != "vol-1" || v1.DefaultBranch != "main" || v1.MaxBytes != 1024 || v1.MaxFiles != 10 {
+	if v1.ID != "vol-1" || v1.DefaultBranch != "main" || v1.MaxBytes != 1024 || v1.MaxFiles != 10 || v1.Kind != "data" {
 		t.Fatalf("unexpected v1: %+v", v1)
 	}
 
-	_, err = q.InsertVolume(ctx, sqlcgen.InsertVolumeParams{
+	v2, err := q.InsertVolume(ctx, sqlcgen.InsertVolumeParams{
 		ID:            "vol-2",
 		Name:          "secondary",
 		DefaultBranch: "main",
@@ -95,9 +98,14 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 		MaxFiles:      0,
 		CreatedAtNs:   200,
 		UpdatedAtNs:   200,
+		Kind:          "rootfs",
+		ImageRef:      "alpine:3.20",
 	})
 	if err != nil {
 		t.Fatalf("InsertVolume vol-2: %v", err)
+	}
+	if v2.Kind != "rootfs" || v2.ImageRef != "alpine:3.20" {
+		t.Fatalf("unexpected v2: %+v", v2)
 	}
 
 	gotV1, err := q.GetVolume(ctx, "vol-1")
@@ -133,6 +141,9 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 			SnapshotBytes: ts,
 			SnapshotFiles: 1,
 			CreatedAtNs:   ts,
+			Status:        "processing",
+			CacheTaskID:   "task-" + id,
+			StatusError:   "",
 		})
 		if err != nil {
 			t.Fatalf("InsertCommit %s: %v", id, err)
@@ -151,8 +162,25 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 	insertCommit("vol-2", "v2-c0", "layer-v2-c0", []string{}, "", 1)
 
 	gotM1, err := q.GetCommit(ctx, sqlcgen.GetCommitParams{VolumeID: "vol-1", ID: "m1"})
-	if err != nil || gotM1.MergedSubpath != "/sub" || !slices.Equal(gotM1.ParentIds, []string{"c1", "f1"}) {
+	if err != nil || gotM1.MergedSubpath != "/sub" || !slices.Equal(gotM1.ParentIds, []string{"c1", "f1"}) || gotM1.Status != "processing" || gotM1.CacheTaskID != "task-m1" {
 		t.Fatalf("GetCommit m1 = (%+v, %v)", gotM1, err)
+	}
+
+	n, err := q.MarkCommitFailed(ctx, sqlcgen.MarkCommitFailedParams{VolumeID: "vol-1", ID: "c0", StatusError: "boom"})
+	if err != nil || n != 1 {
+		t.Fatalf("MarkCommitFailed(c0) = (%d, %v), want (1, nil)", n, err)
+	}
+	resetC0, err := q.ResetCommitProcessing(ctx, sqlcgen.ResetCommitProcessingParams{VolumeID: "vol-1", ID: "c0"})
+	if err != nil || resetC0.Status != "processing" || resetC0.StatusError != "" {
+		t.Fatalf("ResetCommitProcessing(c0) = (%+v, %v)", resetC0, err)
+	}
+	n, err = q.MarkCommitReady(ctx, sqlcgen.MarkCommitReadyParams{VolumeID: "vol-1", ID: "c0"})
+	if err != nil || n != 1 {
+		t.Fatalf("MarkCommitReady(c0) = (%d, %v), want (1, nil)", n, err)
+	}
+	n, err = q.MarkCommitFailed(ctx, sqlcgen.MarkCommitFailedParams{VolumeID: "vol-1", ID: "c0", StatusError: "stale"})
+	if err != nil || n != 0 {
+		t.Fatalf("MarkCommitFailed on success commit = (%d, %v), want (0, nil)", n, err)
 	}
 
 	if _, err := q.InsertBranch(ctx, sqlcgen.InsertBranchParams{
@@ -176,6 +204,85 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 		t.Fatalf("InsertTag v1: %v", err)
 	}
 
+	mRW, err := q.InsertMount(ctx, sqlcgen.InsertMountParams{
+		ID:            "mnt-rw-1",
+		VolumeID:      "vol-1",
+		Branch:        "main",
+		Mode:          "rw",
+		HolderKind:    "sandbox",
+		HolderID:      "sb-1",
+		CreatedAtNs:   100,
+		HeartbeatAtNs: 100,
+		ExpiresAtNs:   500,
+	})
+	if err != nil || mRW.ID != "mnt-rw-1" {
+		t.Fatalf("InsertMount rw = (%+v, %v)", mRW, err)
+	}
+	if _, err := q.InsertMount(ctx, sqlcgen.InsertMountParams{
+		ID:            "mnt-rw-2",
+		VolumeID:      "vol-1",
+		Branch:        "main",
+		Mode:          "rw",
+		HolderKind:    "sandbox",
+		HolderID:      "sb-2",
+		CreatedAtNs:   101,
+		HeartbeatAtNs: 101,
+		ExpiresAtNs:   500,
+	}); err == nil {
+		t.Fatalf("expected unique violation on second rw mount")
+	} else {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			t.Fatalf("second rw mount err = %v, want 23505", err)
+		}
+	}
+	if _, err := q.InsertMount(ctx, sqlcgen.InsertMountParams{
+		ID:            "mnt-ro-1",
+		VolumeID:      "vol-1",
+		Branch:        "main",
+		Mode:          "ro",
+		HolderKind:    "fuse",
+		HolderID:      "fuse-1",
+		CreatedAtNs:   102,
+		HeartbeatAtNs: 102,
+		ExpiresAtNs:   200,
+	}); err != nil {
+		t.Fatalf("InsertMount ro = %v", err)
+	}
+
+	gotMount, err := q.GetMount(ctx, "mnt-rw-1")
+	if err != nil || gotMount.HolderID != "sb-1" {
+		t.Fatalf("GetMount = (%+v, %v)", gotMount, err)
+	}
+	hbMount, err := q.HeartbeatMount(ctx, sqlcgen.HeartbeatMountParams{
+		ID:            "mnt-rw-1",
+		HeartbeatAtNs: 250,
+		ExpiresAtNs:   800,
+	})
+	if err != nil || hbMount.ExpiresAtNs != 800 {
+		t.Fatalf("HeartbeatMount = (%+v, %v)", hbMount, err)
+	}
+	volMountCount, err := q.CountActiveVolumeMounts(ctx, sqlcgen.CountActiveVolumeMountsParams{VolumeID: "vol-1", ExpiresAtNs: 250})
+	if err != nil || volMountCount != 1 {
+		t.Fatalf("CountActiveVolumeMounts = (%d, %v), want (1, nil)", volMountCount, err)
+	}
+	branchMountCount, err := q.CountActiveBranchMounts(ctx, sqlcgen.CountActiveBranchMountsParams{VolumeID: "vol-1", Branch: "main", ExpiresAtNs: 250})
+	if err != nil || branchMountCount != 1 {
+		t.Fatalf("CountActiveBranchMounts = (%d, %v), want (1, nil)", branchMountCount, err)
+	}
+	activeMounts, err := q.ListVolumeMounts(ctx, sqlcgen.ListVolumeMountsParams{VolumeID: "vol-1", ExpiresAtNs: 250})
+	if err != nil || len(activeMounts) != 1 || activeMounts[0].ID != "mnt-rw-1" {
+		t.Fatalf("ListVolumeMounts = (%+v, %v)", activeMounts, err)
+	}
+	deletedExpired, err := q.DeleteExpiredMounts(ctx, 250)
+	if err != nil || deletedExpired != 1 {
+		t.Fatalf("DeleteExpiredMounts = (%d, %v), want (1, nil)", deletedExpired, err)
+	}
+	deletedMount, err := q.DeleteMount(ctx, "mnt-rw-1")
+	if err != nil || deletedMount != 1 {
+		t.Fatalf("DeleteMount = (%d, %v), want (1, nil)", deletedMount, err)
+	}
+
 	branches, err := q.ListBranches(ctx, "vol-1")
 	if err != nil || len(branches) != 2 || branches[0].Name != "feature" || branches[1].Name != "main" {
 		t.Fatalf("ListBranches = (%+v, %v)", branches, err)
@@ -196,20 +303,31 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 	if _, err := qtx.GetBranchForUpdate(ctx, sqlcgen.GetBranchForUpdateParams{VolumeID: "vol-1", Name: "main"}); err != nil {
 		t.Fatalf("GetBranchForUpdate: %v", err)
 	}
+	if _, err := qtx.GetCommitForUpdate(ctx, sqlcgen.GetCommitForUpdateParams{VolumeID: "vol-1", ID: "c0"}); err != nil {
+		t.Fatalf("GetCommitForUpdate: %v", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("Commit tx: %v", err)
+	}
+
+	collectLayerIDs := func(rows []sqlcgen.DeleteUnreachableCommitsRow) []string {
+		out := make([]string, len(rows))
+		for i, r := range rows {
+			out[i] = r.LayerID
+		}
+		slices.Sort(out)
+		return out
 	}
 
 	reclaimed, err := q.DeleteUnreachableCommits(ctx, "vol-1")
 	if err != nil {
 		t.Fatalf("DeleteUnreachableCommits: %v", err)
 	}
-	slices.Sort(reclaimed)
-	if !slices.Equal(reclaimed, []string{"layer-o1", "layer-o2"}) {
-		t.Fatalf("DeleteUnreachableCommits = %v, want [layer-o1 layer-o2]", reclaimed)
+	if got := collectLayerIDs(reclaimed); !slices.Equal(got, []string{"layer-o1", "layer-o2"}) {
+		t.Fatalf("DeleteUnreachableCommits = %v, want [layer-o1 layer-o2]", got)
 	}
 
-	n, err := q.DeleteBranch(ctx, sqlcgen.DeleteBranchParams{VolumeID: "vol-1", Name: "feature"})
+	n, err = q.DeleteBranch(ctx, sqlcgen.DeleteBranchParams{VolumeID: "vol-1", Name: "feature"})
 	if err != nil || n != 1 {
 		t.Fatalf("DeleteBranch feature = (%d, %v), want (1, nil)", n, err)
 	}
@@ -217,8 +335,8 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeleteUnreachableCommits after deleting feature: %v", err)
 	}
-	if !slices.Equal(reclaimed, []string{"layer-f2"}) {
-		t.Fatalf("reclaimed after feature delete = %v, want [layer-f2]", reclaimed)
+	if got := collectLayerIDs(reclaimed); !slices.Equal(got, []string{"layer-f2"}) {
+		t.Fatalf("reclaimed after feature delete = %v, want [layer-f2]", got)
 	}
 
 	n, err = q.DeleteTag(ctx, sqlcgen.DeleteTagParams{VolumeID: "vol-1", Name: "v1"})
@@ -229,8 +347,8 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeleteUnreachableCommits after deleting tag: %v", err)
 	}
-	if !slices.Equal(reclaimed, []string{"layer-t1"}) {
-		t.Fatalf("reclaimed after tag delete = %v, want [layer-t1]", reclaimed)
+	if got := collectLayerIDs(reclaimed); !slices.Equal(got, []string{"layer-t1"}) {
+		t.Fatalf("reclaimed after tag delete = %v, want [layer-t1]", got)
 	}
 
 	updatedBranch, err := q.UpdateBranchHead(ctx, sqlcgen.UpdateBranchHeadParams{
@@ -246,23 +364,22 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeleteUnreachableCommits after reset: %v", err)
 	}
-	slices.Sort(reclaimed)
-	if !slices.Equal(reclaimed, []string{"layer-c1", "layer-f1", "layer-m1"}) {
-		t.Fatalf("reclaimed after reset = %v, want [layer-c1 layer-f1 layer-m1]", reclaimed)
+	if got := collectLayerIDs(reclaimed); !slices.Equal(got, []string{"layer-c1", "layer-f1", "layer-m1"}) {
+		t.Fatalf("reclaimed after reset = %v, want [layer-c1 layer-f1 layer-m1]", got)
 	}
 
-	remainingLayers, err := q.ListVolumeLayerIDs(ctx, "vol-1")
-	if err != nil || !slices.Equal(remainingLayers, []string{"layer-c0"}) {
-		t.Fatalf("ListVolumeLayerIDs vol-1 = (%v, %v), want [layer-c0]", remainingLayers, err)
+	remainingLayers, err := q.ListVolumeLayersForReclaim(ctx, "vol-1")
+	if err != nil || len(remainingLayers) != 1 || remainingLayers[0].LayerID != "layer-c0" || remainingLayers[0].CacheTaskID != "task-c0" {
+		t.Fatalf("ListVolumeLayersForReclaim vol-1 = (%+v, %v)", remainingLayers, err)
 	}
 	remainingCommits, err := q.ListVolumeCommits(ctx, "vol-1")
 	if err != nil || len(remainingCommits) != 1 || remainingCommits[0].ID != "c0" {
 		t.Fatalf("ListVolumeCommits vol-1 = (%+v, %v)", remainingCommits, err)
 	}
 
-	v2Layers, err := q.ListVolumeLayerIDs(ctx, "vol-2")
-	if err != nil || !slices.Equal(v2Layers, []string{"layer-v2-c0"}) {
-		t.Fatalf("ListVolumeLayerIDs vol-2 = (%v, %v), want [layer-v2-c0]", v2Layers, err)
+	v2Layers, err := q.ListVolumeLayersForReclaim(ctx, "vol-2")
+	if err != nil || len(v2Layers) != 1 || v2Layers[0].LayerID != "layer-v2-c0" {
+		t.Fatalf("ListVolumeLayersForReclaim vol-2 = (%+v, %v)", v2Layers, err)
 	}
 
 	if _, err := q.InsertTag(ctx, sqlcgen.InsertTagParams{

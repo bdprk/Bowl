@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -12,14 +13,58 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
+	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume/metadata"
 	"github.com/starsrc/bowl/internal/volume/metadata/sqlcgen"
 )
 
+const (
+	DefaultExt4DiskSizeBytes int64 = 16 << 30
+	Ext4DiskSizeAlignBytes   int64 = 128 << 20
+	DefaultMountTTL                = 60 * time.Second
+
+	TaskModule           = "volume"
+	TaskKindReclaimLayer = "reclaim_layer"
+
+	cacheTaskModule    = "layercache"
+	cacheTaskKindBuild = "build_layer_cache"
+)
+
+type VolumeKind string
+
+const (
+	VolumeKindData   VolumeKind = "data"
+	VolumeKindRootfs VolumeKind = "rootfs"
+)
+
+type CommitStatus string
+
+const (
+	CommitStatusProcessing CommitStatus = "processing"
+	CommitStatusSuccess    CommitStatus = "success"
+	CommitStatusFailed     CommitStatus = "failed"
+)
+
+type MountMode string
+
+const (
+	MountModeRO MountMode = "ro"
+	MountModeRW MountMode = "rw"
+)
+
+type MountHolderKind string
+
+const (
+	MountHolderSandbox MountHolderKind = "sandbox"
+	MountHolderFUSE    MountHolderKind = "fuse"
+)
+
 type Options struct {
-	DB          *pgxpool.Pool
-	Layers      layer.Store
-	SkipMigrate bool
+	DB                  *pgxpool.Pool
+	Layers              layer.Store
+	Tasks               task.Store
+	DefaultExt4DiskSize int64
+	SkipMigrate         bool
 }
 
 type Usage struct {
@@ -32,9 +77,17 @@ type Quota struct {
 	MaxFiles int64
 }
 
+type RootfsSource struct {
+	ImageRef    string
+	BaseLayerID layer.LayerID
+	BaseUsage   Usage
+}
+
 type Volume struct {
 	ID            VolumeID
 	Name          string
+	Kind          VolumeKind
+	ImageRef      string
 	DefaultBranch string
 	Quota         Quota
 	CreatedAt     time.Time
@@ -50,6 +103,9 @@ type Commit struct {
 	Message       string
 	Author        string
 	Usage         Usage
+	Status        CommitStatus
+	CacheTaskID   task.TaskID
+	StatusError   string
 	CreatedAt     time.Time
 }
 
@@ -69,9 +125,38 @@ type Tag struct {
 	CreatedAt time.Time
 }
 
+type Mount struct {
+	ID          MountID
+	VolumeID    VolumeID
+	Branch      string
+	CommitID    CommitID
+	LayerID     layer.LayerID
+	Mode        MountMode
+	HolderKind  MountHolderKind
+	HolderID    string
+	CreatedAt   time.Time
+	HeartbeatAt time.Time
+	ExpiresAt   time.Time
+}
+
+type AcquireMountOptions struct {
+	VolumeID   VolumeID
+	Branch     string
+	Mode       MountMode
+	HolderKind MountHolderKind
+	HolderID   string
+	TTL        time.Duration
+}
+
+type LayerCacheDeleter interface {
+	Delete(ctx context.Context, layerID layer.LayerID) error
+}
+
 type CreateVolumeOptions struct {
 	ID            VolumeID
 	Name          string
+	Kind          VolumeKind
+	Rootfs        *RootfsSource
 	DefaultBranch string
 	Quota         Quota
 	Message       string
@@ -88,8 +173,9 @@ type ResetBranchOptions struct {
 }
 
 type CommitOptions struct {
-	Message string
-	Author  string
+	ExpectedParent CommitID
+	Message        string
+	Author         string
 }
 
 type MergeOptions struct {
@@ -123,6 +209,11 @@ type Store interface {
 	ResolveRef(ctx context.Context, volID VolumeID, ref string) (Commit, error)
 	GetCommit(ctx context.Context, volID VolumeID, commitID CommitID) (Commit, error)
 	Log(ctx context.Context, volID VolumeID, ref string, opts LogOptions) ([]Commit, error)
+	MarkCommitReady(ctx context.Context, volID VolumeID, commitID CommitID) error
+	MarkCommitFailed(ctx context.Context, volID VolumeID, commitID CommitID, reason string) error
+	RetryCommitCache(ctx context.Context, volID VolumeID, commitID CommitID, opts task.RetryOptions) (Commit, error)
+	WaitCommitReady(ctx context.Context, volID VolumeID, commitID CommitID) (Commit, error)
+	ReadExtent(ctx context.Context, ext layer.FileExtent, dst []byte, relOff int64) (int, error)
 
 	CreateBranch(ctx context.Context, volID VolumeID, name, fromRef string) (Branch, error)
 	GetBranch(ctx context.Context, volID VolumeID, name string) (Branch, error)
@@ -134,6 +225,11 @@ type Store interface {
 	GetTag(ctx context.Context, volID VolumeID, name string) (Tag, error)
 	ListTags(ctx context.Context, volID VolumeID) ([]Tag, error)
 	DeleteTag(ctx context.Context, volID VolumeID, name string) error
+
+	AcquireMount(ctx context.Context, opts AcquireMountOptions) (Mount, error)
+	HeartbeatMount(ctx context.Context, id MountID, ttl time.Duration) (Mount, error)
+	ReleaseMount(ctx context.Context, id MountID) error
+	ListMounts(ctx context.Context, volID VolumeID) ([]Mount, error)
 
 	OpenUpper(ctx context.Context, volID VolumeID, baseRef string) (*Upper, error)
 	Commit(ctx context.Context, volID VolumeID, branch string, upper *Upper, opts CommitOptions) (Commit, error)
@@ -149,12 +245,43 @@ type Store interface {
 	DeletePath(ctx context.Context, volID VolumeID, branch, path string, opts WritePathOptions) (Commit, error)
 }
 
+type CommitStatusAdapter struct {
+	store Store
+}
+
+func NewCommitStatusAdapter(store Store) *CommitStatusAdapter {
+	return &CommitStatusAdapter{store: store}
+}
+
+func (a *CommitStatusAdapter) MarkCommitReady(ctx context.Context, volID, commitID string) error {
+	if a == nil || a.store == nil {
+		return fmt.Errorf("%w: volume store must not be nil", ErrInvalidInput)
+	}
+	err := a.store.MarkCommitReady(ctx, VolumeID(volID), CommitID(commitID))
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (a *CommitStatusAdapter) MarkCommitFailed(ctx context.Context, volID, commitID, reason string) error {
+	if a == nil || a.store == nil {
+		return fmt.Errorf("%w: volume store must not be nil", ErrInvalidInput)
+	}
+	err := a.store.MarkCommitFailed(ctx, VolumeID(volID), CommitID(commitID), reason)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
 type pgStore struct {
-	db        *pgxpool.Pool
-	layers    layer.Store
-	queries   *sqlcgen.Queries
-	reclaimer *layerReclaimer
-	now       func() time.Time
+	db                  *pgxpool.Pool
+	layers              layer.Store
+	tasks               task.Store
+	queries             *sqlcgen.Queries
+	defaultExt4DiskSize int64
+	now                 func() time.Time
 }
 
 func Migrate(ctx context.Context, db *pgxpool.Pool) error {
@@ -183,6 +310,12 @@ func New(ctx context.Context, opts Options) (Store, error) {
 	if opts.Layers == nil {
 		return nil, fmt.Errorf("%w: Layers must not be nil", ErrInvalidInput)
 	}
+	if opts.Tasks == nil {
+		return nil, fmt.Errorf("%w: Tasks must not be nil", ErrInvalidInput)
+	}
+	if opts.DefaultExt4DiskSize < 0 {
+		return nil, fmt.Errorf("%w: DefaultExt4DiskSize must not be negative", ErrInvalidInput)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -191,24 +324,47 @@ func New(ctx context.Context, opts Options) (Store, error) {
 			return nil, err
 		}
 	}
+	defaultDiskSize := opts.DefaultExt4DiskSize
+	if defaultDiskSize == 0 {
+		defaultDiskSize = DefaultExt4DiskSizeBytes
+	}
 	return &pgStore{
-		db:        opts.DB,
-		layers:    opts.Layers,
-		queries:   sqlcgen.New(opts.DB),
-		reclaimer: newLayerReclaimer(opts.Layers),
-		now:       time.Now,
+		db:                  opts.DB,
+		layers:              opts.Layers,
+		tasks:               opts.Tasks,
+		queries:             sqlcgen.New(opts.DB),
+		defaultExt4DiskSize: defaultDiskSize,
+		now:                 time.Now,
 	}, nil
 }
 
 func (s *pgStore) Close() error {
-	if s.reclaimer != nil {
-		s.reclaimer.Close()
-	}
 	return nil
 }
 
 func (s *pgStore) nowNS() int64 {
 	return s.now().UTC().UnixNano()
+}
+
+func (s *pgStore) ext4DiskSizeBytes(maxBytes int64) int64 {
+	if maxBytes > 0 {
+		return alignUp(maxBytes, Ext4DiskSizeAlignBytes)
+	}
+	return alignUp(s.defaultExt4DiskSize, Ext4DiskSizeAlignBytes)
+}
+
+func alignUp(n, align int64) int64 {
+	if n <= 0 {
+		return align
+	}
+	rem := n % align
+	if rem == 0 {
+		return n
+	}
+	if n > math.MaxInt64-(align-rem) {
+		return n
+	}
+	return n + (align - rem)
 }
 
 func (s *pgStore) withReadTx(ctx context.Context, fn func(q *sqlcgen.Queries) error) error {
@@ -225,7 +381,7 @@ func (s *pgStore) withReadTx(ctx context.Context, fn func(q *sqlcgen.Queries) er
 	return fn(sqlcgen.New(tx))
 }
 
-func (s *pgStore) withWriteTx(ctx context.Context, fn func(q *sqlcgen.Queries) error) error {
+func (s *pgStore) withWriteTx(ctx context.Context, fn func(tx pgx.Tx, q *sqlcgen.Queries) error) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -233,23 +389,10 @@ func (s *pgStore) withWriteTx(ctx context.Context, fn func(q *sqlcgen.Queries) e
 	defer func() {
 		_ = tx.Rollback(context.Background())
 	}()
-	if err := fn(sqlcgen.New(tx)); err != nil {
+	if err := fn(tx, sqlcgen.New(tx)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
-}
-
-func (s *pgStore) enqueueLayerDeletes(layerIDs []string) {
-	if len(layerIDs) == 0 || s.reclaimer == nil {
-		return
-	}
-	ids := make([]layer.LayerID, 0, len(layerIDs))
-	for _, raw := range layerIDs {
-		if raw != "" {
-			ids = append(ids, layer.LayerID(raw))
-		}
-	}
-	s.reclaimer.Enqueue(ids...)
 }
 
 func validateQuota(q Quota) error {
@@ -275,6 +418,19 @@ func validateRefInput(ref string) error {
 	return nil
 }
 
+func validateNonEmptyText(label, raw string) error {
+	if len(raw) == 0 {
+		return fmt.Errorf("%w: %s must not be empty", ErrInvalidInput, label)
+	}
+	if !utf8.ValidString(raw) {
+		return fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalidInput, label)
+	}
+	if strings.IndexByte(raw, 0) >= 0 {
+		return fmt.Errorf("%w: %s must not contain NUL byte", ErrInvalidInput, label)
+	}
+	return nil
+}
+
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
@@ -296,10 +452,28 @@ func mapLayerErr(err error) error {
 	}
 }
 
+func mapTaskErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, task.ErrNotFound):
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	case errors.Is(err, task.ErrConflict):
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	case errors.Is(err, task.ErrInvalidInput):
+		return fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	default:
+		return err
+	}
+}
+
 func volumeRowToVolume(row sqlcgen.VolumeVolume) Volume {
 	return Volume{
 		ID:            VolumeID(row.ID),
 		Name:          row.Name,
+		Kind:          VolumeKind(row.Kind),
+		ImageRef:      row.ImageRef,
 		DefaultBranch: row.DefaultBranch,
 		Quota: Quota{
 			MaxBytes: row.MaxBytes,
@@ -327,7 +501,10 @@ func commitRowToCommit(row sqlcgen.VolumeCommit) Commit {
 			Bytes: row.SnapshotBytes,
 			Files: row.SnapshotFiles,
 		},
-		CreatedAt: time.Unix(0, row.CreatedAtNs).UTC(),
+		Status:      CommitStatus(row.Status),
+		CacheTaskID: task.TaskID(row.CacheTaskID),
+		StatusError: row.StatusError,
+		CreatedAt:   time.Unix(0, row.CreatedAtNs).UTC(),
 	}
 }
 
@@ -348,6 +525,22 @@ func tagRowToTag(row sqlcgen.VolumeTag) Tag {
 		CommitID:  CommitID(row.CommitID),
 		Message:   row.Message,
 		CreatedAt: time.Unix(0, row.CreatedAtNs).UTC(),
+	}
+}
+
+func mountRowToMount(row sqlcgen.VolumeMount, commitID CommitID, layerID layer.LayerID) Mount {
+	return Mount{
+		ID:          MountID(row.ID),
+		VolumeID:    VolumeID(row.VolumeID),
+		Branch:      row.Branch,
+		CommitID:    commitID,
+		LayerID:     layerID,
+		Mode:        MountMode(row.Mode),
+		HolderKind:  MountHolderKind(row.HolderKind),
+		HolderID:    row.HolderID,
+		CreatedAt:   time.Unix(0, row.CreatedAtNs).UTC(),
+		HeartbeatAt: time.Unix(0, row.HeartbeatAtNs).UTC(),
+		ExpiresAt:   time.Unix(0, row.ExpiresAtNs).UTC(),
 	}
 }
 

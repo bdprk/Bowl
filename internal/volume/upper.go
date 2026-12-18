@@ -455,6 +455,70 @@ func (u *Upper) WriteFile(ctx context.Context, ino layer.Ino, r io.Reader) (int6
 	return written, nil
 }
 
+func (u *Upper) WriteFilesBatch(ctx context.Context, writes []layer.FileDataWrite) error {
+	if ctx == nil {
+		return ErrNilContext
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return ErrUpperClosed
+	}
+	if len(writes) == 0 {
+		return u.layers.WriteFilesBatch(ctx, u.layerID, writes)
+	}
+
+	origSize := make(map[layer.Ino]int64, len(writes))
+	curSize := make(map[layer.Ino]int64, len(writes))
+	for _, w := range writes {
+		if w.Offset < 0 || w.Size < 0 {
+			return u.layers.WriteFilesBatch(ctx, u.layerID, writes)
+		}
+		if w.Offset > math.MaxInt64-w.Size {
+			return fmt.Errorf("%w: write offset overflow", ErrInvalidInput)
+		}
+		if _, ok := origSize[w.Ino]; !ok {
+			attr, err := u.layers.GetAttr(ctx, u.layerID, w.Ino)
+			if err != nil {
+				return err
+			}
+			if attr.Kind != layer.KindRegular {
+				return u.layers.WriteFilesBatch(ctx, u.layerID, writes)
+			}
+			origSize[w.Ino] = attr.Size
+			curSize[w.Ino] = attr.Size
+		}
+		if w.Replace {
+			if w.Size == 0 {
+				curSize[w.Ino] = w.Offset
+			} else {
+				curSize[w.Ino] = w.Offset + w.Size
+			}
+		} else if w.Size > 0 {
+			if writeEnd := w.Offset + w.Size; writeEnd > curSize[w.Ino] {
+				curSize[w.Ino] = writeEnd
+			}
+		}
+	}
+
+	var netDelta int64
+	for ino, finalSize := range curSize {
+		delta := finalSize - origSize[ino]
+		if delta > 0 && netDelta > math.MaxInt64-delta {
+			return ErrQuotaExceeded
+		}
+		netDelta += delta
+	}
+	if err := u.checkByteDeltaLocked(netDelta); err != nil {
+		return err
+	}
+	if err := u.layers.WriteFilesBatch(ctx, u.layerID, writes); err != nil {
+		return err
+	}
+	u.addBytesLocked(netDelta)
+	return nil
+}
+
 func (u *Upper) SetAttr(ctx context.Context, ino layer.Ino, in layer.SetAttrInput) (layer.Attr, error) {
 	if ctx == nil {
 		return layer.Attr{}, ErrNilContext

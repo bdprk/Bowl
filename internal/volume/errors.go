@@ -15,6 +15,9 @@ var (
 	ErrQuotaExceeded   = errors.New("volume: quota exceeded")
 	ErrProtectedBranch = errors.New("volume: protected branch")
 	ErrUpperClosed     = errors.New("volume: upper layer closed")
+	ErrMountActive     = errors.New("volume: mount active")
+	ErrCommitNotReady  = errors.New("volume: commit not ready")
+	ErrCommitFailed    = errors.New("volume: commit failed")
 )
 
 type ConflictStrategy string

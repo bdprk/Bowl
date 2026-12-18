@@ -1804,3 +1804,644 @@ func TestConcurrencyAndDeadlockStress(t *testing.T) {
 
 	env.assertAllEmpty(t)
 }
+
+func assertExportedTreesEqual(t *testing.T, got, want []layer.ExportedInode) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("len(tree) = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		g := got[i]
+		w := want[i]
+		if g.Attr != w.Attr {
+			t.Fatalf("inode[%d] Attr = %+v, want %+v", i, g.Attr, w.Attr)
+		}
+		if g.ParentIno != w.ParentIno {
+			t.Fatalf("inode[%d] ino=%d ParentIno = %d, want %d", i, w.Attr.Ino, g.ParentIno, w.ParentIno)
+		}
+		if g.SymlinkTarget != w.SymlinkTarget {
+			t.Fatalf("inode[%d] ino=%d SymlinkTarget = %q, want %q", i, w.Attr.Ino, g.SymlinkTarget, w.SymlinkTarget)
+		}
+		if len(g.Xattrs) != len(w.Xattrs) {
+			t.Fatalf("inode[%d] ino=%d len(Xattrs) = %d, want %d", i, w.Attr.Ino, len(g.Xattrs), len(w.Xattrs))
+		}
+		for k, wv := range w.Xattrs {
+			gv, ok := g.Xattrs[k]
+			if !ok || !bytes.Equal(gv, wv) {
+				t.Fatalf("inode[%d] ino=%d xattr[%q] = (%x, %v), want %x", i, w.Attr.Ino, k, gv, ok, wv)
+			}
+		}
+		if !slices.Equal(g.Extents, w.Extents) {
+			t.Fatalf("inode[%d] ino=%d Extents = %+v, want %+v", i, w.Attr.Ino, g.Extents, w.Extents)
+		}
+		if !slices.Equal(g.Entries, w.Entries) {
+			t.Fatalf("inode[%d] ino=%d Entries = %+v, want %+v", i, w.Attr.Ino, g.Entries, w.Entries)
+		}
+	}
+}
+
+func applyTreeDeltaInMemory(base []layer.ExportedInode, delta layer.TreeDelta) []layer.ExportedInode {
+	byIno := make(map[layer.Ino]layer.ExportedInode, len(base)+len(delta.Upserted))
+	for _, n := range base {
+		cp := n
+		cp.Entries = slices.Clone(n.Entries)
+		cp.Extents = slices.Clone(n.Extents)
+		byIno[n.Attr.Ino] = cp
+	}
+	for _, ino := range delta.DeletedInos {
+		delete(byIno, ino)
+	}
+	for _, n := range delta.Upserted {
+		cp := n
+		cp.Entries = slices.Clone(n.Entries)
+		cp.Extents = slices.Clone(n.Extents)
+		byIno[n.Attr.Ino] = cp
+	}
+	for ino, n := range byIno {
+		if n.Attr.Kind != layer.KindDir || len(n.Entries) == 0 {
+			continue
+		}
+		changed := false
+		for i := range n.Entries {
+			if n.Entries[i].Kind == 0 {
+				if child, ok := byIno[n.Entries[i].Ino]; ok {
+					n.Entries[i].Kind = child.Attr.Kind
+					changed = true
+				}
+			}
+		}
+		if changed {
+			byIno[ino] = n
+		}
+	}
+	out := make([]layer.ExportedInode, 0, len(byIno))
+	for _, n := range byIno {
+		out = append(out, n)
+	}
+	slices.SortFunc(out, func(a, b layer.ExportedInode) int {
+		if a.Attr.Ino < b.Attr.Ino {
+			return -1
+		}
+		if a.Attr.Ino > b.Attr.Ino {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func TestExportTreeAndReadExtent(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, objectstore.MinObjectSize, objectstore.MinObjectSize)
+	s := env.store
+
+	if _, err := s.ExportTree(nil, "layer-1"); !errors.Is(err, layer.ErrNilContext) {
+		t.Fatalf("ExportTree(nil ctx) error = %v, want ErrNilContext", err)
+	}
+	if _, err := s.ExportTree(ctx, "bad/id"); !errors.Is(err, layer.ErrInvalidInput) {
+		t.Fatalf("ExportTree(invalid) error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.ExportTree(ctx, "missing-layer"); !errors.Is(err, layer.ErrNotFound) {
+		t.Fatalf("ExportTree(missing) error = %v, want ErrNotFound", err)
+	}
+
+	lm, err := s.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := s.ExportTree(ctx, lm.ID); !errors.Is(err, layer.ErrNotSealed) {
+		t.Fatalf("ExportTree(writable) error = %v, want ErrNotSealed", err)
+	}
+
+	dirBig, err := s.Mkdir(ctx, lm.ID, layer.RootIno, "bigdir", layer.CreateMeta{Mode: 0o755, UID: 1000, GID: 1000})
+	if err != nil {
+		t.Fatalf("Mkdir(bigdir) error = %v", err)
+	}
+	if err := s.SetXattr(ctx, lm.ID, dirBig.Ino, "user.dir", []byte("dir-val")); err != nil {
+		t.Fatalf("SetXattr(dirBig) error = %v", err)
+	}
+	if err := s.SetXattr(ctx, lm.ID, dirBig.Ino, "user.empty", []byte{}); err != nil {
+		t.Fatalf("SetXattr(empty) error = %v", err)
+	}
+
+	emptyDir, err := s.Mkdir(ctx, lm.ID, layer.RootIno, "emptydir", layer.CreateMeta{Mode: 0o700})
+	if err != nil {
+		t.Fatalf("Mkdir(emptydir) error = %v", err)
+	}
+
+	multiFile, err := s.CreateFile(ctx, lm.ID, layer.RootIno, "multi.bin", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(multi) error = %v", err)
+	}
+	multiData := deterministicBytes("multi-extent", int(objectstore.MinObjectSize)*2+1234)
+	if _, err := s.WriteFile(ctx, lm.ID, multiFile.Ino, bytes.NewReader(multiData)); err != nil {
+		t.Fatalf("WriteFile(multi) error = %v", err)
+	}
+	if _, err := s.Link(ctx, lm.ID, dirBig.Ino, "hardlink-multi", multiFile.Ino); err != nil {
+		t.Fatalf("Link(multi) error = %v", err)
+	}
+	if err := s.SetXattr(ctx, lm.ID, multiFile.Ino, "user.bin", []byte{0x00, 0xff, 0x10, 0xab}); err != nil {
+		t.Fatalf("SetXattr(multi) error = %v", err)
+	}
+
+	emptyFile, err := s.CreateFile(ctx, lm.ID, layer.RootIno, "empty.bin", layer.CreateMeta{Mode: 0o600})
+	if err != nil {
+		t.Fatalf("CreateFile(empty) error = %v", err)
+	}
+
+	sym, err := s.Symlink(ctx, lm.ID, layer.RootIno, "sym", "/target/path", layer.CreateMeta{Mode: 0o777})
+	if err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	devNode, err := s.Mknod(ctx, lm.ID, layer.RootIno, "devnull", layer.KindChar, layer.CreateMeta{Mode: 0o666, Rdev: 0x0103})
+	if err != nil {
+		t.Fatalf("Mknod() error = %v", err)
+	}
+
+	for i := range 75 {
+		f, err := s.CreateFile(ctx, lm.ID, dirBig.Ino, fmt.Sprintf("f-%03d", i), layer.CreateMeta{Mode: 0o644})
+		if err != nil {
+			t.Fatalf("CreateFile(f-%03d) error = %v", i, err)
+		}
+		if _, err := s.WriteAt(ctx, lm.ID, f.Ino, deterministicBytes(fmt.Sprintf("f-%03d", i), 64), 0); err != nil {
+			t.Fatalf("WriteAt(f-%03d) error = %v", i, err)
+		}
+	}
+
+	if _, err := s.Seal(ctx, lm.ID); err != nil {
+		t.Fatalf("Seal() error = %v", err)
+	}
+
+	tree, err := s.ExportTree(ctx, lm.ID)
+	if err != nil {
+		t.Fatalf("ExportTree() error = %v", err)
+	}
+	if len(tree) != 82 {
+		t.Fatalf("len(ExportTree) = %d, want 82", len(tree))
+	}
+
+	byIno := make(map[layer.Ino]layer.ExportedInode, len(tree))
+	for i, n := range tree {
+		if i > 0 && n.Attr.Ino <= tree[i-1].Attr.Ino {
+			t.Fatalf("ExportTree not strictly sorted at %d: %d <= %d", i, n.Attr.Ino, tree[i-1].Attr.Ino)
+		}
+		byIno[n.Attr.Ino] = n
+
+		wantAttr, err := s.GetAttr(ctx, lm.ID, n.Attr.Ino)
+		if err != nil {
+			t.Fatalf("GetAttr(%d) error = %v", n.Attr.Ino, err)
+		}
+		if n.Attr != wantAttr {
+			t.Fatalf("ino %d Attr = %+v, want %+v", n.Attr.Ino, n.Attr, wantAttr)
+		}
+		if n.Attr.Kind == layer.KindDir {
+			wantEntries, err := s.ReadDir(ctx, lm.ID, n.Attr.Ino)
+			if err != nil {
+				t.Fatalf("ReadDir(%d) error = %v", n.Attr.Ino, err)
+			}
+			if !slices.Equal(n.Entries, wantEntries) {
+				t.Fatalf("ino %d Entries mismatch: got %d, want %d", n.Attr.Ino, len(n.Entries), len(wantEntries))
+			}
+			for _, e := range n.Entries {
+				if e.Kind == 0 {
+					t.Fatalf("dir %d entry %q has unresolved Kind=0", n.Attr.Ino, e.Name)
+				}
+			}
+		}
+	}
+
+	if got := byIno[dirBig.Ino]; !bytes.Equal(got.Xattrs["user.dir"], []byte("dir-val")) || got.Xattrs["user.empty"] == nil || len(got.Xattrs["user.empty"]) != 0 {
+		t.Fatalf("dirBig xattrs = %+v", got.Xattrs)
+	}
+	if got := byIno[emptyDir.Ino]; got.Entries == nil || len(got.Entries) != 0 {
+		t.Fatalf("emptyDir Entries = %#v, want empty non-nil slice", got.Entries)
+	}
+	if got := byIno[emptyFile.Ino]; got.Extents == nil || len(got.Extents) != 0 {
+		t.Fatalf("emptyFile Extents = %#v, want empty non-nil slice", got.Extents)
+	}
+	if got := byIno[sym.Ino]; got.SymlinkTarget != "/target/path" {
+		t.Fatalf("sym SymlinkTarget = %q, want /target/path", got.SymlinkTarget)
+	}
+	if got := byIno[devNode.Ino]; got.Attr.Kind != layer.KindChar || got.Attr.Rdev != 0x0103 {
+		t.Fatalf("devNode = %+v", got.Attr)
+	}
+
+	multiNode := byIno[multiFile.Ino]
+	if multiNode.Attr.Nlink != 2 || !bytes.Equal(multiNode.Xattrs["user.bin"], []byte{0x00, 0xff, 0x10, 0xab}) {
+		t.Fatalf("multiNode = %+v", multiNode)
+	}
+	if len(multiNode.Extents) < 2 {
+		t.Fatalf("expected multi-object extents for multi.bin, got %d", len(multiNode.Extents))
+	}
+
+	reconstructed := make([]byte, len(multiData))
+	for _, ext := range multiNode.Extents {
+		n, err := s.ReadExtent(ctx, ext, reconstructed[ext.FileOffset:ext.FileOffset+ext.Length], 0)
+		if err != nil || int64(n) != ext.Length {
+			t.Fatalf("ReadExtent(%+v) = (%d, %v), want (%d, nil)", ext, n, err, ext.Length)
+		}
+	}
+	if !bytes.Equal(reconstructed, multiData) {
+		t.Fatalf("ReadExtent reconstructed data mismatch")
+	}
+
+	firstExt := multiNode.Extents[0]
+	part := make([]byte, 500)
+	if n, err := s.ReadExtent(ctx, firstExt, part, 123); err != nil || n != 500 || !bytes.Equal(part, multiData[123:623]) {
+		t.Fatalf("ReadExtent(partial) = (%d, %v)", n, err)
+	}
+	over := make([]byte, 300)
+	tailOff := firstExt.Length - 100
+	if n, err := s.ReadExtent(ctx, firstExt, over, tailOff); n != 100 || !errors.Is(err, io.EOF) || !bytes.Equal(over[:100], multiData[tailOff:firstExt.Length]) {
+		t.Fatalf("ReadExtent(past end) = (%d, %v), want (100, io.EOF)", n, err)
+	}
+	if n, err := s.ReadExtent(ctx, firstExt, make([]byte, 4), firstExt.Length); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadExtent(at end) = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if n, err := s.ReadExtent(ctx, firstExt, nil, firstExt.Length+10); n != 0 || err != nil {
+		t.Fatalf("ReadExtent(empty dst) = (%d, %v), want (0, nil)", n, err)
+	}
+	if _, err := s.ReadExtent(nil, firstExt, make([]byte, 4), 0); !errors.Is(err, layer.ErrNilContext) {
+		t.Fatalf("ReadExtent(nil ctx) error = %v, want ErrNilContext", err)
+	}
+	if _, err := s.ReadExtent(ctx, firstExt, make([]byte, 4), -1); !errors.Is(err, layer.ErrOutOfRange) {
+		t.Fatalf("ReadExtent(negative relOff) error = %v, want ErrOutOfRange", err)
+	}
+	if _, err := s.ReadExtent(ctx, layer.FileExtent{Key: "bad/key", Length: 10}, make([]byte, 4), 0); !errors.Is(err, layer.ErrInvalidInput) {
+		t.Fatalf("ReadExtent(invalid extent) error = %v, want ErrInvalidInput", err)
+	}
+
+	if err := s.Delete(ctx, lm.ID); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+	env.assertAllEmpty(t)
+}
+
+func TestExportTreeDelta(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, objectstore.MinObjectSize, objectstore.MinObjectSize)
+	s := env.store
+
+	if _, err := s.ExportTreeDelta(nil, "a", "b"); !errors.Is(err, layer.ErrNilContext) {
+		t.Fatalf("ExportTreeDelta(nil ctx) error = %v, want ErrNilContext", err)
+	}
+	if _, err := s.ExportTreeDelta(ctx, "bad/id", "b"); !errors.Is(err, layer.ErrInvalidInput) {
+		t.Fatalf("ExportTreeDelta(invalid base) error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.ExportTreeDelta(ctx, "a", "bad/id"); !errors.Is(err, layer.ErrInvalidInput) {
+		t.Fatalf("ExportTreeDelta(invalid target) error = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.ExportTreeDelta(ctx, "missing-a", "missing-b"); !errors.Is(err, layer.ErrNotFound) {
+		t.Fatalf("ExportTreeDelta(missing) error = %v, want ErrNotFound", err)
+	}
+
+	base, err := s.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create(base) error = %v", err)
+	}
+	if _, err := s.ExportTreeDelta(ctx, base.ID, base.ID); !errors.Is(err, layer.ErrNotSealed) {
+		t.Fatalf("ExportTreeDelta(unsealed self) error = %v, want ErrNotSealed", err)
+	}
+
+	dirKeep, err := s.Mkdir(ctx, base.ID, layer.RootIno, "keep", layer.CreateMeta{Mode: 0o755})
+	if err != nil {
+		t.Fatalf("Mkdir(keep) error = %v", err)
+	}
+	dirMut, err := s.Mkdir(ctx, base.ID, layer.RootIno, "mut", layer.CreateMeta{Mode: 0o755})
+	if err != nil {
+		t.Fatalf("Mkdir(mut) error = %v", err)
+	}
+	dirDel, err := s.Mkdir(ctx, base.ID, layer.RootIno, "del", layer.CreateMeta{Mode: 0o755})
+	if err != nil {
+		t.Fatalf("Mkdir(del) error = %v", err)
+	}
+
+	unchangedInMut, err := s.CreateFile(ctx, base.ID, dirMut.Ino, "unchanged.txt", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(unchanged) error = %v", err)
+	}
+	if _, err := s.WriteAt(ctx, base.ID, unchangedInMut.Ino, []byte("stay"), 0); err != nil {
+		t.Fatalf("WriteAt(unchanged) error = %v", err)
+	}
+	modFile, err := s.CreateFile(ctx, base.ID, dirMut.Ino, "mod.txt", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(mod) error = %v", err)
+	}
+	if _, err := s.WriteAt(ctx, base.ID, modFile.Ino, []byte("old-content"), 0); err != nil {
+		t.Fatalf("WriteAt(mod) error = %v", err)
+	}
+	if err := s.SetXattr(ctx, base.ID, modFile.Ino, "user.k1", []byte("v1")); err != nil {
+		t.Fatalf("SetXattr(mod) error = %v", err)
+	}
+	delFile, err := s.CreateFile(ctx, base.ID, dirDel.Ino, "gone.txt", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(gone) error = %v", err)
+	}
+	hardFile, err := s.CreateFile(ctx, base.ID, dirKeep.Ino, "hl1", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(hl1) error = %v", err)
+	}
+	if _, err := s.Link(ctx, base.ID, dirMut.Ino, "hl2", hardFile.Ino); err != nil {
+		t.Fatalf("Link(hl2) error = %v", err)
+	}
+	symKeep, err := s.Symlink(ctx, base.ID, dirKeep.Ino, "link", "target1", layer.CreateMeta{Mode: 0o777})
+	if err != nil {
+		t.Fatalf("Symlink(link) error = %v", err)
+	}
+	_ = symKeep
+
+	if _, err := s.Seal(ctx, base.ID); err != nil {
+		t.Fatalf("Seal(base) error = %v", err)
+	}
+
+	selfDelta, err := s.ExportTreeDelta(ctx, base.ID, base.ID)
+	if err != nil || !selfDelta.SameTree || len(selfDelta.DeletedInos) != 0 || len(selfDelta.Upserted) != 0 {
+		t.Fatalf("ExportTreeDelta(self) = (%+v, %v), want SameTree=true", selfDelta, err)
+	}
+
+	cloneSame, err := s.Clone(ctx, base.ID)
+	if err != nil {
+		t.Fatalf("Clone(same) error = %v", err)
+	}
+	if _, err := s.ExportTreeDelta(ctx, base.ID, cloneSame.ID); !errors.Is(err, layer.ErrNotSealed) {
+		t.Fatalf("ExportTreeDelta(unsealed target) error = %v, want ErrNotSealed", err)
+	}
+	if _, err := s.Seal(ctx, cloneSame.ID); err != nil {
+		t.Fatalf("Seal(cloneSame) error = %v", err)
+	}
+	sameDelta, err := s.ExportTreeDelta(ctx, base.ID, cloneSame.ID)
+	if err != nil || !sameDelta.SameTree {
+		t.Fatalf("ExportTreeDelta(cloneSame) = (%+v, %v), want SameTree=true", sameDelta, err)
+	}
+
+	target, err := s.Clone(ctx, base.ID)
+	if err != nil {
+		t.Fatalf("Clone(target) error = %v", err)
+	}
+	if _, err := s.WriteAt(ctx, target.ID, modFile.Ino, []byte("NEW"), 0); err != nil {
+		t.Fatalf("WriteAt(mod) error = %v", err)
+	}
+	if err := s.SetXattr(ctx, target.ID, modFile.Ino, "user.k2", []byte("v2")); err != nil {
+		t.Fatalf("SetXattr(k2) error = %v", err)
+	}
+	if err := s.RemoveXattr(ctx, target.ID, modFile.Ino, "user.k1"); err != nil {
+		t.Fatalf("RemoveXattr(k1) error = %v", err)
+	}
+	newMode := uint32(0o600)
+	if _, err := s.SetAttr(ctx, target.ID, modFile.Ino, layer.SetAttrInput{Mode: &newMode}); err != nil {
+		t.Fatalf("SetAttr(mod) error = %v", err)
+	}
+	if err := s.Unlink(ctx, target.ID, dirMut.Ino, "hl2"); err != nil {
+		t.Fatalf("Unlink(hl2) error = %v", err)
+	}
+	if err := s.Unlink(ctx, target.ID, dirDel.Ino, "gone.txt"); err != nil {
+		t.Fatalf("Unlink(gone.txt) error = %v", err)
+	}
+	if err := s.Rmdir(ctx, target.ID, layer.RootIno, "del"); err != nil {
+		t.Fatalf("Rmdir(del) error = %v", err)
+	}
+	addedFile, err := s.CreateFile(ctx, target.ID, dirMut.Ino, "added.txt", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(added) error = %v", err)
+	}
+	if _, err := s.WriteAt(ctx, target.ID, addedFile.Ino, []byte("fresh"), 0); err != nil {
+		t.Fatalf("WriteAt(added) error = %v", err)
+	}
+	addedSym, err := s.Symlink(ctx, target.ID, dirMut.Ino, "added-sym", "/dst", layer.CreateMeta{Mode: 0o777})
+	if err != nil {
+		t.Fatalf("Symlink(added-sym) error = %v", err)
+	}
+	_ = addedSym
+	if _, err := s.Mknod(ctx, target.ID, dirMut.Ino, "added-fifo", layer.KindFIFO, layer.CreateMeta{Mode: 0o644}); err != nil {
+		t.Fatalf("Mknod(fifo) error = %v", err)
+	}
+
+	if _, err := s.Seal(ctx, target.ID); err != nil {
+		t.Fatalf("Seal(target) error = %v", err)
+	}
+
+	baseTree, err := s.ExportTree(ctx, base.ID)
+	if err != nil {
+		t.Fatalf("ExportTree(base) error = %v", err)
+	}
+	targetTree, err := s.ExportTree(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("ExportTree(target) error = %v", err)
+	}
+	delta, err := s.ExportTreeDelta(ctx, base.ID, target.ID)
+	if err != nil {
+		t.Fatalf("ExportTreeDelta(base, target) error = %v", err)
+	}
+	if delta.SameTree {
+		t.Fatalf("expected SameTree=false")
+	}
+
+	wantDeleted := []layer.Ino{dirDel.Ino, delFile.Ino}
+	slices.Sort(wantDeleted)
+	if !slices.Equal(delta.DeletedInos, wantDeleted) {
+		t.Fatalf("DeletedInos = %v, want %v", delta.DeletedInos, wantDeleted)
+	}
+	for i := 1; i < len(delta.Upserted); i++ {
+		if delta.Upserted[i].Attr.Ino <= delta.Upserted[i-1].Attr.Ino {
+			t.Fatalf("Upserted not strictly sorted at %d", i)
+		}
+	}
+
+	foundUnchangedZeroKind := false
+	for _, u := range delta.Upserted {
+		if u.Attr.Ino == dirMut.Ino {
+			for _, e := range u.Entries {
+				if e.Name == "unchanged.txt" && e.Kind == 0 {
+					foundUnchangedZeroKind = true
+				}
+			}
+		}
+	}
+	if !foundUnchangedZeroKind {
+		t.Fatalf("expected unchanged child in modified dir to have Kind==0 in ExportTreeDelta")
+	}
+
+	merged := applyTreeDeltaInMemory(baseTree, delta)
+	assertExportedTreesEqual(t, merged, targetTree)
+
+	for _, id := range []layer.LayerID{target.ID, cloneSame.ID, base.ID} {
+		if err := s.Delete(ctx, id); err != nil {
+			t.Fatalf("Delete(%s) error = %v", id, err)
+		}
+	}
+	env.assertAllEmpty(t)
+}
+
+func TestWriteFilesBatch(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, objectstore.MinObjectSize, objectstore.MinObjectSize)
+	s := env.store
+
+	if err := s.WriteFilesBatch(nil, "layer-1", nil); !errors.Is(err, layer.ErrNilContext) {
+		t.Fatalf("WriteFilesBatch(nil ctx) error = %v, want ErrNilContext", err)
+	}
+	if err := s.WriteFilesBatch(ctx, "bad/id", nil); !errors.Is(err, layer.ErrInvalidInput) {
+		t.Fatalf("WriteFilesBatch(invalid id) error = %v, want ErrInvalidInput", err)
+	}
+	if err := s.WriteFilesBatch(ctx, "missing", nil); !errors.Is(err, layer.ErrNotFound) {
+		t.Fatalf("WriteFilesBatch(missing) error = %v, want ErrNotFound", err)
+	}
+
+	base, err := s.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	dir, err := s.Mkdir(ctx, base.ID, layer.RootIno, "d", layer.CreateMeta{Mode: 0o755})
+	if err != nil {
+		t.Fatalf("Mkdir() error = %v", err)
+	}
+	sym, err := s.Symlink(ctx, base.ID, layer.RootIno, "s", "/x", layer.CreateMeta{Mode: 0o777})
+	if err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	f1, err := s.CreateFile(ctx, base.ID, layer.RootIno, "f1", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(f1) error = %v", err)
+	}
+	f2, err := s.CreateFile(ctx, base.ID, layer.RootIno, "f2", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(f2) error = %v", err)
+	}
+	f3, err := s.CreateFile(ctx, base.ID, layer.RootIno, "f3", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(f3) error = %v", err)
+	}
+
+	if err := s.WriteFilesBatch(ctx, base.ID, nil); err != nil {
+		t.Fatalf("WriteFilesBatch(empty) error = %v", err)
+	}
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{{Ino: dir.Ino, Size: 1, Reader: bytes.NewReader([]byte("a"))}}); !errors.Is(err, layer.ErrIsDir) {
+		t.Fatalf("WriteFilesBatch(dir) error = %v, want ErrIsDir", err)
+	}
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{{Ino: sym.Ino, Size: 1, Reader: bytes.NewReader([]byte("a"))}}); !errors.Is(err, layer.ErrNotRegular) {
+		t.Fatalf("WriteFilesBatch(symlink) error = %v, want ErrNotRegular", err)
+	}
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{{Ino: 99999, Size: 1, Reader: bytes.NewReader([]byte("a"))}}); !errors.Is(err, layer.ErrNotFound) {
+		t.Fatalf("WriteFilesBatch(missing ino) error = %v, want ErrNotFound", err)
+	}
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{{Ino: f1.Ino, Offset: -1, Size: 1, Reader: bytes.NewReader([]byte("a"))}}); !errors.Is(err, layer.ErrOutOfRange) {
+		t.Fatalf("WriteFilesBatch(neg offset) error = %v, want ErrOutOfRange", err)
+	}
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{{Ino: f1.Ino, Size: -1}}); !errors.Is(err, layer.ErrInvalidInput) {
+		t.Fatalf("WriteFilesBatch(neg size) error = %v, want ErrInvalidInput", err)
+	}
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{{Ino: f1.Ino, Size: 4, Reader: nil}}); !errors.Is(err, layer.ErrInvalidInput) {
+		t.Fatalf("WriteFilesBatch(nil reader) error = %v, want ErrInvalidInput", err)
+	}
+
+	d1 := deterministicBytes("batch-f1", 40000)
+	d2 := deterministicBytes("batch-f2", 40000)
+	d3 := deterministicBytes("batch-f3", 10000)
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 0, Size: int64(len(d1)), Reader: bytes.NewReader(d1), Replace: true},
+		{Ino: f2.Ino, Offset: 0, Size: int64(len(d2)), Reader: bytes.NewReader(d2), Replace: true},
+		{Ino: f3.Ino, Offset: 0, Size: int64(len(d3)), Reader: bytes.NewReader(d3), Replace: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(multi) error = %v", err)
+	}
+	if !bytes.Equal(readAllFile(t, s, base.ID, f1.Ino), d1) {
+		t.Fatalf("f1 mismatch after WriteFilesBatch")
+	}
+	if !bytes.Equal(readAllFile(t, s, base.ID, f2.Ino), d2) {
+		t.Fatalf("f2 mismatch after WriteFilesBatch")
+	}
+	if !bytes.Equal(readAllFile(t, s, base.ID, f3.Ino), d3) {
+		t.Fatalf("f3 mismatch after WriteFilesBatch")
+	}
+	if gotObjs := env.counts(t).storeObjects; gotObjs != 2 {
+		t.Fatalf("packed storeObjects = %d, want 2 for 90KB across 64KB MaxObjectSize", gotObjs)
+	}
+
+	beforeCount := env.counts(t).storeObjects
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 0, Size: 100, Reader: bytes.NewReader(make([]byte, 100)), Replace: true},
+		{Ino: f2.Ino, Offset: 0, Size: 50, Reader: bytes.NewReader(make([]byte, 30)), Replace: true},
+		{Ino: f3.Ino, Offset: 0, Size: 20, Reader: bytes.NewReader(make([]byte, 20)), Replace: true},
+	}); !errors.Is(err, layer.ErrInvalidInput) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("WriteFilesBatch(short read) error = %v, want ErrInvalidInput + io.ErrUnexpectedEOF", err)
+	}
+	if !bytes.Equal(readAllFile(t, s, base.ID, f1.Ino), d1) || !bytes.Equal(readAllFile(t, s, base.ID, f2.Ino), d2) {
+		t.Fatalf("files modified after failed short-read WriteFilesBatch")
+	}
+	if got := env.counts(t).storeObjects; got != beforeCount {
+		t.Fatalf("storeObjects after short-read rollback = %d, want %d", got, beforeCount)
+	}
+
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 0, Size: 10, Reader: bytes.NewReader(make([]byte, 15)), Replace: true},
+	}); !errors.Is(err, layer.ErrInvalidInput) {
+		t.Fatalf("WriteFilesBatch(over-read) error = %v, want ErrInvalidInput", err)
+	}
+	if !bytes.Equal(readAllFile(t, s, base.ID, f1.Ino), d1) {
+		t.Fatalf("f1 modified after failed over-read WriteFilesBatch")
+	}
+	if got := env.counts(t).storeObjects; got != beforeCount {
+		t.Fatalf("storeObjects after over-read rollback = %d, want %d", got, beforeCount)
+	}
+
+	if _, err := s.Seal(ctx, base.ID); err != nil {
+		t.Fatalf("Seal(base) error = %v", err)
+	}
+	if err := s.WriteFilesBatch(ctx, base.ID, nil); !errors.Is(err, layer.ErrReadOnly) {
+		t.Fatalf("WriteFilesBatch(sealed) error = %v, want ErrReadOnly", err)
+	}
+
+	cloned, err := s.Clone(ctx, base.ID)
+	if err != nil {
+		t.Fatalf("Clone() error = %v", err)
+	}
+
+	partA := deterministicBytes("dup-a", 100)
+	partB := deterministicBytes("dup-b", 30)
+	partC := deterministicBytes("dup-c", 16)
+	if err := s.WriteFilesBatch(ctx, cloned.ID, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 0, Size: int64(len(partA)), Reader: bytes.NewReader(partA), Replace: true},
+		{Ino: f1.Ino, Offset: 20, Size: int64(len(partB)), Reader: bytes.NewReader(partB), Replace: false},
+		{Ino: f1.Ino, Offset: 120, Size: int64(len(partC)), Reader: bytes.NewReader(partC), Replace: false},
+		{Ino: f2.Ino, Offset: 0, Size: 0, Replace: true},
+		{Ino: f3.Ino, Offset: 0, Size: 64, Reader: bytes.NewReader(deterministicBytes("discarded", 64)), Replace: true},
+		{Ino: f3.Ino, Offset: 0, Size: 0, Replace: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(cloned dup/replace-empty) error = %v", err)
+	}
+
+	wantF1 := make([]byte, 136)
+	copy(wantF1[0:100], partA)
+	copy(wantF1[20:50], partB)
+	copy(wantF1[120:136], partC)
+	if got := readAllFile(t, s, cloned.ID, f1.Ino); !bytes.Equal(got, wantF1) {
+		t.Fatalf("cloned f1 sequential duplicate write mismatch")
+	}
+	if got := readAllFile(t, s, cloned.ID, f2.Ino); len(got) != 0 {
+		t.Fatalf("cloned f2 len = %d, want 0 after Replace=true Size=0", len(got))
+	}
+	if got := readAllFile(t, s, cloned.ID, f3.Ino); len(got) != 0 {
+		t.Fatalf("cloned f3 len = %d, want 0 after write+Replace=true Size=0", len(got))
+	}
+
+	if !bytes.Equal(readAllFile(t, s, base.ID, f1.Ino), d1) ||
+		!bytes.Equal(readAllFile(t, s, base.ID, f2.Ino), d2) ||
+		!bytes.Equal(readAllFile(t, s, base.ID, f3.Ino), d3) {
+		t.Fatalf("base layer modified by WriteFilesBatch on clone")
+	}
+
+	if _, err := s.Seal(ctx, cloned.ID); err != nil {
+		t.Fatalf("Seal(cloned) error = %v", err)
+	}
+	if err := s.Delete(ctx, base.ID); err != nil {
+		t.Fatalf("Delete(base) error = %v", err)
+	}
+	if got := readAllFile(t, s, cloned.ID, f1.Ino); !bytes.Equal(got, wantF1) {
+		t.Fatalf("cloned f1 mismatch after Delete(base)")
+	}
+	if err := s.Delete(ctx, cloned.ID); err != nil {
+		t.Fatalf("Delete(cloned) error = %v", err)
+	}
+	env.assertAllEmpty(t)
+}
+

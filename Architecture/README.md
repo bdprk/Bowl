@@ -13,10 +13,12 @@ flowchart TD
         control["control"]
         sandbox["sandbox"]
         volume["volume"]
+        layercache["layercache"]
         egress["egress"]
         oci["oci"]
         layer["layer"]
         objstore["object-store"]
+        task["task"]
     end
 
     cli --> control
@@ -27,25 +29,35 @@ flowchart TD
     control --> oci
     control --> sandbox
     control --> layer
+    control --> layercache
+    control --> task
     control --> egress
 
     sandbox --> volume
+    sandbox --> layercache
     sandbox --> egress
 
     volume --> layer
-    oci --> layer
+    volume --> task
 
+    layercache --> layer
+    layercache --> objstore
+    layercache --> task
+
+    oci --> layer
     layer --> objstore
 ```
 
 | Module | Depends On | Role |
 | --- | --- | --- |
-| `object-store` | *(none)* | Immutable object local staging, range lazy-read, async cloud sync, evict/delete/GC |
-| `egress` | *(none)* | Sandbox network isolation, L7 proxy, secret vault & redacted audit |
-| `layer` | `object-store` | Full-tree CoW POSIX snapshots, O(1) clone, persistent upper, pack & seal, diff, refcounted reclaim |
+| `object-store` | *(none)* | Immutable object local staging, bounded FD read cache, range lazy-read, async cloud sync, evict/delete/GC |
+| `egress` | *(none)* | Sandbox network isolation, L7 proxy, AES-GCM secret vault, on-demand TLS MITM & redacted audit |
+| `task` | *(none)* | Transactional Outbox async task engine, 4-state lifecycle, fenced lease runner, dependencies & audit logs |
+| `layer` | `object-store` | Pure CoW POSIX snapshots, O(1) clone, persistent upper, batch writes, tree/delta export, pack & seal, diff, refcounted reclaim |
 | `oci` | `layer` | Multi-arch OCI image pull, ChainID layer materialization, digest verification, tag catalog & GC |
-| `volume` | `layer` | Logical volumes, commit DAG, branches, tags, real-time quotas, diff, merge, subpath read/write & merge, async layer reclaim |
-| `sandbox` | `volume`, `egress` | Multi-volume isolated sandbox runtime, hot-mount, exec & hot-commit |
-| `control` | `volume`, `oci`, `sandbox`, `layer`, `egress` | Sessions/leases, sandbox orchestration, coordinated GC & API |
+| `layercache` | `layer`, `object-store`, `task` | Automatic incremental zstd raw metadata & pre-synthesized ext4 metadata caching with independent object refcounting |
+| `volume` | `layer`, `task` | Logical volumes (`data`/`rootfs`), commit DAG & async ready state machine, branches, tags, mount leases, real-time quotas, diff, merge & durable reclaim |
+| `sandbox` | `volume`, `layercache`, `egress` | Stateless isolated sandbox runtime (`ext4blk`, `vhost-user-blk`, `vmm`, `agentproto`), exec, zero-blocking hot-commit & fork |
+| `control` | `volume`, `oci`, `sandbox`, `layer`, `layercache`, `task`, `egress` | Sessions/leases, sandbox orchestration, coordinated GC & API |
 | `mount` | `control` | Per-mount POSIX sync filesystem process |
 | `bowl-cli` | `control`, `mount` | Host CLI entrypoint |

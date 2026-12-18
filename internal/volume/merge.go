@@ -79,23 +79,27 @@ func (s *pgStore) Merge(ctx context.Context, volID VolumeID, targetBranch, sourc
 	}
 
 	if isAncestorForScope(commits, ours.ID, theirs.ID, "/") && !opts.NoFastForward {
-		err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 			if _, err := q.GetVolumeForUpdate(ctx, string(volID)); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					return ErrNotFound
 				}
 				return err
 			}
-			if _, err := q.GetBranchForUpdate(ctx, sqlcgen.GetBranchForUpdateParams{
+			branchRow, err := q.GetBranchForUpdate(ctx, sqlcgen.GetBranchForUpdateParams{
 				VolumeID: string(volID),
 				Name:     targetBranch,
-			}); err != nil {
+			})
+			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					return ErrNotFound
 				}
 				return err
 			}
-			_, err := q.UpdateBranchHead(ctx, sqlcgen.UpdateBranchHeadParams{
+			if branchRow.CommitID != string(ours.ID) {
+				return fmt.Errorf("%w: branch %q head is %s, expected %s", ErrConflict, targetBranch, branchRow.CommitID, ours.ID)
+			}
+			_, err = q.UpdateBranchHead(ctx, sqlcgen.UpdateBranchHeadParams{
 				VolumeID:    string(volID),
 				Name:        targetBranch,
 				CommitID:    string(theirs.ID),
@@ -538,7 +542,7 @@ func (s *pgStore) threeWayMerge(
 		}
 	}
 
-	commit, err := s.commitUpper(ctx, vol.ID, targetBranch, upper, theirs.ID, mergedSubpath, opts.Message, opts.Author)
+	commit, err := s.commitUpper(ctx, vol.ID, targetBranch, upper, ours.ID, theirs.ID, mergedSubpath, opts.Message, opts.Author)
 	if err != nil {
 		return MergeResult{}, err
 	}

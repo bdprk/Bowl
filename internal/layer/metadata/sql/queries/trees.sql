@@ -193,3 +193,41 @@ WITH RECURSIVE walk AS (
 SELECT entries
 FROM walk
 WHERE level = 0 AND entries IS NOT NULL;
+
+-- name: ListInodeTreeInodeIDs :many
+WITH RECURSIVE walk AS (
+    SELECT id, level, children
+    FROM layer.inode_tree_nodes
+    WHERE id = sqlc.arg(root_id)::BIGINT
+    UNION ALL
+    SELECT child.id, child.level, child.children
+    FROM walk w
+    CROSS JOIN LATERAL unnest(w.children) AS cid(child_id)
+    JOIN layer.inode_tree_nodes child ON child.id = cid.child_id
+    WHERE w.level > 0 AND cid.child_id > 0
+)
+SELECT leaf.inode_id::BIGINT AS inode_id
+FROM walk w
+CROSS JOIN LATERAL unnest(w.children) AS leaf(inode_id)
+WHERE w.level = 0 AND leaf.inode_id > 0
+ORDER BY inode_id ASC;
+
+-- name: CollectDirLeafEntriesBatch :many
+WITH RECURSIVE walk AS (
+    SELECT n.id AS origin_root_id, n.id, n.level, n.children, n.entries
+    FROM layer.dir_nodes n
+    JOIN (
+        SELECT DISTINCT r.root_id
+        FROM unnest(sqlc.arg(root_ids)::BIGINT[]) AS r(root_id)
+        WHERE r.root_id > 0
+    ) roots ON roots.root_id = n.id
+    UNION ALL
+    SELECT w.origin_root_id, child.id, child.level, child.children, child.entries
+    FROM walk w
+    CROSS JOIN LATERAL unnest(w.children) AS cid(child_id)
+    JOIN layer.dir_nodes child ON child.id = cid.child_id
+    WHERE w.level > 0 AND cid.child_id > 0
+)
+SELECT origin_root_id::BIGINT AS origin_root_id, entries
+FROM walk
+WHERE level = 0 AND entries IS NOT NULL;

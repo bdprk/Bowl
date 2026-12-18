@@ -4,9 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/starsrc/bowl/internal/layer"
+	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume/metadata/sqlcgen"
+)
+
+const (
+	waitCommitInitialInterval = 10 * time.Millisecond
+	waitCommitMaxInterval     = 200 * time.Millisecond
 )
 
 func (s *pgStore) GetCommit(ctx context.Context, volID VolumeID, commitID CommitID) (Commit, error) {
@@ -34,6 +42,200 @@ func (s *pgStore) GetCommit(ctx context.Context, volID VolumeID, commitID Commit
 		return Commit{}, err
 	}
 	return commitRowToCommit(row), nil
+}
+
+func (s *pgStore) MarkCommitReady(ctx context.Context, volID VolumeID, commitID CommitID) error {
+	if ctx == nil {
+		return ErrNilContext
+	}
+	if err := ValidateVolumeID(volID); err != nil {
+		return err
+	}
+	if err := ValidateCommitID(commitID); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
+		row, err := q.GetCommitForUpdate(ctx, sqlcgen.GetCommitForUpdateParams{
+			VolumeID: string(volID),
+			ID:       string(commitID),
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if row.Status == string(CommitStatusSuccess) {
+			return nil
+		}
+		_, err = q.MarkCommitReady(ctx, sqlcgen.MarkCommitReadyParams{
+			VolumeID: string(volID),
+			ID:       string(commitID),
+		})
+		return err
+	})
+}
+
+func (s *pgStore) MarkCommitFailed(ctx context.Context, volID VolumeID, commitID CommitID, reason string) error {
+	if ctx == nil {
+		return ErrNilContext
+	}
+	if err := ValidateVolumeID(volID); err != nil {
+		return err
+	}
+	if err := ValidateCommitID(commitID); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
+		row, err := q.GetCommitForUpdate(ctx, sqlcgen.GetCommitForUpdateParams{
+			VolumeID: string(volID),
+			ID:       string(commitID),
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if row.Status != string(CommitStatusProcessing) {
+			return nil
+		}
+		_, err = q.MarkCommitFailed(ctx, sqlcgen.MarkCommitFailedParams{
+			VolumeID:    string(volID),
+			ID:          string(commitID),
+			StatusError: reason,
+		})
+		return err
+	})
+}
+
+func (s *pgStore) RetryCommitCache(ctx context.Context, volID VolumeID, commitID CommitID, opts task.RetryOptions) (Commit, error) {
+	if ctx == nil {
+		return Commit{}, ErrNilContext
+	}
+	if err := ValidateVolumeID(volID); err != nil {
+		return Commit{}, err
+	}
+	if err := ValidateCommitID(commitID); err != nil {
+		return Commit{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Commit{}, err
+	}
+
+	var updated sqlcgen.VolumeCommit
+	err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
+		row, err := q.GetCommitForUpdate(ctx, sqlcgen.GetCommitForUpdateParams{
+			VolumeID: string(volID),
+			ID:       string(commitID),
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if row.CacheTaskID == "" {
+			return fmt.Errorf("%w: commit %s has no cache task", ErrConflict, commitID)
+		}
+
+		switch CommitStatus(row.Status) {
+		case CommitStatusFailed:
+			updated, err = q.ResetCommitProcessing(ctx, sqlcgen.ResetCommitProcessingParams{
+				VolumeID: string(volID),
+				ID:       string(commitID),
+			})
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrConflict
+				}
+				return err
+			}
+			if _, err := s.tasks.RetryTx(ctx, tx, task.TaskID(row.CacheTaskID), opts); err != nil {
+				return mapTaskErr(err)
+			}
+			return nil
+		case CommitStatusProcessing:
+			if !opts.BypassDependency {
+				return fmt.Errorf("%w: commit %s is processing and BypassDependency is false", ErrConflict, commitID)
+			}
+			if _, err := s.tasks.RetryTx(ctx, tx, task.TaskID(row.CacheTaskID), opts); err != nil {
+				return mapTaskErr(err)
+			}
+			updated = row
+			return nil
+		default:
+			return fmt.Errorf("%w: commit %s in status %s cannot be retried", ErrConflict, commitID, row.Status)
+		}
+	})
+	if err != nil {
+		return Commit{}, err
+	}
+	return commitRowToCommit(updated), nil
+}
+
+func (s *pgStore) WaitCommitReady(ctx context.Context, volID VolumeID, commitID CommitID) (Commit, error) {
+	if ctx == nil {
+		return Commit{}, ErrNilContext
+	}
+	if err := ValidateVolumeID(volID); err != nil {
+		return Commit{}, err
+	}
+	if err := ValidateCommitID(commitID); err != nil {
+		return Commit{}, err
+	}
+
+	interval := waitCommitInitialInterval
+	for {
+		commit, err := s.GetCommit(ctx, volID, commitID)
+		if err != nil {
+			return Commit{}, err
+		}
+		switch commit.Status {
+		case CommitStatusSuccess:
+			return commit, nil
+		case CommitStatusFailed:
+			if commit.StatusError != "" {
+				return Commit{}, fmt.Errorf("%w: %s", ErrCommitFailed, commit.StatusError)
+			}
+			return Commit{}, ErrCommitFailed
+		}
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return Commit{}, ctx.Err()
+		case <-timer.C:
+		}
+		if interval < waitCommitMaxInterval {
+			interval *= 2
+			if interval > waitCommitMaxInterval {
+				interval = waitCommitMaxInterval
+			}
+		}
+	}
+}
+
+func (s *pgStore) ReadExtent(ctx context.Context, ext layer.FileExtent, dst []byte, relOff int64) (int, error) {
+	if ctx == nil {
+		return 0, ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := s.layers.ReadExtent(ctx, ext, dst, relOff)
+	return n, mapLayerErr(err)
 }
 
 func (s *pgStore) OpenUpper(ctx context.Context, volID VolumeID, baseRef string) (*Upper, error) {
@@ -133,7 +335,7 @@ func (s *pgStore) openUpperOnBranch(ctx context.Context, volID VolumeID, branch 
 }
 
 func (s *pgStore) Commit(ctx context.Context, volID VolumeID, branch string, upper *Upper, opts CommitOptions) (Commit, error) {
-	return s.commitUpper(ctx, volID, branch, upper, "", "", opts.Message, opts.Author)
+	return s.commitUpper(ctx, volID, branch, upper, opts.ExpectedParent, "", "", opts.Message, opts.Author)
 }
 
 func (s *pgStore) commitUpper(
@@ -141,6 +343,7 @@ func (s *pgStore) commitUpper(
 	volID VolumeID,
 	branch string,
 	upper *Upper,
+	expectedParent CommitID,
 	secondParent CommitID,
 	mergedSubpath string,
 	message string,
@@ -161,6 +364,11 @@ func (s *pgStore) commitUpper(
 	if upper.VolumeID() != volID {
 		return Commit{}, fmt.Errorf("%w: upper belongs to volume %q, not %q", ErrInvalidInput, upper.VolumeID(), volID)
 	}
+	if expectedParent != "" {
+		if err := ValidateCommitID(expectedParent); err != nil {
+			return Commit{}, err
+		}
+	}
 	if secondParent != "" {
 		if err := ValidateCommitID(secondParent); err != nil {
 			return Commit{}, err
@@ -176,14 +384,18 @@ func (s *pgStore) commitUpper(
 		return Commit{}, ErrUpperClosed
 	}
 
-	if _, err := s.queries.GetBranch(ctx, sqlcgen.GetBranchParams{
+	preBranch, err := s.queries.GetBranch(ctx, sqlcgen.GetBranchParams{
 		VolumeID: string(volID),
 		Name:     branch,
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Commit{}, ErrNotFound
 		}
 		return Commit{}, err
+	}
+	if expectedParent != "" && preBranch.CommitID != string(expectedParent) {
+		return Commit{}, fmt.Errorf("%w: branch %q head is %s, expected %s", ErrConflict, branch, preBranch.CommitID, expectedParent)
 	}
 
 	commitID, err := GenerateCommitID()
@@ -197,8 +409,9 @@ func (s *pgStore) commitUpper(
 
 	var commitRow sqlcgen.VolumeCommit
 	now := s.nowNS()
-	err = s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
-		if _, err := q.GetVolumeForUpdate(ctx, string(volID)); err != nil {
+	err = s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
+		volRow, err := q.GetVolumeForUpdate(ctx, string(volID))
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -212,6 +425,39 @@ func (s *pgStore) commitUpper(
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
+			return err
+		}
+		if expectedParent != "" && branchRow.CommitID != string(expectedParent) {
+			return fmt.Errorf("%w: branch %q head is %s, expected %s", ErrConflict, branch, branchRow.CommitID, expectedParent)
+		}
+
+		parentCommit, err := q.GetCommit(ctx, sqlcgen.GetCommitParams{
+			VolumeID: string(volID),
+			ID:       branchRow.CommitID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		var dependsOnTaskID task.TaskID
+		if parentCommit.Status != string(CommitStatusSuccess) && parentCommit.CacheTaskID != "" {
+			dependsOnTaskID = task.TaskID(parentCommit.CacheTaskID)
+		}
+
+		cacheTask, err := s.enqueueBuildCacheTx(
+			ctx,
+			tx,
+			volID,
+			commitID,
+			upper.layerID,
+			layer.LayerID(parentCommit.LayerID),
+			s.ext4DiskSizeBytes(volRow.MaxBytes),
+			dependsOnTaskID,
+		)
+		if err != nil {
 			return err
 		}
 
@@ -231,6 +477,9 @@ func (s *pgStore) commitUpper(
 			SnapshotBytes: upper.usedBytes,
 			SnapshotFiles: upper.usedFiles,
 			CreatedAtNs:   now,
+			Status:        string(CommitStatusProcessing),
+			CacheTaskID:   string(cacheTask.ID),
+			StatusError:   "",
 		})
 		if err != nil {
 			return err
@@ -245,9 +494,8 @@ func (s *pgStore) commitUpper(
 		return err
 	})
 	if err != nil {
-
 		upper.closed = true
-		s.enqueueLayerDeletes([]string{string(upper.layerID)})
+		s.enqueueStandaloneReclaim(upper.layerID)
 		return Commit{}, err
 	}
 

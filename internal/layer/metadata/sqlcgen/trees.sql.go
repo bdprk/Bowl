@@ -46,6 +46,52 @@ func (q *Queries) CollectDirLeafEntries(ctx context.Context, rootID int64) ([][]
 	return items, nil
 }
 
+const collectDirLeafEntriesBatch = `-- name: CollectDirLeafEntriesBatch :many
+WITH RECURSIVE walk AS (
+    SELECT n.id AS origin_root_id, n.id, n.level, n.children, n.entries
+    FROM layer.dir_nodes n
+    JOIN (
+        SELECT DISTINCT r.root_id
+        FROM unnest($1::BIGINT[]) AS r(root_id)
+        WHERE r.root_id > 0
+    ) roots ON roots.root_id = n.id
+    UNION ALL
+    SELECT w.origin_root_id, child.id, child.level, child.children, child.entries
+    FROM walk w
+    CROSS JOIN LATERAL unnest(w.children) AS cid(child_id)
+    JOIN layer.dir_nodes child ON child.id = cid.child_id
+    WHERE w.level > 0 AND cid.child_id > 0
+)
+SELECT origin_root_id::BIGINT AS origin_root_id, entries
+FROM walk
+WHERE level = 0 AND entries IS NOT NULL
+`
+
+type CollectDirLeafEntriesBatchRow struct {
+	OriginRootID int64
+	Entries      []byte
+}
+
+func (q *Queries) CollectDirLeafEntriesBatch(ctx context.Context, rootIds []int64) ([]CollectDirLeafEntriesBatchRow, error) {
+	rows, err := q.db.Query(ctx, collectDirLeafEntriesBatch, rootIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CollectDirLeafEntriesBatchRow{}
+	for rows.Next() {
+		var i CollectDirLeafEntriesBatchRow
+		if err := rows.Scan(&i.OriginRootID, &i.Entries); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const decDirNodeRefs = `-- name: DecDirNodeRefs :many
 WITH input AS (
     SELECT k.id, SUM(d.delta)::BIGINT AS delta
@@ -375,6 +421,45 @@ func (q *Queries) InsertInodeTreeNode(ctx context.Context, arg InsertInodeTreeNo
 		&i.Children,
 	)
 	return i, err
+}
+
+const listInodeTreeInodeIDs = `-- name: ListInodeTreeInodeIDs :many
+WITH RECURSIVE walk AS (
+    SELECT id, level, children
+    FROM layer.inode_tree_nodes
+    WHERE id = $1::BIGINT
+    UNION ALL
+    SELECT child.id, child.level, child.children
+    FROM walk w
+    CROSS JOIN LATERAL unnest(w.children) AS cid(child_id)
+    JOIN layer.inode_tree_nodes child ON child.id = cid.child_id
+    WHERE w.level > 0 AND cid.child_id > 0
+)
+SELECT leaf.inode_id::BIGINT AS inode_id
+FROM walk w
+CROSS JOIN LATERAL unnest(w.children) AS leaf(inode_id)
+WHERE w.level = 0 AND leaf.inode_id > 0
+ORDER BY inode_id ASC
+`
+
+func (q *Queries) ListInodeTreeInodeIDs(ctx context.Context, rootID int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listInodeTreeInodeIDs, rootID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var inode_id int64
+		if err := rows.Scan(&inode_id); err != nil {
+			return nil, err
+		}
+		items = append(items, inode_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lookupInodeID = `-- name: LookupInodeID :one

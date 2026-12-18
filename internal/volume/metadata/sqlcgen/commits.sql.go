@@ -37,22 +37,27 @@ WHERE c.volume_id = $1
       FROM walk w
       WHERE w.id = c.id
   )
-RETURNING c.layer_id
+RETURNING c.layer_id, c.cache_task_id
 `
 
-func (q *Queries) DeleteUnreachableCommits(ctx context.Context, volumeID string) ([]string, error) {
+type DeleteUnreachableCommitsRow struct {
+	LayerID     string
+	CacheTaskID string
+}
+
+func (q *Queries) DeleteUnreachableCommits(ctx context.Context, volumeID string) ([]DeleteUnreachableCommitsRow, error) {
 	rows, err := q.db.Query(ctx, deleteUnreachableCommits, volumeID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []DeleteUnreachableCommitsRow{}
 	for rows.Next() {
-		var layer_id string
-		if err := rows.Scan(&layer_id); err != nil {
+		var i DeleteUnreachableCommitsRow
+		if err := rows.Scan(&i.LayerID, &i.CacheTaskID); err != nil {
 			return nil, err
 		}
-		items = append(items, layer_id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -63,7 +68,8 @@ func (q *Queries) DeleteUnreachableCommits(ctx context.Context, volumeID string)
 const getCommit = `-- name: GetCommit :one
 SELECT
     id, volume_id, layer_id, parent_ids, merged_subpath,
-    message, author, snapshot_bytes, snapshot_files, created_at_ns
+    message, author, snapshot_bytes, snapshot_files, created_at_ns,
+    status, cache_task_id, status_error
 FROM volume.commits
 WHERE volume_id = $1 AND id = $2
 `
@@ -87,6 +93,45 @@ func (q *Queries) GetCommit(ctx context.Context, arg GetCommitParams) (VolumeCom
 		&i.SnapshotBytes,
 		&i.SnapshotFiles,
 		&i.CreatedAtNs,
+		&i.Status,
+		&i.CacheTaskID,
+		&i.StatusError,
+	)
+	return i, err
+}
+
+const getCommitForUpdate = `-- name: GetCommitForUpdate :one
+SELECT
+    id, volume_id, layer_id, parent_ids, merged_subpath,
+    message, author, snapshot_bytes, snapshot_files, created_at_ns,
+    status, cache_task_id, status_error
+FROM volume.commits
+WHERE volume_id = $1 AND id = $2
+FOR UPDATE
+`
+
+type GetCommitForUpdateParams struct {
+	VolumeID string
+	ID       string
+}
+
+func (q *Queries) GetCommitForUpdate(ctx context.Context, arg GetCommitForUpdateParams) (VolumeCommit, error) {
+	row := q.db.QueryRow(ctx, getCommitForUpdate, arg.VolumeID, arg.ID)
+	var i VolumeCommit
+	err := row.Scan(
+		&i.ID,
+		&i.VolumeID,
+		&i.LayerID,
+		&i.ParentIds,
+		&i.MergedSubpath,
+		&i.Message,
+		&i.Author,
+		&i.SnapshotBytes,
+		&i.SnapshotFiles,
+		&i.CreatedAtNs,
+		&i.Status,
+		&i.CacheTaskID,
+		&i.StatusError,
 	)
 	return i, err
 }
@@ -94,14 +139,17 @@ func (q *Queries) GetCommit(ctx context.Context, arg GetCommitParams) (VolumeCom
 const insertCommit = `-- name: InsertCommit :one
 INSERT INTO volume.commits (
     id, volume_id, layer_id, parent_ids, merged_subpath,
-    message, author, snapshot_bytes, snapshot_files, created_at_ns
+    message, author, snapshot_bytes, snapshot_files, created_at_ns,
+    status, cache_task_id, status_error
 ) VALUES (
     $1, $2, $3, $4, $5,
-    $6, $7, $8, $9, $10
+    $6, $7, $8, $9, $10,
+    $11, $12, $13
 )
 RETURNING
     id, volume_id, layer_id, parent_ids, merged_subpath,
-    message, author, snapshot_bytes, snapshot_files, created_at_ns
+    message, author, snapshot_bytes, snapshot_files, created_at_ns,
+    status, cache_task_id, status_error
 `
 
 type InsertCommitParams struct {
@@ -115,6 +163,9 @@ type InsertCommitParams struct {
 	SnapshotBytes int64
 	SnapshotFiles int64
 	CreatedAtNs   int64
+	Status        string
+	CacheTaskID   string
+	StatusError   string
 }
 
 func (q *Queries) InsertCommit(ctx context.Context, arg InsertCommitParams) (VolumeCommit, error) {
@@ -129,6 +180,9 @@ func (q *Queries) InsertCommit(ctx context.Context, arg InsertCommitParams) (Vol
 		arg.SnapshotBytes,
 		arg.SnapshotFiles,
 		arg.CreatedAtNs,
+		arg.Status,
+		arg.CacheTaskID,
+		arg.StatusError,
 	)
 	var i VolumeCommit
 	err := row.Scan(
@@ -142,6 +196,9 @@ func (q *Queries) InsertCommit(ctx context.Context, arg InsertCommitParams) (Vol
 		&i.SnapshotBytes,
 		&i.SnapshotFiles,
 		&i.CreatedAtNs,
+		&i.Status,
+		&i.CacheTaskID,
+		&i.StatusError,
 	)
 	return i, err
 }
@@ -149,7 +206,8 @@ func (q *Queries) InsertCommit(ctx context.Context, arg InsertCommitParams) (Vol
 const listVolumeCommits = `-- name: ListVolumeCommits :many
 SELECT
     id, volume_id, layer_id, parent_ids, merged_subpath,
-    message, author, snapshot_bytes, snapshot_files, created_at_ns
+    message, author, snapshot_bytes, snapshot_files, created_at_ns,
+    status, cache_task_id, status_error
 FROM volume.commits
 WHERE volume_id = $1
 ORDER BY created_at_ns ASC, id ASC
@@ -175,6 +233,9 @@ func (q *Queries) ListVolumeCommits(ctx context.Context, volumeID string) ([]Vol
 			&i.SnapshotBytes,
 			&i.SnapshotFiles,
 			&i.CreatedAtNs,
+			&i.Status,
+			&i.CacheTaskID,
+			&i.StatusError,
 		); err != nil {
 			return nil, err
 		}
@@ -186,29 +247,109 @@ func (q *Queries) ListVolumeCommits(ctx context.Context, volumeID string) ([]Vol
 	return items, nil
 }
 
-const listVolumeLayerIDs = `-- name: ListVolumeLayerIDs :many
-SELECT layer_id
+const listVolumeLayersForReclaim = `-- name: ListVolumeLayersForReclaim :many
+SELECT layer_id, cache_task_id
 FROM volume.commits
 WHERE volume_id = $1
 ORDER BY created_at_ns ASC, id ASC
 `
 
-func (q *Queries) ListVolumeLayerIDs(ctx context.Context, volumeID string) ([]string, error) {
-	rows, err := q.db.Query(ctx, listVolumeLayerIDs, volumeID)
+type ListVolumeLayersForReclaimRow struct {
+	LayerID     string
+	CacheTaskID string
+}
+
+func (q *Queries) ListVolumeLayersForReclaim(ctx context.Context, volumeID string) ([]ListVolumeLayersForReclaimRow, error) {
+	rows, err := q.db.Query(ctx, listVolumeLayersForReclaim, volumeID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []ListVolumeLayersForReclaimRow{}
 	for rows.Next() {
-		var layer_id string
-		if err := rows.Scan(&layer_id); err != nil {
+		var i ListVolumeLayersForReclaimRow
+		if err := rows.Scan(&i.LayerID, &i.CacheTaskID); err != nil {
 			return nil, err
 		}
-		items = append(items, layer_id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return items, nil
+}
+
+const markCommitFailed = `-- name: MarkCommitFailed :execrows
+UPDATE volume.commits
+SET status = 'failed', status_error = $3
+WHERE volume_id = $1 AND id = $2 AND status = 'processing'
+`
+
+type MarkCommitFailedParams struct {
+	VolumeID    string
+	ID          string
+	StatusError string
+}
+
+func (q *Queries) MarkCommitFailed(ctx context.Context, arg MarkCommitFailedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markCommitFailed, arg.VolumeID, arg.ID, arg.StatusError)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markCommitReady = `-- name: MarkCommitReady :execrows
+UPDATE volume.commits
+SET status = 'success', status_error = ''
+WHERE volume_id = $1 AND id = $2 AND status IN ('processing', 'failed')
+`
+
+type MarkCommitReadyParams struct {
+	VolumeID string
+	ID       string
+}
+
+func (q *Queries) MarkCommitReady(ctx context.Context, arg MarkCommitReadyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markCommitReady, arg.VolumeID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resetCommitProcessing = `-- name: ResetCommitProcessing :one
+UPDATE volume.commits
+SET status = 'processing', status_error = ''
+WHERE volume_id = $1 AND id = $2 AND status = 'failed'
+RETURNING
+    id, volume_id, layer_id, parent_ids, merged_subpath,
+    message, author, snapshot_bytes, snapshot_files, created_at_ns,
+    status, cache_task_id, status_error
+`
+
+type ResetCommitProcessingParams struct {
+	VolumeID string
+	ID       string
+}
+
+func (q *Queries) ResetCommitProcessing(ctx context.Context, arg ResetCommitProcessingParams) (VolumeCommit, error) {
+	row := q.db.QueryRow(ctx, resetCommitProcessing, arg.VolumeID, arg.ID)
+	var i VolumeCommit
+	err := row.Scan(
+		&i.ID,
+		&i.VolumeID,
+		&i.LayerID,
+		&i.ParentIds,
+		&i.MergedSubpath,
+		&i.Message,
+		&i.Author,
+		&i.SnapshotBytes,
+		&i.SnapshotFiles,
+		&i.CreatedAtNs,
+		&i.Status,
+		&i.CacheTaskID,
+		&i.StatusError,
+	)
+	return i, err
 }

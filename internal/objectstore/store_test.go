@@ -181,6 +181,7 @@ func TestOptionsNormalize(t *testing.T) {
 		{name: "whitespace_dir", opts: objectstore.Options{DataDir: "   \t\n  "}},
 		{name: "negative_max_size", opts: objectstore.Options{DataDir: "/tmp/store", MaxObjectSize: -1}},
 		{name: "below_min_max_size", opts: objectstore.Options{DataDir: "/tmp/store", MaxObjectSize: objectstore.MinObjectSize - 1}},
+		{name: "negative_read_cache_size", opts: objectstore.Options{DataDir: "/tmp/store", ReadCacheSize: -1}},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -202,16 +203,20 @@ func TestOptionsNormalize(t *testing.T) {
 	if norm.MaxObjectSize != objectstore.DefaultMaxObjectSize {
 		t.Fatalf("MaxObjectSize = %d, want %d", norm.MaxObjectSize, objectstore.DefaultMaxObjectSize)
 	}
+	if norm.ReadCacheSize != objectstore.DefaultReadCacheSize {
+		t.Fatalf("ReadCacheSize = %d, want %d", norm.ReadCacheSize, objectstore.DefaultReadCacheSize)
+	}
 
 	minNorm, err := (objectstore.Options{
 		DataDir:       "/tmp/bowl",
 		MaxObjectSize: objectstore.MinObjectSize,
+		ReadCacheSize: 8,
 		SkipMigrate:   true,
 	}).Normalize()
 	if err != nil {
 		t.Fatalf("Normalize(min) error = %v", err)
 	}
-	if minNorm.MaxObjectSize != objectstore.MinObjectSize || !minNorm.SkipMigrate {
+	if minNorm.MaxObjectSize != objectstore.MinObjectSize || minNorm.ReadCacheSize != 8 || !minNorm.SkipMigrate {
 		t.Fatalf("Normalize(min) = %+v", minNorm)
 	}
 }
@@ -895,6 +900,11 @@ func TestStatReadAtAndExtentsIntegration(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, rel)); err != nil {
 		t.Fatalf("os.Remove() error = %v", err)
 	}
+	if closer, ok := st.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	}
 	if _, err := st.ReadAt(ctx, exts[2].Key, make([]byte, 16), 0); !errors.Is(err, objectstore.ErrNotFound) {
 		t.Fatalf("ReadAt(missing local file) error = %v, want ErrNotFound", err)
 	}
@@ -1083,4 +1093,256 @@ func TestConcurrentPutReadAtStatDeleteRace(t *testing.T) {
 	if got := countObjectRows(t, ctx, pool); got != 0 {
 		t.Fatalf("leftover PG rows after deleting all keys = %d, want 0", got)
 	}
+}
+
+func TestReadCacheHitEvictionDeleteAndClose(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("hit_bypasses_pg_and_open", func(t *testing.T) {
+		pool := pgtest.OpenPool(t)
+		dir := t.TempDir()
+		st := newTestStore(t, objectstore.Options{
+			DB:            pool,
+			DataDir:       dir,
+			ReadCacheSize: 8,
+		})
+		closer, ok := st.(io.Closer)
+		if !ok {
+			t.Fatalf("Store implementation does not satisfy io.Closer")
+		}
+		defer func() { _ = closer.Close() }()
+
+		payload := makePattern(8192, 71)
+		exts, err := st.Put(ctx, bytes.NewReader(payload))
+		if err != nil || len(exts) != 1 {
+			t.Fatalf("Put() = (%+v, %v)", exts, err)
+		}
+		key := exts[0].Key
+		assertObjectBytes(t, ctx, st, key, payload)
+
+		if _, err := pool.Exec(ctx, `DELETE FROM objectstore.objects WHERE key = $1`, string(key)); err != nil {
+			t.Fatalf("direct DELETE from PG failed: %v", err)
+		}
+		rel, err := objectstore.LocalObjectRelPath(key)
+		if err != nil {
+			t.Fatalf("LocalObjectRelPath() error = %v", err)
+		}
+		if err := os.Remove(filepath.Join(dir, rel)); err != nil {
+			t.Fatalf("os.Remove() error = %v", err)
+		}
+
+		var wg sync.WaitGroup
+		for g := range 16 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				off := int64((id * 257) % (len(payload) - 512))
+				buf := make([]byte, 512)
+				n, err := st.ReadAt(ctx, key, buf, off)
+				if err != nil || n != len(buf) || !bytes.Equal(buf, payload[off:off+int64(len(buf))]) {
+					t.Errorf("goroutine %d cached ReadAt = (%d, %v)", id, n, err)
+				}
+			}(g)
+		}
+		wg.Wait()
+
+		if n, err := st.ReadAt(ctx, key, make([]byte, 4), int64(len(payload))); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("cached ReadAt(at EOF) = (%d, %v), want (0, io.EOF)", n, err)
+		}
+		if n, err := st.ReadAt(ctx, key, nil, 0); n != 0 || err != nil {
+			t.Fatalf("cached ReadAt(empty dst) = (%d, %v), want (0, nil)", n, err)
+		}
+	})
+
+	t.Run("lru_eviction", func(t *testing.T) {
+		dir := t.TempDir()
+		st := newTestStore(t, objectstore.Options{
+			DataDir:       dir,
+			ReadCacheSize: 2,
+		})
+		closer := st.(io.Closer)
+		defer func() { _ = closer.Close() }()
+
+		p1 := makePattern(4096, 81)
+		p2 := makePattern(4096, 82)
+		p3 := makePattern(4096, 83)
+		e1, err := st.Put(ctx, bytes.NewReader(p1))
+		if err != nil {
+			t.Fatalf("Put(p1) error = %v", err)
+		}
+		e2, err := st.Put(ctx, bytes.NewReader(p2))
+		if err != nil {
+			t.Fatalf("Put(p2) error = %v", err)
+		}
+		e3, err := st.Put(ctx, bytes.NewReader(p3))
+		if err != nil {
+			t.Fatalf("Put(p3) error = %v", err)
+		}
+		k1, k2, k3 := e1[0].Key, e2[0].Key, e3[0].Key
+
+		assertObjectBytes(t, ctx, st, k1, p1)
+		assertObjectBytes(t, ctx, st, k2, p2)
+		assertObjectBytes(t, ctx, st, k1, p1)
+		assertObjectBytes(t, ctx, st, k3, p3)
+
+		for _, k := range []objectstore.ObjectKey{k1, k2, k3} {
+			rel, err := objectstore.LocalObjectRelPath(k)
+			if err != nil {
+				t.Fatalf("LocalObjectRelPath(%s) error = %v", k, err)
+			}
+			if err := os.Remove(filepath.Join(dir, rel)); err != nil {
+				t.Fatalf("os.Remove(%s) error = %v", k, err)
+			}
+		}
+
+		assertObjectBytes(t, ctx, st, k1, p1)
+		assertObjectBytes(t, ctx, st, k3, p3)
+		if _, err := st.ReadAt(ctx, k2, make([]byte, 16), 0); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("ReadAt(evicted k2) error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("delete_evicts_cached_fd", func(t *testing.T) {
+		st := newTestStore(t, objectstore.Options{
+			ReadCacheSize: 8,
+		})
+		closer := st.(io.Closer)
+		defer func() { _ = closer.Close() }()
+
+		p := makePattern(2048, 91)
+		exts, err := st.Put(ctx, bytes.NewReader(p))
+		if err != nil {
+			t.Fatalf("Put() error = %v", err)
+		}
+		key := exts[0].Key
+		assertObjectBytes(t, ctx, st, key, p)
+
+		if err := st.Delete(ctx, key); err != nil {
+			t.Fatalf("Delete() error = %v", err)
+		}
+		if _, err := st.ReadAt(ctx, key, make([]byte, 16), 0); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("ReadAt(deleted cached key) error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("close_evicts_and_closes_fds", func(t *testing.T) {
+		dir := t.TempDir()
+		st := newTestStore(t, objectstore.Options{
+			DataDir:       dir,
+			ReadCacheSize: 8,
+		})
+		closer := st.(io.Closer)
+
+		p1 := makePattern(1024, 95)
+		p2 := makePattern(1024, 96)
+		e1, err := st.Put(ctx, bytes.NewReader(p1))
+		if err != nil {
+			t.Fatalf("Put(p1) error = %v", err)
+		}
+		e2, err := st.Put(ctx, bytes.NewReader(p2))
+		if err != nil {
+			t.Fatalf("Put(p2) error = %v", err)
+		}
+		k1, k2 := e1[0].Key, e2[0].Key
+		assertObjectBytes(t, ctx, st, k1, p1)
+		assertObjectBytes(t, ctx, st, k2, p2)
+
+		for _, k := range []objectstore.ObjectKey{k1, k2} {
+			rel, err := objectstore.LocalObjectRelPath(k)
+			if err != nil {
+				t.Fatalf("LocalObjectRelPath(%s) error = %v", k, err)
+			}
+			if err := os.Remove(filepath.Join(dir, rel)); err != nil {
+				t.Fatalf("os.Remove(%s) error = %v", k, err)
+			}
+		}
+
+		assertObjectBytes(t, ctx, st, k1, p1)
+		assertObjectBytes(t, ctx, st, k2, p2)
+
+		if err := closer.Close(); err != nil {
+			t.Fatalf("Close(first) error = %v", err)
+		}
+		if err := closer.Close(); err != nil {
+			t.Fatalf("Close(second) error = %v", err)
+		}
+		if _, err := st.ReadAt(ctx, k1, make([]byte, 16), 0); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("ReadAt(k1 after Close) error = %v, want ErrNotFound", err)
+		}
+		if _, err := st.ReadAt(ctx, k2, make([]byte, 16), 0); !errors.Is(err, objectstore.ErrNotFound) {
+			t.Fatalf("ReadAt(k2 after Close) error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("concurrent_read_evict_delete_close_race", func(t *testing.T) {
+		st := newTestStore(t, objectstore.Options{
+			ReadCacheSize: 4,
+		})
+		closer := st.(io.Closer)
+		defer func() { _ = closer.Close() }()
+
+		const numObjs = 16
+		keys := make([]objectstore.ObjectKey, numObjs)
+		payloads := make([][]byte, numObjs)
+		for i := range numObjs {
+			payloads[i] = makePattern(4096+i*128, byte(100+i))
+			exts, err := st.Put(ctx, bytes.NewReader(payloads[i]))
+			if err != nil {
+				t.Fatalf("Put(%d) error = %v", i, err)
+			}
+			keys[i] = exts[0].Key
+		}
+
+		var wg sync.WaitGroup
+		for r := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				buf := make([]byte, 512)
+				for iter := range 64 {
+					idx := (id*7 + iter) % numObjs
+					n, err := st.ReadAt(ctx, keys[idx], buf, 256)
+					if err != nil {
+						if !errors.Is(err, objectstore.ErrNotFound) {
+							t.Errorf("reader %d ReadAt(%d) unexpected error = %v", id, idx, err)
+						}
+						continue
+					}
+					if n != len(buf) || !bytes.Equal(buf, payloads[idx][256:768]) {
+						t.Errorf("reader %d ReadAt(%d) corrupted data", id, idx)
+					}
+				}
+			}(r)
+		}
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < numObjs; i += 2 {
+				if err := st.Delete(ctx, keys[i]); err != nil {
+					t.Errorf("Delete(%d) error = %v", i, err)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 8 {
+				if err := closer.Close(); err != nil {
+					t.Errorf("Close() error = %v", err)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}()
+
+		wg.Wait()
+
+		for i := 0; i < numObjs; i += 2 {
+			if _, err := st.ReadAt(ctx, keys[i], make([]byte, 16), 0); !errors.Is(err, objectstore.ErrNotFound) {
+				t.Fatalf("ReadAt(deleted %d) error = %v, want ErrNotFound", i, err)
+			}
+		}
+		for i := 1; i < numObjs; i += 2 {
+			assertObjectBytes(t, ctx, st, keys[i], payloads[i])
+		}
+	})
 }

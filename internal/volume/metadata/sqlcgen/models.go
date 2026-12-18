@@ -23,6 +23,21 @@ type VolumeCommit struct {
 	SnapshotBytes int64
 	SnapshotFiles int64
 	CreatedAtNs   int64
+	Status        string
+	CacheTaskID   string
+	StatusError   string
+}
+
+type VolumeMount struct {
+	ID            string
+	VolumeID      string
+	Branch        string
+	Mode          string
+	HolderKind    string
+	HolderID      string
+	CreatedAtNs   int64
+	HeartbeatAtNs int64
+	ExpiresAtNs   int64
 }
 
 type VolumeTag struct {
@@ -41,4 +56,6 @@ type VolumeVolume struct {
 	MaxFiles      int64
 	CreatedAtNs   int64
 	UpdatedAtNs   int64
+	Kind          string
+	ImageRef      string
 }

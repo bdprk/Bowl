@@ -52,7 +52,7 @@ func (s *pgStore) CreateBranch(ctx context.Context, volID VolumeID, name, fromRe
 	}
 
 	var row sqlcgen.VolumeBranch
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		if _, err := q.GetVolumeForUpdate(ctx, string(volID)); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
@@ -163,11 +163,8 @@ func (s *pgStore) ResetBranch(ctx context.Context, volID VolumeID, name, targetR
 		return Branch{}, err
 	}
 
-	var (
-		row       sqlcgen.VolumeBranch
-		reclaimed []string
-	)
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	var row sqlcgen.VolumeBranch
+	err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		if _, err := q.GetVolumeForUpdate(ctx, string(volID)); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
@@ -183,6 +180,21 @@ func (s *pgStore) ResetBranch(ctx context.Context, volID VolumeID, name, targetR
 			}
 			return err
 		}
+		now := s.nowNS()
+		if _, err := q.DeleteExpiredMounts(ctx, now); err != nil {
+			return err
+		}
+		activeMounts, err := q.CountActiveBranchMounts(ctx, sqlcgen.CountActiveBranchMountsParams{
+			VolumeID:    string(volID),
+			Branch:      name,
+			ExpiresAtNs: now,
+		})
+		if err != nil {
+			return err
+		}
+		if activeMounts > 0 {
+			return ErrMountActive
+		}
 		target, err := resolveRefTx(ctx, q, volID, targetRef)
 		if err != nil {
 			return err
@@ -191,23 +203,23 @@ func (s *pgStore) ResetBranch(ctx context.Context, volID VolumeID, name, targetR
 			VolumeID:    string(volID),
 			Name:        name,
 			CommitID:    target.ID,
-			UpdatedAtNs: s.nowNS(),
+			UpdatedAtNs: now,
 		})
 		if err != nil {
 			return err
 		}
 		if opts.Prune {
-			reclaimed, err = q.DeleteUnreachableCommits(ctx, string(volID))
+			reclaimed, err := q.DeleteUnreachableCommits(ctx, string(volID))
 			if err != nil {
 				return err
 			}
+			return s.scheduleReclaimTx(ctx, tx, reclaimTargetsFromDeletedCommits(reclaimed))
 		}
 		return nil
 	})
 	if err != nil {
 		return Branch{}, err
 	}
-	s.enqueueLayerDeletes(reclaimed)
 	return branchRowToBranch(row), nil
 }
 
@@ -225,8 +237,7 @@ func (s *pgStore) DeleteBranch(ctx context.Context, volID VolumeID, name string)
 		return err
 	}
 
-	var reclaimed []string
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	return s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		vol, err := q.GetVolumeForUpdate(ctx, string(volID))
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -236,6 +247,30 @@ func (s *pgStore) DeleteBranch(ctx context.Context, volID VolumeID, name string)
 		}
 		if name == vol.DefaultBranch {
 			return ErrProtectedBranch
+		}
+		if _, err := q.GetBranchForUpdate(ctx, sqlcgen.GetBranchForUpdateParams{
+			VolumeID: string(volID),
+			Name:     name,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		now := s.nowNS()
+		if _, err := q.DeleteExpiredMounts(ctx, now); err != nil {
+			return err
+		}
+		activeMounts, err := q.CountActiveBranchMounts(ctx, sqlcgen.CountActiveBranchMountsParams{
+			VolumeID:    string(volID),
+			Branch:      name,
+			ExpiresAtNs: now,
+		})
+		if err != nil {
+			return err
+		}
+		if activeMounts > 0 {
+			return ErrMountActive
 		}
 		n, err := q.DeleteBranch(ctx, sqlcgen.DeleteBranchParams{
 			VolumeID: string(volID),
@@ -247,14 +282,12 @@ func (s *pgStore) DeleteBranch(ctx context.Context, volID VolumeID, name string)
 		if n == 0 {
 			return ErrNotFound
 		}
-		reclaimed, err = q.DeleteUnreachableCommits(ctx, string(volID))
-		return err
+		reclaimed, err := q.DeleteUnreachableCommits(ctx, string(volID))
+		if err != nil {
+			return err
+		}
+		return s.scheduleReclaimTx(ctx, tx, reclaimTargetsFromDeletedCommits(reclaimed))
 	})
-	if err != nil {
-		return err
-	}
-	s.enqueueLayerDeletes(reclaimed)
-	return nil
 }
 
 func (s *pgStore) CreateTag(ctx context.Context, volID VolumeID, name, targetRef, message string) (Tag, error) {
@@ -275,7 +308,7 @@ func (s *pgStore) CreateTag(ctx context.Context, volID VolumeID, name, targetRef
 	}
 
 	var row sqlcgen.VolumeTag
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	err := s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		if _, err := q.GetVolumeForUpdate(ctx, string(volID)); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
@@ -382,8 +415,7 @@ func (s *pgStore) DeleteTag(ctx context.Context, volID VolumeID, name string) er
 		return err
 	}
 
-	var reclaimed []string
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	return s.withWriteTx(ctx, func(tx pgx.Tx, q *sqlcgen.Queries) error {
 		if _, err := q.GetVolumeForUpdate(ctx, string(volID)); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
@@ -400,12 +432,10 @@ func (s *pgStore) DeleteTag(ctx context.Context, volID VolumeID, name string) er
 		if n == 0 {
 			return ErrNotFound
 		}
-		reclaimed, err = q.DeleteUnreachableCommits(ctx, string(volID))
-		return err
+		reclaimed, err := q.DeleteUnreachableCommits(ctx, string(volID))
+		if err != nil {
+			return err
+		}
+		return s.scheduleReclaimTx(ctx, tx, reclaimTargetsFromDeletedCommits(reclaimed))
 	})
-	if err != nil {
-		return err
-	}
-	s.enqueueLayerDeletes(reclaimed)
-	return nil
 }

@@ -1,6 +1,7 @@
 package objectstore
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -18,6 +20,7 @@ import (
 const (
 	DefaultMaxObjectSize int64 = 64 << 20
 	MinObjectSize        int64 = 64 << 10
+	DefaultReadCacheSize       = 256
 )
 
 type ObjectKey string
@@ -37,6 +40,7 @@ type Options struct {
 	DB            *pgxpool.Pool
 	DataDir       string
 	MaxObjectSize int64
+	ReadCacheSize int
 	SkipMigrate   bool
 }
 
@@ -56,6 +60,16 @@ func (o Options) Normalize() (Options, error) {
 			MinObjectSize,
 		)
 	}
+	if o.ReadCacheSize < 0 {
+		return Options{}, fmt.Errorf(
+			"%w: ReadCacheSize %d must not be negative",
+			ErrInvalidInput,
+			o.ReadCacheSize,
+		)
+	}
+	if o.ReadCacheSize == 0 {
+		o.ReadCacheSize = DefaultReadCacheSize
+	}
 	return o, nil
 }
 
@@ -74,11 +88,172 @@ var (
 	ErrIntegrityMismatch = errors.New("objectstore: integrity mismatch")
 )
 
-var _ Store = (*localStore)(nil)
+var (
+	_ Store     = (*localStore)(nil)
+	_ io.Closer = (*localStore)(nil)
+)
+
+type cachedObject struct {
+	key     ObjectKey
+	size    int64
+	file    *os.File
+	refs    int32
+	evicted bool
+	elem    *list.Element
+}
+
+type readCache struct {
+	mu        sync.Mutex
+	maxSize   int
+	deleteGen uint64
+	entries   map[ObjectKey]*cachedObject
+	lru       *list.List
+}
+
+func newReadCache(maxSize int) *readCache {
+	return &readCache{
+		maxSize: maxSize,
+		entries: make(map[ObjectKey]*cachedObject),
+		lru:     list.New(),
+	}
+}
+
+func (c *readCache) get(key ObjectKey) (*cachedObject, uint64) {
+	c.mu.Lock()
+	entry, ok := c.entries[key]
+	if !ok {
+		gen := c.deleteGen
+		c.mu.Unlock()
+		return nil, gen
+	}
+	entry.refs++
+	c.lru.MoveToFront(entry.elem)
+	c.mu.Unlock()
+	return entry, 0
+}
+
+func (c *readCache) putAndPin(key ObjectKey, size int64, file *os.File, gen uint64) *cachedObject {
+	var toClose []*os.File
+
+	c.mu.Lock()
+	if c.maxSize <= 0 || c.deleteGen != gen {
+		c.mu.Unlock()
+		return &cachedObject{
+			key:     key,
+			size:    size,
+			file:    file,
+			refs:    1,
+			evicted: true,
+		}
+	}
+	if existing, ok := c.entries[key]; ok {
+		existing.refs++
+		c.lru.MoveToFront(existing.elem)
+		c.mu.Unlock()
+		_ = file.Close()
+		return existing
+	}
+
+	entry := &cachedObject{
+		key:  key,
+		size: size,
+		file: file,
+		refs: 1,
+	}
+	entry.elem = c.lru.PushFront(entry)
+	c.entries[key] = entry
+
+	for len(c.entries) > c.maxSize {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		victim := back.Value.(*cachedObject)
+		c.lru.Remove(back)
+		delete(c.entries, victim.key)
+		victim.elem = nil
+		victim.evicted = true
+		if victim.refs == 0 && victim.file != nil {
+			toClose = append(toClose, victim.file)
+			victim.file = nil
+		}
+	}
+	c.mu.Unlock()
+
+	for _, f := range toClose {
+		_ = f.Close()
+	}
+	return entry
+}
+
+func (c *readCache) release(entry *cachedObject) {
+	c.mu.Lock()
+	entry.refs--
+	var toClose *os.File
+	if entry.refs == 0 && entry.evicted && entry.file != nil {
+		toClose = entry.file
+		entry.file = nil
+	}
+	c.mu.Unlock()
+
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (c *readCache) evict(key ObjectKey) {
+	c.mu.Lock()
+	c.deleteGen++
+	entry, ok := c.entries[key]
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	c.lru.Remove(entry.elem)
+	delete(c.entries, key)
+	entry.elem = nil
+	entry.evicted = true
+	var toClose *os.File
+	if entry.refs == 0 && entry.file != nil {
+		toClose = entry.file
+		entry.file = nil
+	}
+	c.mu.Unlock()
+
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (c *readCache) closeAll() error {
+	c.mu.Lock()
+	c.deleteGen++
+	toClose := make([]*os.File, 0, len(c.entries))
+	for _, entry := range c.entries {
+		entry.elem = nil
+		entry.evicted = true
+		if entry.refs == 0 && entry.file != nil {
+			toClose = append(toClose, entry.file)
+			entry.file = nil
+		}
+	}
+	clear(c.entries)
+	c.lru.Init()
+	c.mu.Unlock()
+
+	var firstErr error
+	for _, f := range toClose {
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
 
 type localStore struct {
-	opts    Options
-	queries *sqlcgen.Queries
+	opts      Options
+	queries   *sqlcgen.Queries
+	readCache *readCache
 }
 
 func Migrate(ctx context.Context, db *pgxpool.Pool) error {
@@ -123,9 +298,14 @@ func New(ctx context.Context, opts Options) (Store, error) {
 	}
 
 	return &localStore{
-		opts:    norm,
-		queries: sqlcgen.New(norm.DB),
+		opts:      norm,
+		queries:   sqlcgen.New(norm.DB),
+		readCache: newReadCache(norm.ReadCacheSize),
 	}, nil
+}
+
+func (s *localStore) Close() error {
+	return s.readCache.closeAll()
 }
 
 func (s *localStore) objectPath(key ObjectKey) (string, error) {
@@ -160,6 +340,35 @@ func (s *localStore) Stat(ctx context.Context, key ObjectKey) (ObjectMeta, error
 	}, nil
 }
 
+func readAtFromFile(f *os.File, size int64, dst []byte, off int64) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if off >= size {
+		return 0, io.EOF
+	}
+
+	avail := size - off
+	want := int64(len(dst))
+	hitEOF := false
+	if want > avail {
+		want = avail
+		hitEOF = true
+	}
+
+	n, err := f.ReadAt(dst[:want], off)
+	if errors.Is(err, io.EOF) && int64(n) == want {
+		err = nil
+	}
+	if err != nil {
+		return n, err
+	}
+	if hitEOF {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
 func (s *localStore) ReadAt(ctx context.Context, key ObjectKey, dst []byte, off int64) (int, error) {
 	if ctx == nil {
 		return 0, ErrNilContext
@@ -172,6 +381,12 @@ func (s *localStore) ReadAt(ctx context.Context, key ObjectKey, dst []byte, off 
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+
+	entry, gen := s.readCache.get(key)
+	if entry != nil {
+		defer s.readCache.release(entry)
+		return readAtFromFile(entry.file, entry.size, dst, off)
 	}
 
 	row, err := s.queries.GetObject(ctx, string(key))
@@ -188,14 +403,6 @@ func (s *localStore) ReadAt(ctx context.Context, key ObjectKey, dst []byte, off 
 		return 0, io.EOF
 	}
 
-	avail := row.Size - off
-	want := int64(len(dst))
-	hitEOF := false
-	if want > avail {
-		want = avail
-		hitEOF = true
-	}
-
 	path, err := s.objectPath(key)
 	if err != nil {
 		return 0, err
@@ -207,19 +414,10 @@ func (s *localStore) ReadAt(ctx context.Context, key ObjectKey, dst []byte, off 
 		}
 		return 0, err
 	}
-	defer f.Close()
 
-	n, err := f.ReadAt(dst[:want], off)
-	if errors.Is(err, io.EOF) && int64(n) == want {
-		err = nil
-	}
-	if err != nil {
-		return n, err
-	}
-	if hitEOF {
-		return n, io.EOF
-	}
-	return n, nil
+	pinned := s.readCache.putAndPin(key, row.Size, f, gen)
+	defer s.readCache.release(pinned)
+	return readAtFromFile(pinned.file, pinned.size, dst, off)
 }
 
 func (s *localStore) Delete(ctx context.Context, key ObjectKey) error {
@@ -241,7 +439,9 @@ func (s *localStore) Delete(ctx context.Context, key ObjectKey) error {
 		return err
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.readCache.evict(key)
 		return err
 	}
+	s.readCache.evict(key)
 	return nil
 }

@@ -14,6 +14,8 @@ type VolumeID string
 
 type CommitID string
 
+type MountID string
+
 const (
 	DefaultBranchName = "main"
 	MaxIDLength       = 128
@@ -36,12 +38,24 @@ func GenerateCommitID() (CommitID, error) {
 	return CommitID(id.String()), nil
 }
 
+func GenerateMountID() (MountID, error) {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return "", fmt.Errorf("volume: generate mount uuid v7: %w", err)
+	}
+	return MountID(id.String()), nil
+}
+
 func ValidateVolumeID(id VolumeID) error {
 	return validateID("volume id", string(id))
 }
 
 func ValidateCommitID(id CommitID) error {
 	return validateID("commit id", string(id))
+}
+
+func ValidateMountID(id MountID) error {
+	return validateID("mount id", string(id))
 }
 
 func validateID(label, raw string) error {

@@ -7,19 +7,48 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
+	"github.com/starsrc/bowl/internal/task"
 )
 
+type recordingCacheDeleter struct {
+	mu      sync.Mutex
+	deleted []layer.LayerID
+	onDel   func(ctx context.Context, id layer.LayerID) error
+}
+
+func (d *recordingCacheDeleter) Delete(ctx context.Context, layerID layer.LayerID) error {
+	d.mu.Lock()
+	fn := d.onDel
+	d.deleted = append(d.deleted, layerID)
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, layerID)
+	}
+	return nil
+}
+
+func (d *recordingCacheDeleter) hasDeleted(layerID layer.LayerID) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Contains(d.deleted, layerID)
+}
+
 type testEnv struct {
-	pool    *pgxpool.Pool
-	objects objectstore.Store
-	layers  layer.Store
-	store   *pgStore
+	pool         *pgxpool.Pool
+	objects      objectstore.Store
+	layers       layer.Store
+	tasks        task.Store
+	runner       *task.Runner
+	cacheDeleter *recordingCacheDeleter
+	store        *pgStore
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -44,22 +73,58 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("layer.New() error = %v", err)
 	}
 
+	taskStore, err := task.New(ctx, task.Options{
+		DB: pool,
+	})
+	if err != nil {
+		t.Fatalf("task.New() error = %v", err)
+	}
+
 	volStore, err := New(ctx, Options{
 		DB:     pool,
 		Layers: layerStore,
+		Tasks:  taskStore,
 	})
 	if err != nil {
 		t.Fatalf("volume.New() error = %v", err)
 	}
+
+	cacheDeleter := &recordingCacheDeleter{}
+	runner, err := task.NewRunner(task.RunnerOptions{
+		DB:              pool,
+		WorkerID:        "volume-test-reclaim",
+		Concurrency:     2,
+		PollInterval:    20 * time.Millisecond,
+		LeaseTTL:        5 * time.Second,
+		ReclaimInterval: 50 * time.Millisecond,
+		BaseBackoff:     10 * time.Millisecond,
+		MaxBackoff:      50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("task.NewRunner() error = %v", err)
+	}
+	if err := RegisterTaskHandlers(runner, layerStore, cacheDeleter); err != nil {
+		t.Fatalf("RegisterTaskHandlers() error = %v", err)
+	}
+	if err := runner.Start(ctx); err != nil {
+		t.Fatalf("runner.Start() error = %v", err)
+	}
+
 	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = runner.Stop(stopCtx)
 		_ = volStore.Close()
 	})
 
 	return &testEnv{
-		pool:    pool,
-		objects: objStore,
-		layers:  layerStore,
-		store:   volStore.(*pgStore),
+		pool:         pool,
+		objects:      objStore,
+		layers:       layerStore,
+		tasks:        taskStore,
+		runner:       runner,
+		cacheDeleter: cacheDeleter,
+		store:        volStore.(*pgStore),
 	}
 }
 
@@ -73,7 +138,23 @@ func (e *testEnv) countLayers(t *testing.T) int64 {
 }
 
 func (e *testEnv) waitReclaim() {
-	e.store.reclaimer.waitIdle()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		pending, err1 := e.tasks.List(context.Background(), task.ListFilter{
+			Module: TaskModule,
+			Kind:   TaskKindReclaimLayer,
+			Status: task.StatusPending,
+		})
+		processing, err2 := e.tasks.List(context.Background(), task.ListFilter{
+			Module: TaskModule,
+			Kind:   TaskKindReclaimLayer,
+			Status: task.StatusProcessing,
+		})
+		if err1 == nil && err2 == nil && len(pending) == 0 && len(processing) == 0 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 }
 
 func (e *testEnv) assertLayerMissing(t *testing.T, id layer.LayerID) {
@@ -117,12 +198,18 @@ func TestValidationAndConstructorErrors(t *testing.T) {
 		if err := ValidateCommitID(CommitID(bad)); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("ValidateCommitID(%q) = %v, want ErrInvalidInput", bad, err)
 		}
+		if err := ValidateMountID(MountID(bad)); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("ValidateMountID(%q) = %v, want ErrInvalidInput", bad, err)
+		}
 	}
 	if id, err := GenerateVolumeID(); err != nil || ValidateVolumeID(id) != nil {
 		t.Fatalf("GenerateVolumeID() = (%q, %v)", id, err)
 	}
 	if id, err := GenerateCommitID(); err != nil || ValidateCommitID(id) != nil {
 		t.Fatalf("GenerateCommitID() = (%q, %v)", id, err)
+	}
+	if id, err := GenerateMountID(); err != nil || ValidateMountID(id) != nil {
+		t.Fatalf("GenerateMountID() = (%q, %v)", id, err)
 	}
 
 	for _, bad := range []string{
@@ -183,6 +270,9 @@ func TestValidationAndConstructorErrors(t *testing.T) {
 	}
 	if _, err := New(context.Background(), Options{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("New(empty opts) = %v, want ErrInvalidInput", err)
+	}
+	if err := RegisterTaskHandlers(nil, nil, nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RegisterTaskHandlers(nil, nil, nil) = %v, want ErrInvalidInput", err)
 	}
 }
 
@@ -1472,9 +1562,16 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("layer.New(): %v", err)
 	}
+	taskStore, err := task.New(ctx, task.Options{
+		DB: pool,
+	})
+	if err != nil {
+		t.Fatalf("task.New(): %v", err)
+	}
 	volStore, err := New(ctx, Options{
 		DB:     pool,
 		Layers: layerStore,
+		Tasks:  taskStore,
 	})
 	if err != nil {
 		t.Fatalf("volume.New(): %v", err)
@@ -1496,9 +1593,46 @@ func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
 		t.Fatalf("Close(): %v", err)
 	}
 
+	cacheDeleter := &recordingCacheDeleter{}
+	runner, err := task.NewRunner(task.RunnerOptions{
+		DB:              pool,
+		WorkerID:        "volume-drain-worker",
+		Concurrency:     2,
+		PollInterval:    20 * time.Millisecond,
+		LeaseTTL:        5 * time.Second,
+		ReclaimInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("task.NewRunner(): %v", err)
+	}
+	if err := RegisterTaskHandlers(runner, layerStore, cacheDeleter); err != nil {
+		t.Fatalf("RegisterTaskHandlers(): %v", err)
+	}
+	if err := runner.Start(ctx); err != nil {
+		t.Fatalf("runner.Start(): %v", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = runner.Stop(stopCtx)
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		pending, _ := taskStore.List(ctx, task.ListFilter{Module: TaskModule, Kind: TaskKindReclaimLayer, Status: task.StatusPending})
+		processing, _ := taskStore.List(ctx, task.ListFilter{Module: TaskModule, Kind: TaskKindReclaimLayer, Status: task.StatusProcessing})
+		if len(pending) == 0 && len(processing) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
 	for _, lid := range []layer.LayerID{c0.LayerID, c1.LayerID} {
 		if _, err := layerStore.StatLayer(ctx, lid); !errors.Is(err, layer.ErrNotFound) {
-			t.Fatalf("StatLayer(%s) after Close() = %v, want layer.ErrNotFound", lid, err)
+			t.Fatalf("StatLayer(%s) after durable reclaim = %v, want layer.ErrNotFound", lid, err)
+		}
+		if !cacheDeleter.hasDeleted(lid) {
+			t.Fatalf("expected cacheDeleter.Delete(%s) to be called", lid)
 		}
 	}
 }

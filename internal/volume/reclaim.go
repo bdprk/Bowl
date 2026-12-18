@@ -2,113 +2,208 @@ package volume
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"sync"
+	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/starsrc/bowl/internal/layer"
+	"github.com/starsrc/bowl/internal/task"
+	"github.com/starsrc/bowl/internal/volume/metadata/sqlcgen"
 )
 
-const reclaimDeleteTimeout = 30 * time.Second
+const reclaimCleanupTimeout = 30 * time.Second
 
-type layerReclaimer struct {
-	layers layer.Store
-
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []layer.LayerID
-	active bool
-	closed bool
-	wg     sync.WaitGroup
+type buildLayerCachePayload struct {
+	VolumeID      string        `json:"volume_id"`
+	CommitID      string        `json:"commit_id"`
+	LayerID       layer.LayerID `json:"layer_id"`
+	ParentLayerID layer.LayerID `json:"parent_layer_id,omitempty"`
+	DiskSizeBytes int64         `json:"disk_size_bytes"`
 }
 
-func newLayerReclaimer(layers layer.Store) *layerReclaimer {
-	r := &layerReclaimer{layers: layers}
-	r.cond = sync.NewCond(&r.mu)
-	r.wg.Add(1)
-	go r.run()
-	return r
+type reclaimLayerPayload struct {
+	LayerID layer.LayerID `json:"layer_id"`
 }
 
-func (r *layerReclaimer) Enqueue(ids ...layer.LayerID) {
-	if len(ids) == 0 {
-		return
-	}
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return
-	}
-	added := false
-	for _, id := range ids {
-		if id == "" {
+type reclaimTarget struct {
+	layerID     layer.LayerID
+	cacheTaskID task.TaskID
+}
+
+func reclaimTargetsFromVolumeLayers(rows []sqlcgen.ListVolumeLayersForReclaimRow) []reclaimTarget {
+	out := make([]reclaimTarget, 0, len(rows))
+	for _, r := range rows {
+		if r.LayerID == "" {
 			continue
 		}
-		r.queue = append(r.queue, id)
-		added = true
+		out = append(out, reclaimTarget{
+			layerID:     layer.LayerID(r.LayerID),
+			cacheTaskID: task.TaskID(r.CacheTaskID),
+		})
 	}
-	if added {
-		r.cond.Signal()
-	}
-	r.mu.Unlock()
+	return out
 }
 
-func (r *layerReclaimer) Close() {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+func reclaimTargetsFromDeletedCommits(rows []sqlcgen.DeleteUnreachableCommitsRow) []reclaimTarget {
+	out := make([]reclaimTarget, 0, len(rows))
+	for _, r := range rows {
+		if r.LayerID == "" {
+			continue
+		}
+		out = append(out, reclaimTarget{
+			layerID:     layer.LayerID(r.LayerID),
+			cacheTaskID: task.TaskID(r.CacheTaskID),
+		})
+	}
+	return out
+}
+
+func (s *pgStore) enqueueBuildCacheTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	volID VolumeID,
+	commitID CommitID,
+	layerID layer.LayerID,
+	parentLayerID layer.LayerID,
+	diskSizeBytes int64,
+	dependsOnTaskID task.TaskID,
+) (task.Task, error) {
+	payloadBytes, err := json.Marshal(buildLayerCachePayload{
+		VolumeID:      string(volID),
+		CommitID:      string(commitID),
+		LayerID:       layerID,
+		ParentLayerID: parentLayerID,
+		DiskSizeBytes: diskSizeBytes,
+	})
+	if err != nil {
+		return task.Task{}, fmt.Errorf("volume: marshal build_layer_cache payload: %w", err)
+	}
+
+	req := task.EnqueueRequest{
+		Module:    cacheTaskModule,
+		Kind:      cacheTaskKindBuild,
+		DedupeKey: "layercache:" + string(layerID),
+		Payload:   payloadBytes,
+	}
+	if dependsOnTaskID != "" {
+		req.DependsOnTaskID = dependsOnTaskID
+		req.DependsOnMode = task.DependsOnSuccess
+	}
+	t, err := s.tasks.EnqueueTx(ctx, tx, req)
+	if err != nil {
+		return task.Task{}, mapTaskErr(err)
+	}
+	return t, nil
+}
+
+func (s *pgStore) enqueueReclaimTask(
+	ctx context.Context,
+	tx pgx.Tx,
+	layerID layer.LayerID,
+	dependsOnTaskID task.TaskID,
+) (task.Task, error) {
+	payloadBytes, err := json.Marshal(reclaimLayerPayload{LayerID: layerID})
+	if err != nil {
+		return task.Task{}, fmt.Errorf("volume: marshal reclaim_layer payload: %w", err)
+	}
+
+	req := task.EnqueueRequest{
+		Module:    TaskModule,
+		Kind:      TaskKindReclaimLayer,
+		DedupeKey: "volume:reclaim:" + string(layerID),
+		Payload:   payloadBytes,
+	}
+	if dependsOnTaskID != "" {
+		req.DependsOnTaskID = dependsOnTaskID
+		req.DependsOnMode = task.DependsOnTerminal
+	}
+
+	var t task.Task
+	if tx != nil {
+		t, err = s.tasks.EnqueueTx(ctx, tx, req)
+	} else {
+		t, err = s.tasks.Enqueue(ctx, req)
+	}
+	if err != nil {
+		return task.Task{}, mapTaskErr(err)
+	}
+	return t, nil
+}
+
+func (s *pgStore) scheduleReclaimTx(ctx context.Context, tx pgx.Tx, targets []reclaimTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+
+	cacheTaskIDs := make([]task.TaskID, 0, len(targets))
+	for _, t := range targets {
+		if t.cacheTaskID != "" {
+			cacheTaskIDs = append(cacheTaskIDs, t.cacheTaskID)
+		}
+	}
+
+	var statuses map[task.TaskID]task.Status
+	if len(cacheTaskIDs) > 0 {
+		var err error
+		statuses, err = s.tasks.CancelPendingTx(ctx, tx, cacheTaskIDs, "commit_deleted")
+		if err != nil {
+			return mapTaskErr(err)
+		}
+	}
+
+	for _, t := range targets {
+		if t.layerID == "" {
+			continue
+		}
+		var dep task.TaskID
+		if t.cacheTaskID != "" && statuses[t.cacheTaskID] == task.StatusProcessing {
+			dep = t.cacheTaskID
+		}
+		if _, err := s.enqueueReclaimTask(ctx, tx, t.layerID, dep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *pgStore) enqueueStandaloneReclaim(layerID layer.LayerID) {
+	if layerID == "" {
 		return
 	}
-	r.closed = true
-	r.cond.Broadcast()
-	r.mu.Unlock()
-
-	r.wg.Wait()
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), reclaimCleanupTimeout)
+	defer cancel()
+	if _, err := s.enqueueReclaimTask(cleanupCtx, nil, layerID, ""); err != nil {
+		_ = s.layers.Delete(cleanupCtx, layerID)
+	}
 }
 
-func (r *layerReclaimer) waitIdle() {
-	r.mu.Lock()
-	for len(r.queue) > 0 || r.active {
-		r.cond.Wait()
+func RegisterTaskHandlers(runner *task.Runner, layers layer.Store, cacheDeleter LayerCacheDeleter) error {
+	if runner == nil {
+		return fmt.Errorf("%w: runner must not be nil", ErrInvalidInput)
 	}
-	r.mu.Unlock()
-}
-
-func (r *layerReclaimer) run() {
-	defer r.wg.Done()
-	for {
-		r.mu.Lock()
-		for len(r.queue) == 0 && !r.closed {
-			r.cond.Wait()
-		}
-		if len(r.queue) == 0 && r.closed {
-			r.active = false
-			r.cond.Broadcast()
-			r.mu.Unlock()
-			return
-		}
-		id := r.queue[0]
-		r.queue[0] = ""
-		r.queue = r.queue[1:]
-		if len(r.queue) == 0 {
-			r.queue = nil
-		}
-		r.active = true
-		r.mu.Unlock()
-
-		ctx, cancel := context.WithTimeout(context.Background(), reclaimDeleteTimeout)
-		err := r.layers.Delete(ctx, id)
-		cancel()
-		if err != nil && !errors.Is(err, layer.ErrNotFound) {
-
-			_ = err
-		}
-
-		r.mu.Lock()
-		r.active = false
-		if len(r.queue) == 0 {
-			r.cond.Broadcast()
-		}
-		r.mu.Unlock()
+	if layers == nil {
+		return fmt.Errorf("%w: layers must not be nil", ErrInvalidInput)
 	}
+	return runner.RegisterHandler(TaskModule, TaskKindReclaimLayer, task.Handler{
+		Run: func(ctx context.Context, t task.Task) (json.RawMessage, error) {
+			var payload reclaimLayerPayload
+			if err := json.Unmarshal(t.Payload, &payload); err != nil {
+				return nil, task.Permanent(fmt.Errorf("%w: decode reclaim_layer payload: %w", ErrInvalidInput, err))
+			}
+			if err := layer.ValidateLayerID(payload.LayerID); err != nil {
+				return nil, task.Permanent(fmt.Errorf("%w: invalid layer_id: %w", ErrInvalidInput, err))
+			}
+			if cacheDeleter != nil {
+				if err := cacheDeleter.Delete(ctx, payload.LayerID); err != nil {
+					return nil, err
+				}
+			}
+			if err := layers.Delete(ctx, payload.LayerID); err != nil && !errors.Is(err, layer.ErrNotFound) {
+				return nil, err
+			}
+			return json.RawMessage(`{"reclaimed":true}`), nil
+		},
+	})
 }
