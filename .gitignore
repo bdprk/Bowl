@@ -43,4 +43,6 @@ __pycache__/
 
 artifacts/
 dist/
-.agents/
+.agents/*
+!.agents/environment.json
+!.agents/install.sh
