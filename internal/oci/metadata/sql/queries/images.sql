@@ -18,7 +18,7 @@ FROM oci.images i
 JOIN oci.chain_layers cl ON cl.chain_id = i.top_chain_id
 ORDER BY i.pulled_at_ns DESC, i.digest ASC;
 
--- name: UpsertImage :one
+-- name: InsertImage :one
 INSERT INTO oci.images (
     digest, config_digest, media_type, os, arch, variant,
     top_chain_id, diff_ids, chain_ids, config_json,
@@ -28,28 +28,37 @@ INSERT INTO oci.images (
     $7, $8, $9, $10,
     $11, $12, $13
 )
-ON CONFLICT (digest) DO UPDATE
-SET pulled_at_ns = EXCLUDED.pulled_at_ns
+ON CONFLICT (digest) DO NOTHING
 RETURNING
     digest, config_digest, media_type, os, arch, variant,
     top_chain_id, diff_ids, chain_ids, config_json,
     manifest_size, created_at_ns, pulled_at_ns;
 
--- name: DeleteImage :execrows
+-- name: TouchImagePulledAt :one
+UPDATE oci.images
+SET pulled_at_ns = $2
+WHERE digest = $1
+RETURNING
+    digest, config_digest, media_type, os, arch, variant,
+    top_chain_id, diff_ids, chain_ids, config_json,
+    manifest_size, created_at_ns, pulled_at_ns;
+
+-- name: DeleteImage :one
 DELETE FROM oci.images
-WHERE digest = $1;
+WHERE digest = $1
+RETURNING top_chain_id;
 
 -- name: CountTagsByImage :one
 SELECT COUNT(*)
 FROM oci.tags
 WHERE image_digest = $1;
 
--- name: DeleteUnreferencedImages :many
-DELETE FROM oci.images i
+-- name: ListDanglingImages :many
+SELECT i.digest
+FROM oci.images i
 WHERE NOT EXISTS (
     SELECT 1
     FROM oci.tags t
     WHERE t.image_digest = i.digest
 )
-  AND NOT (i.digest = ANY(COALESCE(sqlc.arg(pinned_digests)::text[], '{}'::text[])))
-RETURNING i.digest;
+ORDER BY i.digest ASC;

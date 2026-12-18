@@ -154,48 +154,45 @@ func (s *pgStore) Pull(ctx context.Context, ref string, opts PullOptions) (Image
 }
 
 func (s *pgStore) tryLocalPullHit(ctx context.Context, parsed ParsedRef, platform Platform) (Image, bool, error) {
-	if parsed.IsDigest {
-		img, err := s.getImageLocal(ctx, parsed.Digest)
-		if err == nil {
-			return img, true, nil
-		}
-		if errors.Is(err, ErrNotFound) {
-			return Image{}, false, nil
-		}
+	if img, ok, err := s.lookupTagImage(ctx, parsed.Canonical, platform); err != nil {
 		return Image{}, false, err
+	} else if ok {
+		return img, true, nil
+	}
+	if !parsed.IsDigest {
+		return Image{}, false, nil
 	}
 
 	var img Image
-	err := s.withReadTx(ctx, func(q *sqlcgen.Queries) error {
-		tagRow, err := q.GetTag(ctx, sqlcgen.GetTagParams{
-			Ref:     parsed.Canonical,
-			Os:      platform.OS,
-			Arch:    platform.Architecture,
-			Variant: platform.Variant,
-		})
+	found := false
+	s.refMu.Lock()
+	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		imgRow, err := q.GetImage(ctx, parsed.Digest)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
+				return nil
 			}
 			return err
 		}
-		imgRow, err := q.GetImage(ctx, tagRow.ImageDigest)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
+		if _, err := q.UpsertTag(ctx, sqlcgen.UpsertTagParams{
+			Ref:         parsed.Canonical,
+			Os:          platform.OS,
+			Arch:        platform.Architecture,
+			Variant:     platform.Variant,
+			ImageDigest: imgRow.Digest,
+			UpdatedAtNs: s.nowNS(),
+		}); err != nil {
 			return err
 		}
+		found = true
 		img, err = imageRowToImage(imgRow)
 		return err
 	})
-	if err == nil {
-		return img, true, nil
+	s.refMu.Unlock()
+	if err != nil {
+		return Image{}, false, err
 	}
-	if errors.Is(err, ErrNotFound) {
-		return Image{}, false, nil
-	}
-	return Image{}, false, err
+	return img, found, nil
 }
 
 func (s *pgStore) remoteBlobOptions(ctx context.Context) []remote.Option {
@@ -299,8 +296,11 @@ func (s *pgStore) pullRemote(ctx context.Context, parsed ParsedRef, platform Pla
 
 	unpinImage := s.pinImage(manifestDigest)
 	defer unpinImage()
+	pullSucceeded := false
 	unpinChains := s.pinChains(chainsToPin)
-	defer unpinChains()
+	defer func() {
+		unpinChains(pullSucceeded)
+	}()
 
 	imgPlatform := platform
 	if cfgFile.OS != "" || cfgFile.Architecture != "" {
@@ -321,6 +321,7 @@ func (s *pgStore) pullRemote(ctx context.Context, parsed ParsedRef, platform Pla
 	if existingImg, ok, err := s.tryCommitExistingImagePull(ctx, manifestDigest, parsed, platform); err != nil {
 		return Image{}, err
 	} else if ok {
+		pullSucceeded = true
 		return existingImg, nil
 	}
 
@@ -352,9 +353,9 @@ func (s *pgStore) pullRemote(ctx context.Context, parsed ParsedRef, platform Pla
 
 	var result Image
 	nowNS := s.nowNS()
-	s.gcOpMu.RLock()
+	s.refMu.Lock()
 	err = s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
-		if _, err := q.UpsertImage(ctx, sqlcgen.UpsertImageParams{
+		_, insertErr := q.InsertImage(ctx, sqlcgen.InsertImageParams{
 			Digest:       manifestDigest,
 			ConfigDigest: configDigest,
 			MediaType:    string(mediaType),
@@ -368,20 +369,31 @@ func (s *pgStore) pullRemote(ctx context.Context, parsed ParsedRef, platform Pla
 			ManifestSize: int64(len(rawManifest)),
 			CreatedAtNs:  createdAtNS,
 			PulledAtNs:   nowNS,
-		}); err != nil {
-			return err
-		}
-		if !parsed.IsDigest {
-			if _, err := q.UpsertTag(ctx, sqlcgen.UpsertTagParams{
-				Ref:         parsed.Canonical,
-				Os:          platform.OS,
-				Arch:        platform.Architecture,
-				Variant:     platform.Variant,
-				ImageDigest: manifestDigest,
-				UpdatedAtNs: nowNS,
-			}); err != nil {
+		})
+		if insertErr != nil {
+			if !errors.Is(insertErr, pgx.ErrNoRows) {
+				return insertErr
+			}
+			if _, touchErr := q.TouchImagePulledAt(ctx, sqlcgen.TouchImagePulledAtParams{
+				Digest:     manifestDigest,
+				PulledAtNs: nowNS,
+			}); touchErr != nil {
+				return touchErr
+			}
+		} else {
+			if err := q.IncChainLayerRef(ctx, topChainID); err != nil {
 				return err
 			}
+		}
+		if _, err := q.UpsertTag(ctx, sqlcgen.UpsertTagParams{
+			Ref:         parsed.Canonical,
+			Os:          platform.OS,
+			Arch:        platform.Architecture,
+			Variant:     platform.Variant,
+			ImageDigest: manifestDigest,
+			UpdatedAtNs: nowNS,
+		}); err != nil {
+			return err
 		}
 		row, err := q.GetImage(ctx, manifestDigest)
 		if err != nil {
@@ -390,11 +402,12 @@ func (s *pgStore) pullRemote(ctx context.Context, parsed ParsedRef, platform Pla
 		result, err = imageRowToImage(row)
 		return err
 	})
-	s.gcOpMu.RUnlock()
+	s.refMu.Unlock()
 	if err != nil {
 		return Image{}, err
 	}
 
+	pullSucceeded = true
 	return result, nil
 }
 
@@ -407,53 +420,36 @@ func (s *pgStore) tryCommitExistingImagePull(
 	nowNS := s.nowNS()
 	var result Image
 	found := false
-	s.gcOpMu.RLock()
+	s.refMu.Lock()
 	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
-		existing, err := q.GetImage(ctx, manifestDigest)
-		if err != nil {
+		if _, err := q.TouchImagePulledAt(ctx, sqlcgen.TouchImagePulledAtParams{
+			Digest:     manifestDigest,
+			PulledAtNs: nowNS,
+		}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
 			return err
 		}
 		found = true
-		if _, err := q.UpsertImage(ctx, sqlcgen.UpsertImageParams{
-			Digest:       existing.Digest,
-			ConfigDigest: existing.ConfigDigest,
-			MediaType:    existing.MediaType,
-			Os:           existing.Os,
-			Arch:         existing.Arch,
-			Variant:      existing.Variant,
-			TopChainID:   existing.TopChainID,
-			DiffIds:      existing.DiffIds,
-			ChainIds:     existing.ChainIds,
-			ConfigJson:   existing.ConfigJson,
-			ManifestSize: existing.ManifestSize,
-			CreatedAtNs:  existing.CreatedAtNs,
-			PulledAtNs:   nowNS,
+		if _, err := q.UpsertTag(ctx, sqlcgen.UpsertTagParams{
+			Ref:         parsed.Canonical,
+			Os:          platform.OS,
+			Arch:        platform.Architecture,
+			Variant:     platform.Variant,
+			ImageDigest: manifestDigest,
+			UpdatedAtNs: nowNS,
 		}); err != nil {
 			return err
 		}
-		if !parsed.IsDigest {
-			if _, err := q.UpsertTag(ctx, sqlcgen.UpsertTagParams{
-				Ref:         parsed.Canonical,
-				Os:          platform.OS,
-				Arch:        platform.Architecture,
-				Variant:     platform.Variant,
-				ImageDigest: existing.Digest,
-				UpdatedAtNs: nowNS,
-			}); err != nil {
-				return err
-			}
-		}
-		row, err := q.GetImage(ctx, existing.Digest)
+		row, err := q.GetImage(ctx, manifestDigest)
 		if err != nil {
 			return err
 		}
 		result, err = imageRowToImage(row)
 		return err
 	})
-	s.gcOpMu.RUnlock()
+	s.refMu.Unlock()
 	if err != nil {
 		return Image{}, false, err
 	}
@@ -461,9 +457,7 @@ func (s *pgStore) tryCommitExistingImagePull(
 }
 
 func (s *pgStore) lookupChainLayer(ctx context.Context, chainID string) (sqlcgen.OciChainLayer, bool, error) {
-	s.gcOpMu.RLock()
 	row, err := s.queries.GetChainLayer(ctx, chainID)
-	s.gcOpMu.RUnlock()
 	if err == nil {
 		return row, true, nil
 	}
@@ -474,14 +468,10 @@ func (s *pgStore) lookupChainLayer(ctx context.Context, chainID string) (sqlcgen
 }
 
 func (s *pgStore) insertInflightLayer(ctx context.Context, layerID layer.LayerID) error {
-	s.gcOpMu.RLock()
-	err := s.queries.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{
+	return s.queries.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{
 		LayerID:     string(layerID),
-		OwnerID:     s.instanceID,
 		CreatedAtNs: s.nowNS(),
 	})
-	s.gcOpMu.RUnlock()
-	return err
 }
 
 func (s *pgStore) ensureEmptyChainLayer(ctx context.Context) (sqlcgen.OciChainLayer, error) {
@@ -492,12 +482,16 @@ func (s *pgStore) ensureEmptyChainLayer(ctx context.Context) (sqlcgen.OciChainLa
 	}
 
 	return s.chainGroup.Do(ctx, EmptyChainID, func(workCtx context.Context) (sqlcgen.OciChainLayer, error) {
+		chainSucceeded := false
 		unpin := s.pinChains([]string{EmptyChainID})
-		defer unpin()
+		defer func() {
+			unpin(chainSucceeded)
+		}()
 
 		if row, ok, err := s.lookupChainLayer(workCtx, EmptyChainID); err != nil {
 			return sqlcgen.OciChainLayer{}, err
 		} else if ok {
+			chainSucceeded = true
 			return row, nil
 		}
 
@@ -505,14 +499,13 @@ func (s *pgStore) ensureEmptyChainLayer(ctx context.Context) (sqlcgen.OciChainLa
 		if err != nil {
 			return sqlcgen.OciChainLayer{}, err
 		}
-		untrack := s.trackActiveLayer(meta.ID)
-		defer untrack()
 
 		committed := false
 		defer func() {
 			if !committed {
-				_ = s.queries.DeleteInflightLayer(context.Background(), string(meta.ID))
-				_ = s.layers.Delete(context.Background(), meta.ID)
+				if delErr := s.layers.Delete(context.Background(), meta.ID); delErr == nil || errors.Is(delErr, layer.ErrNotFound) {
+					_ = s.queries.DeleteInflightLayer(context.Background(), string(meta.ID))
+				}
 			}
 		}()
 
@@ -529,8 +522,9 @@ func (s *pgStore) ensureEmptyChainLayer(ctx context.Context) (sqlcgen.OciChainLa
 			return sqlcgen.OciChainLayer{}, err
 		}
 		committed = true
+		chainSucceeded = true
 		if duplicate {
-			_ = s.layers.Delete(context.Background(), meta.ID)
+			_, _ = s.deleteDetachedLayers(context.Background(), []layer.LayerID{meta.ID})
 		}
 		return row, nil
 	})
@@ -552,16 +546,22 @@ func (s *pgStore) ensureChainLayer(
 	}
 
 	return s.chainGroup.Do(ctx, chainID, func(workCtx context.Context) (sqlcgen.OciChainLayer, error) {
-		pinIDs := []string{chainID}
+		var pinIDs []string
 		if parentChain != nil {
-			pinIDs = append(pinIDs, parentChain.ChainID)
+			pinIDs = []string{parentChain.ChainID, chainID}
+		} else {
+			pinIDs = []string{chainID}
 		}
+		chainSucceeded := false
 		unpin := s.pinChains(pinIDs)
-		defer unpin()
+		defer func() {
+			unpin(chainSucceeded)
+		}()
 
 		if row, ok, err := s.lookupChainLayer(workCtx, chainID); err != nil {
 			return sqlcgen.OciChainLayer{}, err
 		} else if ok {
+			chainSucceeded = true
 			return row, nil
 		}
 
@@ -587,14 +587,12 @@ func (s *pgStore) ensureChainLayer(
 			return sqlcgen.OciChainLayer{}, err
 		}
 
-		untrack := s.trackActiveLayer(meta.ID)
-		defer untrack()
-
 		committed := false
 		defer func() {
 			if !committed {
-				_ = s.queries.DeleteInflightLayer(context.Background(), string(meta.ID))
-				_ = s.layers.Delete(context.Background(), meta.ID)
+				if delErr := s.layers.Delete(context.Background(), meta.ID); delErr == nil || errors.Is(delErr, layer.ErrNotFound) {
+					_ = s.queries.DeleteInflightLayer(context.Background(), string(meta.ID))
+				}
 			}
 		}()
 
@@ -616,8 +614,9 @@ func (s *pgStore) ensureChainLayer(
 			return sqlcgen.OciChainLayer{}, err
 		}
 		committed = true
+		chainSucceeded = true
 		if duplicate {
-			_ = s.layers.Delete(context.Background(), meta.ID)
+			_, _ = s.deleteDetachedLayers(context.Background(), []layer.LayerID{meta.ID})
 		}
 		return row, nil
 	})
@@ -633,7 +632,7 @@ func (s *pgStore) commitChainLayer(
 ) (sqlcgen.OciChainLayer, bool, error) {
 	var row sqlcgen.OciChainLayer
 	duplicate := false
-	s.gcOpMu.RLock()
+	s.refMu.Lock()
 	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
 		inserted, err := q.InsertChainLayer(ctx, sqlcgen.InsertChainLayerParams{
 			ChainID:       chainID,
@@ -654,12 +653,17 @@ func (s *pgStore) commitChainLayer(
 			}
 			row = existing
 			duplicate = true
-		} else {
-			row = inserted
+			return nil
+		}
+		row = inserted
+		if parentChainID.Valid && parentChainID.String != "" {
+			if err := q.IncChainLayerRef(ctx, parentChainID.String); err != nil {
+				return err
+			}
 		}
 		return q.DeleteInflightLayer(ctx, string(layerID))
 	})
-	s.gcOpMu.RUnlock()
+	s.refMu.Unlock()
 	return row, duplicate, err
 }
 

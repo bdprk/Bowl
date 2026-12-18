@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
@@ -23,8 +22,6 @@ type PullPolicy string
 const (
 	PullIfNotPresent PullPolicy = "if_not_present"
 	PullAlways       PullPolicy = "always"
-
-	defaultInflightTTL = time.Hour
 )
 
 type ImageConfig struct {
@@ -67,15 +64,21 @@ type PullOptions struct {
 	Policy   PullPolicy
 }
 
-type DeleteImageOptions struct {
-	Force bool
+type RemoveOptions struct {
+	Platform Platform
+	Force    bool
 }
 
-type GCResult struct {
-	DeletedImages         int64
-	DeletedChainLayers    int64
-	DeletedInflightLayers int64
-	DeletedLayerIDs       []layer.LayerID
+type RemoveResult struct {
+	Digest          string
+	Untagged        []string
+	Deleted         bool
+	DeletedLayerIDs []layer.LayerID
+}
+
+type PruneResult struct {
+	DeletedImages   int64
+	DeletedLayerIDs []layer.LayerID
 }
 
 type Options struct {
@@ -84,7 +87,6 @@ type Options struct {
 	DefaultPlatform Platform
 	Transport       http.RoundTripper
 	Insecure        bool
-	InflightTTL     time.Duration
 	SkipMigrate     bool
 }
 
@@ -96,9 +98,8 @@ type Store interface {
 	Tag(ctx context.Context, digest string, ref string, platform Platform) (Tag, error)
 	GetTag(ctx context.Context, ref string, platform Platform) (Tag, error)
 	ListTags(ctx context.Context) ([]Tag, error)
-	Untag(ctx context.Context, ref string, platform Platform) error
-	DeleteImage(ctx context.Context, digest string, opts DeleteImageOptions) error
-	GC(ctx context.Context) (GCResult, error)
+	Remove(ctx context.Context, refOrDigest string, opts RemoveOptions) (RemoveResult, error)
+	Prune(ctx context.Context) (PruneResult, error)
 }
 
 var _ Store = (*pgStore)(nil)
@@ -107,23 +108,18 @@ type pgStore struct {
 	db              *pgxpool.Pool
 	layers          layer.Store
 	queries         *sqlcgen.Queries
-	instanceID      string
 	defaultPlatform Platform
 	transport       http.RoundTripper
 	insecure        bool
-	inflightTTL     time.Duration
 	now             func() time.Time
 
 	pullGroup  flightGroup[Image]
 	chainGroup flightGroup[sqlcgen.OciChainLayer]
 
-	gcMu   sync.Mutex
-	gcOpMu sync.RWMutex
-
-	pinMu        sync.Mutex
-	pinnedImages map[string]int
-	pinnedChains map[string]int
-	activeLayers map[layer.LayerID]struct{}
+	refMu          sync.Mutex
+	pinnedImages   map[string]int
+	pinnedChains   map[string]int
+	reclaimPending map[string]struct{}
 }
 
 func Migrate(ctx context.Context, db *pgxpool.Pool) error {
@@ -152,9 +148,6 @@ func New(ctx context.Context, opts Options) (Store, error) {
 	if opts.Layers == nil {
 		return nil, fmt.Errorf("%w: Layers must not be nil", ErrInvalidInput)
 	}
-	if opts.InflightTTL < 0 {
-		return nil, fmt.Errorf("%w: InflightTTL must not be negative", ErrInvalidInput)
-	}
 	defaultPlatform, err := NormalizePlatform(opts.DefaultPlatform, DefaultPlatform())
 	if err != nil {
 		return nil, err
@@ -168,30 +161,22 @@ func New(ctx context.Context, opts Options) (Store, error) {
 		}
 	}
 
-	ttl := opts.InflightTTL
-	if ttl == 0 {
-		ttl = defaultInflightTTL
-	}
-
-	id, err := uuid.NewV7()
-	if err != nil {
-		id = uuid.New()
-	}
-
-	return &pgStore{
+	s := &pgStore{
 		db:              opts.DB,
 		layers:          opts.Layers,
 		queries:         sqlcgen.New(opts.DB),
-		instanceID:      id.String(),
 		defaultPlatform: defaultPlatform,
 		transport:       opts.Transport,
 		insecure:        opts.Insecure,
-		inflightTTL:     ttl,
 		now:             time.Now,
 		pinnedImages:    make(map[string]int),
 		pinnedChains:    make(map[string]int),
-		activeLayers:    make(map[layer.LayerID]struct{}),
-	}, nil
+		reclaimPending:  make(map[string]struct{}),
+	}
+	if err := s.recoverOnStartup(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 func (s *pgStore) nowNS() int64 {
@@ -230,91 +215,43 @@ func (s *pgStore) pinImage(digest string) func() {
 	if digest == "" {
 		return func() {}
 	}
-	s.pinMu.Lock()
+	s.refMu.Lock()
 	s.pinnedImages[digest]++
-	s.pinMu.Unlock()
+	s.refMu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			s.pinMu.Lock()
+			s.refMu.Lock()
 			if n := s.pinnedImages[digest]; n <= 1 {
 				delete(s.pinnedImages, digest)
 			} else {
 				s.pinnedImages[digest] = n - 1
 			}
-			s.pinMu.Unlock()
+			s.refMu.Unlock()
 		})
 	}
 }
 
-func (s *pgStore) pinChains(chainIDs []string) func() {
+func (s *pgStore) pinChains(chainIDs []string) func(bool) {
 	if len(chainIDs) == 0 {
-		return func() {}
+		return func(bool) {}
 	}
 	pinned := slices.Clone(chainIDs)
-	s.pinMu.Lock()
+	s.refMu.Lock()
 	for _, cid := range pinned {
 		if cid != "" {
 			s.pinnedChains[cid]++
 		}
 	}
-	s.pinMu.Unlock()
+	s.refMu.Unlock()
 
 	var once sync.Once
-	return func() {
+	return func(pullSucceeded bool) {
 		once.Do(func() {
-			s.pinMu.Lock()
-			for _, cid := range pinned {
-				if cid == "" {
-					continue
-				}
-				if n := s.pinnedChains[cid]; n <= 1 {
-					delete(s.pinnedChains, cid)
-				} else {
-					s.pinnedChains[cid] = n - 1
-				}
-			}
-			s.pinMu.Unlock()
+			s.releaseUnpinnedChains(pinned, pullSucceeded)
 		})
 	}
-}
-
-func (s *pgStore) trackActiveLayer(id layer.LayerID) func() {
-	if id == "" {
-		return func() {}
-	}
-	s.pinMu.Lock()
-	s.activeLayers[id] = struct{}{}
-	s.pinMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			s.pinMu.Lock()
-			delete(s.activeLayers, id)
-			s.pinMu.Unlock()
-		})
-	}
-}
-
-func (s *pgStore) snapshotPins() ([]string, []string, []string) {
-	s.pinMu.Lock()
-	defer s.pinMu.Unlock()
-
-	images := make([]string, 0, len(s.pinnedImages))
-	for d := range s.pinnedImages {
-		images = append(images, d)
-	}
-	chains := make([]string, 0, len(s.pinnedChains))
-	for c := range s.pinnedChains {
-		chains = append(chains, c)
-	}
-	active := make([]string, 0, len(s.activeLayers))
-	for lid := range s.activeLayers {
-		active = append(active, string(lid))
-	}
-	return images, chains, active
 }
 
 type rawImageConfigEnvelope struct {

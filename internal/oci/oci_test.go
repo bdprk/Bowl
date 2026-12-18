@@ -299,7 +299,6 @@ func newTestOCIEnv(t *testing.T, optsOverride func(*Options)) *testOCIEnv {
 		DefaultPlatform: Platform{OS: "linux", Architecture: "amd64"},
 		Transport:       reg.server.Client().Transport,
 		Insecure:        true,
-		InflightTTL:     time.Hour,
 	}
 	if optsOverride != nil {
 		optsOverride(&opts)
@@ -325,6 +324,24 @@ func countTableRows(t *testing.T, pool *pgxpool.Pool, table string) int64 {
 	return n
 }
 
+func chainRefCount(t *testing.T, pool *pgxpool.Pool, chainID string) int64 {
+	t.Helper()
+	var n int64
+	if err := pool.QueryRow(context.Background(), "SELECT ref_count FROM oci.chain_layers WHERE chain_id = $1", chainID).Scan(&n); err != nil {
+		t.Fatalf("query ref_count for %s error = %v", chainID, err)
+	}
+	return n
+}
+
+func chainLayerID(t *testing.T, pool *pgxpool.Pool, chainID string) layer.LayerID {
+	t.Helper()
+	var lid string
+	if err := pool.QueryRow(context.Background(), "SELECT layer_id FROM oci.chain_layers WHERE chain_id = $1", chainID).Scan(&lid); err != nil {
+		t.Fatalf("query layer_id for %s error = %v", chainID, err)
+	}
+	return layer.LayerID(lid)
+}
+
 func TestConstructorAndValidationErrors(t *testing.T) {
 	if err := Migrate(nil, nil); !errors.Is(err, ErrNilContext) {
 		t.Fatalf("Migrate(nil, nil) = %v, want ErrNilContext", err)
@@ -340,13 +357,6 @@ func TestConstructorAndValidationErrors(t *testing.T) {
 	}
 	if _, err := New(context.Background(), Options{DB: &pgxpool.Pool{}}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("New(nil Layers) = %v, want ErrInvalidInput", err)
-	}
-	if _, err := New(context.Background(), Options{
-		DB:          &pgxpool.Pool{},
-		Layers:      dummyLayerStore{},
-		InflightTTL: -time.Second,
-	}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("New(negative InflightTTL) = %v, want ErrInvalidInput", err)
 	}
 	if _, err := New(context.Background(), Options{
 		DB:              &pgxpool.Pool{},
@@ -716,14 +726,26 @@ func TestPullMultiArchAndPullPolicy(t *testing.T) {
 	if pulledByDigest.Digest != byDigestHash.String() {
 		t.Fatalf("pulledByDigest.Digest = %q, want %q", pulledByDigest.Digest, byDigestHash.String())
 	}
+	digestTag, err := env.store.GetTag(ctx, digestRef, amd64Plat)
+	if err != nil {
+		t.Fatalf("GetTag(%q) error = %v", digestRef, err)
+	}
+	if digestTag.Ref != digestRef || digestTag.ImageDigest != byDigestHash.String() {
+		t.Fatalf("digestTag = %+v, want ref=%q digest=%q", digestTag, digestRef, byDigestHash.String())
+	}
 	tags, err := env.store.ListTags(ctx)
 	if err != nil {
 		t.Fatalf("ListTags error = %v", err)
 	}
+	foundDigestTag := false
 	for _, tg := range tags {
-		if tg.ImageDigest == byDigestHash.String() {
-			t.Fatalf("unexpected tag created for digest pull: %+v", tg)
+		if tg.Ref == digestRef && tg.ImageDigest == byDigestHash.String() {
+			foundDigestTag = true
+			break
 		}
+	}
+	if !foundDigestTag {
+		t.Fatalf("expected digest pull reference %q in ListTags, got %+v", digestRef, tags)
 	}
 
 	reqsBefore = env.reg.totalReqs.Load()
@@ -872,10 +894,8 @@ func TestDigestVerificationAndSecurityRejection(t *testing.T) {
 	})
 }
 
-func TestCatalogTagUntagDeleteAndGC(t *testing.T) {
-	env := newTestOCIEnv(t, func(o *Options) {
-		o.InflightTTL = 10 * time.Minute
-	})
+func TestCatalogTagAndRemoveByTag(t *testing.T) {
+	env := newTestOCIEnv(t, nil)
 	ctx := context.Background()
 	plat := Platform{OS: "linux", Architecture: "amd64"}
 
@@ -889,16 +909,25 @@ func TestCatalogTagUntagDeleteAndGC(t *testing.T) {
 		{hdr: tar.Header{Name: "b.txt", Mode: 0o644}, body: []byte("from-b")},
 	}), compressionGzip, types.OCILayer)
 
-	env.reg.pushImage(t, "gc/imga:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1a))
-	env.reg.pushImage(t, "gc/imgb:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1b))
+	env.reg.pushImage(t, "rm/imga:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1a))
+	env.reg.pushImage(t, "rm/imgb:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1b))
 
-	imgA, err := env.store.Pull(ctx, env.reg.ref("gc/imga:v1"), PullOptions{})
+	imgA, err := env.store.Pull(ctx, env.reg.ref("rm/imga:v1"), PullOptions{})
 	if err != nil {
 		t.Fatalf("Pull imgA error = %v", err)
 	}
-	imgB, err := env.store.Pull(ctx, env.reg.ref("gc/imgb:v1"), PullOptions{})
+	imgB, err := env.store.Pull(ctx, env.reg.ref("rm/imgb:v1"), PullOptions{})
 	if err != nil {
 		t.Fatalf("Pull imgB error = %v", err)
+	}
+
+	baseLayerID := chainLayerID(t, env.pool, imgA.ChainIDs[0])
+	if rc := chainRefCount(t, env.pool, imgA.ChainIDs[0]); rc != 2 {
+		t.Fatalf("shared base ref_count = %d, want 2", rc)
+	}
+
+	if _, err := env.store.Tag(ctx, imgA.Digest, env.reg.ref("rm/imga@"+imgA.Digest), plat); !errors.Is(err, ErrInvalidReference) {
+		t.Fatalf("Tag with digest ref = %v, want ErrInvalidReference", err)
 	}
 
 	aliasTag, err := env.store.Tag(ctx, imgA.Digest, "local/alias:latest", plat)
@@ -914,7 +943,7 @@ func TestCatalogTagUntagDeleteAndGC(t *testing.T) {
 		t.Fatalf("GetTag = %+v, %v", gotTag, err)
 	}
 
-	for _, ref := range []string{"local/alias:latest", imgA.Digest, env.reg.ref("gc/imga@" + imgA.Digest)} {
+	for _, ref := range []string{"local/alias:latest", imgA.Digest, env.reg.ref("rm/imga@" + imgA.Digest)} {
 		resolved, err := env.store.Resolve(ctx, ref, plat)
 		if err != nil || resolved.Digest != imgA.Digest {
 			t.Fatalf("Resolve(%q) = %+v, %v; want %q", ref, resolved, err, imgA.Digest)
@@ -930,10 +959,6 @@ func TestCatalogTagUntagDeleteAndGC(t *testing.T) {
 		t.Fatalf("ListTags len=%d err=%v, want 3", len(tags), err)
 	}
 
-	if err := env.store.DeleteImage(ctx, imgA.Digest, DeleteImageOptions{Force: false}); !errors.Is(err, ErrImageInUse) {
-		t.Fatalf("DeleteImage(Force:false) = %v, want ErrImageInUse", err)
-	}
-
 	volClone, err := env.layers.Clone(ctx, imgA.LayerID)
 	if err != nil {
 		t.Fatalf("Clone volume layer from imgA error = %v", err)
@@ -942,84 +967,543 @@ func TestCatalogTagUntagDeleteAndGC(t *testing.T) {
 		t.Fatalf("Seal volume layer error = %v", err)
 	}
 
-	if err := env.store.DeleteImage(ctx, imgA.Digest, DeleteImageOptions{Force: true}); err != nil {
-		t.Fatalf("DeleteImage(Force:true) error = %v", err)
+	rmAlias, err := env.store.Remove(ctx, "local/alias:latest", RemoveOptions{Platform: plat})
+	if err != nil {
+		t.Fatalf("Remove(alias) error = %v", err)
 	}
-	if _, err := env.store.GetImage(ctx, imgA.Digest); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("GetImage(imgA) after force delete = %v, want ErrNotFound", err)
+	if rmAlias.Digest != imgA.Digest || rmAlias.Deleted || len(rmAlias.DeletedLayerIDs) != 0 || !slices.Equal(rmAlias.Untagged, []string{"index.docker.io/local/alias:latest"}) {
+		t.Fatalf("Remove(alias) = %+v, want digest=%q deleted=false 0 layers untagged=[index.docker.io/local/alias:latest]", rmAlias, imgA.Digest)
+	}
+	if _, err := env.store.GetTag(ctx, "local/alias:latest", plat); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetTag(alias) after Remove = %v, want ErrNotFound", err)
+	}
+	if _, err := env.store.GetImage(ctx, imgA.Digest); err != nil {
+		t.Fatalf("GetImage(imgA) after removing one of two tags = %v, want nil", err)
+	}
+	if _, err := env.layers.StatLayer(ctx, imgA.LayerID); err != nil {
+		t.Fatalf("StatLayer(imgA) after removing one of two tags = %v, want nil", err)
 	}
 
-	gc1, err := env.store.GC(ctx)
+	if _, err := env.store.Remove(ctx, "local/alias:latest", RemoveOptions{Platform: plat}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second Remove(alias) = %v, want ErrNotFound", err)
+	}
+
+	rmA, err := env.store.Remove(ctx, env.reg.ref("rm/imga:v1"), RemoveOptions{Platform: plat})
 	if err != nil {
-		t.Fatalf("GC1 error = %v", err)
+		t.Fatalf("Remove(imgA) error = %v", err)
 	}
-	if gc1.DeletedImages != 0 || gc1.DeletedChainLayers != 1 || gc1.DeletedInflightLayers != 0 {
-		t.Fatalf("GC1 result = %+v, want {Images:0 ChainLayers:1 Inflight:0}", gc1)
+	if rmA.Digest != imgA.Digest || !rmA.Deleted || !slices.Equal(rmA.Untagged, []string{env.reg.ref("rm/imga:v1")}) {
+		t.Fatalf("Remove(imgA) = %+v", rmA)
 	}
-	if !slices.Contains(gc1.DeletedLayerIDs, imgA.LayerID) {
-		t.Fatalf("GC1 DeletedLayerIDs = %v, want contains %q", gc1.DeletedLayerIDs, imgA.LayerID)
+	if !slices.Equal(rmA.DeletedLayerIDs, []layer.LayerID{imgA.LayerID}) {
+		t.Fatalf("Remove(imgA).DeletedLayerIDs = %v, want [%q]", rmA.DeletedLayerIDs, imgA.LayerID)
+	}
+	if _, err := env.store.GetImage(ctx, imgA.Digest); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetImage(imgA) after Remove = %v, want ErrNotFound", err)
 	}
 	if _, err := env.layers.StatLayer(ctx, imgA.LayerID); !errors.Is(err, layer.ErrNotFound) {
-		t.Fatalf("StatLayer(imgA.LayerID) after GC1 = %v, want layer.ErrNotFound", err)
+		t.Fatalf("StatLayer(imgA.LayerID) after Remove = %v, want layer.ErrNotFound", err)
+	}
+	if rc := chainRefCount(t, env.pool, imgB.ChainIDs[0]); rc != 1 {
+		t.Fatalf("shared base ref_count after Remove(imgA) = %d, want 1", rc)
+	}
+	if n := countTableRows(t, env.pool, "oci.chain_layers"); n != 2 {
+		t.Fatalf("chain_layers after Remove(imgA) = %d, want 2", n)
+	}
+	if n := countTableRows(t, env.pool, "oci.inflight_layers"); n != 0 {
+		t.Fatalf("inflight_layers after Remove(imgA) = %d, want 0", n)
 	}
 
 	if got, _ := readLayerFile(t, env.layers, imgB.LayerID, "/base.txt"); string(got) != "base-data" {
-		t.Fatalf("imgB /base.txt corrupted after GC1: %q", got)
+		t.Fatalf("imgB /base.txt corrupted after Remove(imgA): %q", got)
+	}
+	if got, _ := readLayerFile(t, env.layers, imgB.LayerID, "/b.txt"); string(got) != "from-b" {
+		t.Fatalf("imgB /b.txt corrupted after Remove(imgA): %q", got)
 	}
 	if got, _ := readLayerFile(t, env.layers, volClone.ID, "/base.txt"); string(got) != "base-data" {
-		t.Fatalf("volClone /base.txt corrupted after GC1: %q", got)
+		t.Fatalf("volClone /base.txt corrupted after Remove(imgA): %q", got)
 	}
 	if got, _ := readLayerFile(t, env.layers, volClone.ID, "/a.txt"); string(got) != "from-a" {
-		t.Fatalf("volClone /a.txt corrupted after GC1: %q", got)
+		t.Fatalf("volClone /a.txt corrupted after Remove(imgA): %q", got)
 	}
 
-	staleLayer, err := env.layers.Create(ctx)
+	rmB, err := env.store.Remove(ctx, env.reg.ref("rm/imgb:v1"), RemoveOptions{Platform: plat})
 	if err != nil {
-		t.Fatalf("Create stale inflight layer error = %v", err)
+		t.Fatalf("Remove(imgB) error = %v", err)
 	}
-	freshLayer, err := env.layers.Create(ctx)
-	if err != nil {
-		t.Fatalf("Create fresh inflight layer error = %v", err)
-	}
-	staleTime := time.Now().Add(-2 * time.Hour).UTC().UnixNano()
-	freshTime := time.Now().Add(-1 * time.Minute).UTC().UnixNano()
-	if _, err := env.pool.Exec(ctx,
-		`INSERT INTO oci.inflight_layers (layer_id, owner_id, created_at_ns) VALUES ($1, $2, $3), ($4, $5, $6)`,
-		string(staleLayer.ID), "crashed-peer", staleTime,
-		string(freshLayer.ID), "active-peer", freshTime,
-	); err != nil {
-		t.Fatalf("insert simulated inflight_layers error = %v", err)
-	}
-
-	if err := env.store.Untag(ctx, env.reg.ref("gc/imgb:v1"), plat); err != nil {
-		t.Fatalf("Untag(imgB) error = %v", err)
-	}
-	if err := env.store.Untag(ctx, env.reg.ref("gc/imgb:v1"), plat); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("second Untag(imgB) = %v, want ErrNotFound", err)
-	}
-
-	gc2, err := env.store.GC(ctx)
-	if err != nil {
-		t.Fatalf("GC2 error = %v", err)
-	}
-	if gc2.DeletedImages != 1 || gc2.DeletedChainLayers != 2 || gc2.DeletedInflightLayers != 1 {
-		t.Fatalf("GC2 result = %+v, want {Images:1 ChainLayers:2 Inflight:1}", gc2)
+	if rmB.Digest != imgB.Digest || !rmB.Deleted || len(rmB.DeletedLayerIDs) != 2 ||
+		!slices.Contains(rmB.DeletedLayerIDs, imgB.LayerID) ||
+		!slices.Contains(rmB.DeletedLayerIDs, baseLayerID) {
+		t.Fatalf("Remove(imgB) = %+v, want deleted=true with layers [%q, %q]", rmB, imgB.LayerID, baseLayerID)
 	}
 	if _, err := env.layers.StatLayer(ctx, imgB.LayerID); !errors.Is(err, layer.ErrNotFound) {
-		t.Fatalf("StatLayer(imgB.LayerID) after GC2 = %v, want layer.ErrNotFound", err)
+		t.Fatalf("StatLayer(imgB.LayerID) after Remove(imgB) = %v, want layer.ErrNotFound", err)
 	}
-	if _, err := env.layers.StatLayer(ctx, staleLayer.ID); !errors.Is(err, layer.ErrNotFound) {
-		t.Fatalf("StatLayer(staleLayer) after GC2 = %v, want layer.ErrNotFound", err)
+	if _, err := env.layers.StatLayer(ctx, baseLayerID); !errors.Is(err, layer.ErrNotFound) {
+		t.Fatalf("StatLayer(baseLayerID) after Remove(imgB) = %v, want layer.ErrNotFound", err)
 	}
-	if _, err := env.layers.StatLayer(ctx, freshLayer.ID); err != nil {
-		t.Fatalf("StatLayer(freshLayer) after GC2 = %v, want still alive", err)
+	if n := countTableRows(t, env.pool, "oci.images"); n != 0 {
+		t.Fatalf("oci.images after Remove(imgB) = %d, want 0", n)
 	}
+	if n := countTableRows(t, env.pool, "oci.tags"); n != 0 {
+		t.Fatalf("oci.tags after Remove(imgB) = %d, want 0", n)
+	}
+	if n := countTableRows(t, env.pool, "oci.chain_layers"); n != 0 {
+		t.Fatalf("oci.chain_layers after Remove(imgB) = %d, want 0", n)
+	}
+	if n := countTableRows(t, env.pool, "oci.inflight_layers"); n != 0 {
+		t.Fatalf("oci.inflight_layers after Remove(imgB) = %d, want 0", n)
+	}
+
 	if got, _ := readLayerFile(t, env.layers, volClone.ID, "/base.txt"); string(got) != "base-data" {
-		t.Fatalf("volClone /base.txt corrupted after GC2: %q", got)
+		t.Fatalf("volClone /base.txt corrupted after Remove(imgB): %q", got)
 	}
 	if got, _ := readLayerFile(t, env.layers, volClone.ID, "/a.txt"); string(got) != "from-a" {
-		t.Fatalf("volClone /a.txt corrupted after GC2: %q", got)
+		t.Fatalf("volClone /a.txt corrupted after Remove(imgB): %q", got)
 	}
+}
+
+func TestRemoveByDigestRefAndBareDigest(t *testing.T) {
+	env := newTestOCIEnv(t, nil)
+	ctx := context.Background()
+	plat := Platform{OS: "linux", Architecture: "amd64"}
+
+	if _, err := env.store.Remove(nil, "local/a:v1", RemoveOptions{}); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("Remove(nil ctx) = %v, want ErrNilContext", err)
+	}
+	if _, err := env.store.Remove(ctx, "", RemoveOptions{}); !errors.Is(err, ErrInvalidReference) {
+		t.Fatalf("Remove(empty) = %v, want ErrInvalidReference", err)
+	}
+	if _, err := env.store.Remove(ctx, "local/a:v1", RemoveOptions{Platform: Platform{OS: "bad/os", Architecture: "amd64"}}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Remove(bad platform) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := env.store.Remove(ctx, "sha256:"+strings.Repeat("0", 64), RemoveOptions{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Remove(missing bare digest) = %v, want ErrNotFound", err)
+	}
+
+	t.Run("digest-pull-survives-prune-and-remove-by-digest-ref", func(t *testing.T) {
+		lyr := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "d.txt", Mode: 0o644}, body: []byte("digest-only")},
+		}), compressionGzip, types.OCILayer)
+		dHash := env.reg.pushImage(t, "dig/only:temp", buildImage(t, plat, v1.Config{}, time.Time{}, lyr))
+		digestRef := env.reg.ref("dig/only@" + dHash.String())
+
+		pulled, err := env.store.Pull(ctx, digestRef, PullOptions{})
+		if err != nil {
+			t.Fatalf("Pull(%q) error = %v", digestRef, err)
+		}
+		gotTag, err := env.store.GetTag(ctx, digestRef, plat)
+		if err != nil || gotTag.Ref != digestRef || gotTag.ImageDigest != pulled.Digest {
+			t.Fatalf("GetTag(%q) = %+v, %v", digestRef, gotTag, err)
+		}
+		pruned, err := env.store.Prune(ctx)
+		if err != nil || pruned.DeletedImages != 0 || len(pruned.DeletedLayerIDs) != 0 {
+			t.Fatalf("Prune() = %+v, %v; want 0 deleted", pruned, err)
+		}
+		if _, err := env.store.GetImage(ctx, pulled.Digest); err != nil {
+			t.Fatalf("digest-pulled image missing after Prune: %v", err)
+		}
+
+		rmRes, err := env.store.Remove(ctx, digestRef, RemoveOptions{Platform: plat})
+		if err != nil {
+			t.Fatalf("Remove(%q) error = %v", digestRef, err)
+		}
+		if rmRes.Digest != pulled.Digest || !rmRes.Deleted ||
+			!slices.Equal(rmRes.Untagged, []string{digestRef}) ||
+			!slices.Equal(rmRes.DeletedLayerIDs, []layer.LayerID{pulled.LayerID}) {
+			t.Fatalf("Remove(%q) = %+v", digestRef, rmRes)
+		}
+		if _, err := env.store.GetTag(ctx, digestRef, plat); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetTag after Remove = %v, want ErrNotFound", err)
+		}
+		if _, err := env.store.GetImage(ctx, pulled.Digest); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetImage after Remove = %v, want ErrNotFound", err)
+		}
+		if _, err := env.layers.StatLayer(ctx, pulled.LayerID); !errors.Is(err, layer.ErrNotFound) {
+			t.Fatalf("StatLayer after Remove = %v, want layer.ErrNotFound", err)
+		}
+	})
+
+	t.Run("bare-digest-single-ref-multi-ref-and-force", func(t *testing.T) {
+		lyr := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "m.txt", Mode: 0o644}, body: []byte("multi-ref")},
+		}), compressionGzip, types.OCILayer)
+		env.reg.pushImage(t, "dig/multi:v1", buildImage(t, plat, v1.Config{}, time.Time{}, lyr))
+
+		tagRef := env.reg.ref("dig/multi:v1")
+		img, err := env.store.Pull(ctx, tagRef, PullOptions{})
+		if err != nil {
+			t.Fatalf("Pull(dig/multi:v1) error = %v", err)
+		}
+		digestRef := env.reg.ref("dig/multi@" + img.Digest)
+
+		reqsBefore := env.reg.totalReqs.Load()
+		img2, err := env.store.Pull(ctx, digestRef, PullOptions{Policy: PullIfNotPresent})
+		if err != nil || img2.Digest != img.Digest || env.reg.totalReqs.Load() != reqsBefore {
+			t.Fatalf("local digest pull hit failed: img=%+v err=%v reqs=%d", img2, err, env.reg.totalReqs.Load()-reqsBefore)
+		}
+		if _, err := env.store.GetTag(ctx, digestRef, plat); err != nil {
+			t.Fatalf("GetTag(%q) after local digest pull hit = %v", digestRef, err)
+		}
+
+		if _, err := env.store.Remove(ctx, img.Digest, RemoveOptions{Force: false}); !errors.Is(err, ErrImageInUse) {
+			t.Fatalf("Remove(bare digest with 2 refs, Force:false) = %v, want ErrImageInUse", err)
+		}
+
+		rmDigRef, err := env.store.Remove(ctx, digestRef, RemoveOptions{Platform: plat})
+		if err != nil {
+			t.Fatalf("Remove(%q) error = %v", digestRef, err)
+		}
+		if rmDigRef.Deleted || len(rmDigRef.DeletedLayerIDs) != 0 || !slices.Equal(rmDigRef.Untagged, []string{digestRef}) {
+			t.Fatalf("Remove(digestRef while tag remains) = %+v", rmDigRef)
+		}
+
+		rmSingle, err := env.store.Remove(ctx, img.Digest, RemoveOptions{Force: false})
+		if err != nil {
+			t.Fatalf("Remove(bare digest with 1 ref, Force:false) error = %v", err)
+		}
+		if rmSingle.Digest != img.Digest || !rmSingle.Deleted ||
+			!slices.Equal(rmSingle.Untagged, []string{tagRef}) ||
+			!slices.Equal(rmSingle.DeletedLayerIDs, []layer.LayerID{img.LayerID}) {
+			t.Fatalf("Remove(bare digest with 1 ref) = %+v", rmSingle)
+		}
+		if _, err := env.store.GetImage(ctx, img.Digest); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetImage after 1-ref bare digest Remove = %v, want ErrNotFound", err)
+		}
+
+		imgForce, err := env.store.Pull(ctx, tagRef, PullOptions{})
+		if err != nil {
+			t.Fatalf("re-Pull(dig/multi:v1) error = %v", err)
+		}
+		if _, err := env.store.Tag(ctx, imgForce.Digest, "local/force-alias:v1", plat); err != nil {
+			t.Fatalf("Tag force-alias error = %v", err)
+		}
+		if _, err := env.store.Remove(ctx, imgForce.Digest, RemoveOptions{Force: false}); !errors.Is(err, ErrImageInUse) {
+			t.Fatalf("Remove(bare digest with 2 tags, Force:false) = %v, want ErrImageInUse", err)
+		}
+		rmForce, err := env.store.Remove(ctx, imgForce.Digest, RemoveOptions{Force: true})
+		if err != nil {
+			t.Fatalf("Remove(bare digest, Force:true) error = %v", err)
+		}
+		if rmForce.Digest != imgForce.Digest || !rmForce.Deleted || len(rmForce.Untagged) != 2 ||
+			!slices.Contains(rmForce.Untagged, tagRef) ||
+			!slices.Contains(rmForce.Untagged, "index.docker.io/local/force-alias:v1") ||
+			!slices.Equal(rmForce.DeletedLayerIDs, []layer.LayerID{imgForce.LayerID}) {
+			t.Fatalf("Remove(bare digest, Force:true) = %+v", rmForce)
+		}
+		if _, err := env.store.GetImage(ctx, imgForce.Digest); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetImage after Force Remove = %v, want ErrNotFound", err)
+		}
+		if _, err := env.layers.StatLayer(ctx, imgForce.LayerID); !errors.Is(err, layer.ErrNotFound) {
+			t.Fatalf("StatLayer after Force Remove = %v, want layer.ErrNotFound", err)
+		}
+	})
+
+	t.Run("bare-digest-zero-refs-dangling", func(t *testing.T) {
+		l1 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "ver.txt", Mode: 0o644}, body: []byte("v1")},
+		}), compressionGzip, types.OCILayer)
+		l2 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "ver.txt", Mode: 0o644}, body: []byte("v2")},
+		}), compressionGzip, types.OCILayer)
+
+		env.reg.pushImage(t, "dig/dangle:latest", buildImage(t, plat, v1.Config{}, time.Time{}, l1))
+		img1, err := env.store.Pull(ctx, env.reg.ref("dig/dangle:latest"), PullOptions{})
+		if err != nil {
+			t.Fatalf("Pull v1 error = %v", err)
+		}
+		env.reg.pushImage(t, "dig/dangle:latest", buildImage(t, plat, v1.Config{}, time.Time{}, l2))
+		img2, err := env.store.Pull(ctx, env.reg.ref("dig/dangle:latest"), PullOptions{Policy: PullAlways})
+		if err != nil {
+			t.Fatalf("PullAlways v2 error = %v", err)
+		}
+
+		rmDangling, err := env.store.Remove(ctx, img1.Digest, RemoveOptions{Force: false})
+		if err != nil {
+			t.Fatalf("Remove(dangling bare digest) error = %v", err)
+		}
+		if rmDangling.Digest != img1.Digest || !rmDangling.Deleted || len(rmDangling.Untagged) != 0 ||
+			!slices.Equal(rmDangling.DeletedLayerIDs, []layer.LayerID{img1.LayerID}) {
+			t.Fatalf("Remove(dangling) = %+v", rmDangling)
+		}
+		if _, err := env.store.GetImage(ctx, img1.Digest); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetImage(img1) = %v, want ErrNotFound", err)
+		}
+		if got, _ := readLayerFile(t, env.layers, img2.LayerID, "/ver.txt"); string(got) != "v2" {
+			t.Fatalf("img2 /ver.txt = %q, want v2", got)
+		}
+	})
+}
+
+func TestPruneDanglingImages(t *testing.T) {
+	env := newTestOCIEnv(t, nil)
+	ctx := context.Background()
+	plat := Platform{OS: "linux", Architecture: "amd64"}
+
+	if _, err := env.store.Prune(nil); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("Prune(nil) = %v, want ErrNilContext", err)
+	}
+
+	sharedBase := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+		{hdr: tar.Header{Name: "base.txt", Mode: 0o644}, body: []byte("prune-base")},
+	}), compressionGzip, types.OCILayer)
+	lV1 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+		{hdr: tar.Header{Name: "ver.txt", Mode: 0o644}, body: []byte("v1")},
+	}), compressionGzip, types.OCILayer)
+	lV2 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+		{hdr: tar.Header{Name: "ver.txt", Mode: 0o644}, body: []byte("v2")},
+	}), compressionGzip, types.OCILayer)
+	lPinned := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+		{hdr: tar.Header{Name: "pinned.txt", Mode: 0o644}, body: []byte("digest-pinned")},
+	}), compressionGzip, types.OCILayer)
+
+	env.reg.pushImage(t, "prune/app:latest", buildImage(t, plat, v1.Config{}, time.Time{}, sharedBase, lV1))
+	pinnedHash := env.reg.pushImage(t, "prune/pinned:temp", buildImage(t, plat, v1.Config{}, time.Time{}, sharedBase, lPinned))
+
+	imgV1, err := env.store.Pull(ctx, env.reg.ref("prune/app:latest"), PullOptions{})
+	if err != nil {
+		t.Fatalf("Pull v1 error = %v", err)
+	}
+	imgPinned, err := env.store.Pull(ctx, env.reg.ref("prune/pinned@"+pinnedHash.String()), PullOptions{})
+	if err != nil {
+		t.Fatalf("Pull pinned by digest error = %v", err)
+	}
+
+	volClone, err := env.layers.Clone(ctx, imgV1.LayerID)
+	if err != nil {
+		t.Fatalf("Clone volume from imgV1 error = %v", err)
+	}
+	if _, err := env.layers.Seal(ctx, volClone.ID); err != nil {
+		t.Fatalf("Seal volume error = %v", err)
+	}
+
+	env.reg.pushImage(t, "prune/app:latest", buildImage(t, plat, v1.Config{}, time.Time{}, sharedBase, lV2))
+	imgV2, err := env.store.Pull(ctx, env.reg.ref("prune/app:latest"), PullOptions{Policy: PullAlways})
+	if err != nil {
+		t.Fatalf("PullAlways v2 error = %v", err)
+	}
+	if imgV2.Digest == imgV1.Digest {
+		t.Fatalf("expected distinct digest after PullAlways overwrite")
+	}
+
+	if _, err := env.store.GetImage(ctx, imgV1.Digest); err != nil {
+		t.Fatalf("dangling imgV1 should still exist before Prune: %v", err)
+	}
+
+	pruned, err := env.store.Prune(ctx)
+	if err != nil {
+		t.Fatalf("Prune() error = %v", err)
+	}
+	if pruned.DeletedImages != 1 || !slices.Equal(pruned.DeletedLayerIDs, []layer.LayerID{imgV1.LayerID}) {
+		t.Fatalf("Prune() = %+v, want DeletedImages=1 DeletedLayerIDs=[%q]", pruned, imgV1.LayerID)
+	}
+	if _, err := env.store.GetImage(ctx, imgV1.Digest); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetImage(imgV1) after Prune = %v, want ErrNotFound", err)
+	}
+	if _, err := env.layers.StatLayer(ctx, imgV1.LayerID); !errors.Is(err, layer.ErrNotFound) {
+		t.Fatalf("StatLayer(imgV1) after Prune = %v, want layer.ErrNotFound", err)
+	}
+	if n := countTableRows(t, env.pool, "oci.inflight_layers"); n != 0 {
+		t.Fatalf("inflight_layers after Prune = %d, want 0", n)
+	}
+
+	if got, _ := readLayerFile(t, env.layers, imgV2.LayerID, "/base.txt"); string(got) != "prune-base" {
+		t.Fatalf("imgV2 /base.txt = %q", got)
+	}
+	if got, _ := readLayerFile(t, env.layers, imgV2.LayerID, "/ver.txt"); string(got) != "v2" {
+		t.Fatalf("imgV2 /ver.txt = %q", got)
+	}
+	if got, _ := readLayerFile(t, env.layers, imgPinned.LayerID, "/pinned.txt"); string(got) != "digest-pinned" {
+		t.Fatalf("imgPinned /pinned.txt = %q", got)
+	}
+	if got, _ := readLayerFile(t, env.layers, volClone.ID, "/base.txt"); string(got) != "prune-base" {
+		t.Fatalf("volClone /base.txt after Prune = %q", got)
+	}
+	if got, _ := readLayerFile(t, env.layers, volClone.ID, "/ver.txt"); string(got) != "v1" {
+		t.Fatalf("volClone /ver.txt after Prune = %q", got)
+	}
+
+	prunedAgain, err := env.store.Prune(ctx)
+	if err != nil {
+		t.Fatalf("second Prune() error = %v", err)
+	}
+	if prunedAgain.DeletedImages != 0 || len(prunedAgain.DeletedLayerIDs) != 0 {
+		t.Fatalf("second Prune() = %+v, want empty", prunedAgain)
+	}
+}
+
+func TestPartialMultiLayerPullFailureCleanup(t *testing.T) {
+	plat := Platform{OS: "linux", Architecture: "amd64"}
+
+	t.Run("layer2-tampered-cleans-layer1", func(t *testing.T) {
+		env := newTestOCIEnv(t, nil)
+		ctx := context.Background()
+
+		l0 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "l0.txt", Mode: 0o644}, body: []byte("layer-0")},
+		}), compressionGzip, types.OCILayer)
+		l1 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "l1.txt", Mode: 0o644}, body: []byte("layer-1")},
+		}), compressionGzip, types.OCILayer)
+		env.reg.pushImage(t, "partial/tamper:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1))
+
+		var l0Committed atomic.Bool
+		env.reg.setBlobHook(l1.digest.String(), func(_ context.Context) {
+			var n int64
+			if err := env.pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM oci.chain_layers").Scan(&n); err == nil && n == 1 {
+				l0Committed.Store(true)
+			}
+		})
+		defer env.reg.setBlobHook(l1.digest.String(), nil)
+
+		env.reg.setTamper(l1.digest.String(), func(b []byte) []byte {
+			out := slices.Clone(b)
+			if len(out) > 10 {
+				out[len(out)-1] ^= 0xff
+			}
+			return out
+		})
+		defer env.reg.setTamper(l1.digest.String(), nil)
+
+		if _, err := env.store.Pull(ctx, env.reg.ref("partial/tamper:v1"), PullOptions{}); !errors.Is(err, ErrDigestMismatch) {
+			t.Fatalf("Pull tampered layer2 = %v, want ErrDigestMismatch", err)
+		}
+		if !l0Committed.Load() {
+			t.Fatalf("expected layer 1 to be committed before layer 2 failed")
+		}
+		if n := countTableRows(t, env.pool, "oci.images"); n != 0 {
+			t.Fatalf("leaked oci.images = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "oci.tags"); n != 0 {
+			t.Fatalf("leaked oci.tags = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "oci.chain_layers"); n != 0 {
+			t.Fatalf("leaked oci.chain_layers = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "oci.inflight_layers"); n != 0 {
+			t.Fatalf("leaked oci.inflight_layers = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "layer.layers"); n != 0 {
+			t.Fatalf("leaked layer.layers = %d, want 0", n)
+		}
+	})
+
+	t.Run("layer2-canceled-cleans-layer1", func(t *testing.T) {
+		env := newTestOCIEnv(t, nil)
+
+		l0 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "l0.txt", Mode: 0o644}, body: []byte("layer-0")},
+		}), compressionGzip, types.OCILayer)
+		l1 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "l1.txt", Mode: 0o644}, body: []byte("layer-1")},
+		}), compressionGzip, types.OCILayer)
+		env.reg.pushImage(t, "partial/cancel:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1))
+
+		pullCtx, cancelPull := context.WithCancel(context.Background())
+		defer cancelPull()
+
+		var l0Committed atomic.Bool
+		env.reg.setBlobHook(l1.digest.String(), func(reqCtx context.Context) {
+			var n int64
+			if err := env.pool.QueryRow(context.Background(), "SELECT COUNT(*) FROM oci.chain_layers").Scan(&n); err == nil && n == 1 {
+				l0Committed.Store(true)
+			}
+			cancelPull()
+			<-reqCtx.Done()
+		})
+		defer env.reg.setBlobHook(l1.digest.String(), nil)
+
+		if _, err := env.store.Pull(pullCtx, env.reg.ref("partial/cancel:v1"), PullOptions{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Pull canceled layer2 = %v, want context.Canceled", err)
+		}
+		if !l0Committed.Load() {
+			t.Fatalf("expected layer 1 to be committed before layer 2 was canceled")
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if countTableRows(t, env.pool, "oci.chain_layers") == 0 &&
+				countTableRows(t, env.pool, "oci.inflight_layers") == 0 &&
+				countTableRows(t, env.pool, "layer.layers") == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if n := countTableRows(t, env.pool, "oci.images"); n != 0 {
+			t.Fatalf("leaked oci.images = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "oci.tags"); n != 0 {
+			t.Fatalf("leaked oci.tags = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "oci.chain_layers"); n != 0 {
+			t.Fatalf("leaked oci.chain_layers = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "oci.inflight_layers"); n != 0 {
+			t.Fatalf("leaked oci.inflight_layers = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "layer.layers"); n != 0 {
+			t.Fatalf("leaked layer.layers = %d, want 0", n)
+		}
+	})
+
+	t.Run("partial-failure-preserves-shared-base", func(t *testing.T) {
+		env := newTestOCIEnv(t, nil)
+		ctx := context.Background()
+
+		l0 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "base.txt", Mode: 0o644}, body: []byte("shared-base")},
+		}), compressionGzip, types.OCILayer)
+		l1Live := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "live.txt", Mode: 0o644}, body: []byte("live")},
+		}), compressionGzip, types.OCILayer)
+		l1Mid := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "mid.txt", Mode: 0o644}, body: []byte("mid")},
+		}), compressionGzip, types.OCILayer)
+		l2Bad := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "bad.txt", Mode: 0o644}, body: []byte("bad")},
+		}), compressionGzip, types.OCILayer)
+
+		env.reg.pushImage(t, "partial/live:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1Live))
+		env.reg.pushImage(t, "partial/fail:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1Mid, l2Bad))
+
+		liveImg, err := env.store.Pull(ctx, env.reg.ref("partial/live:v1"), PullOptions{})
+		if err != nil {
+			t.Fatalf("Pull live image error = %v", err)
+		}
+
+		env.reg.setTamper(l2Bad.digest.String(), func(b []byte) []byte {
+			out := slices.Clone(b)
+			if len(out) > 10 {
+				out[len(out)-1] ^= 0xff
+			}
+			return out
+		})
+		defer env.reg.setTamper(l2Bad.digest.String(), nil)
+
+		if _, err := env.store.Pull(ctx, env.reg.ref("partial/fail:v1"), PullOptions{}); !errors.Is(err, ErrDigestMismatch) {
+			t.Fatalf("Pull partial/fail = %v, want ErrDigestMismatch", err)
+		}
+		if n := countTableRows(t, env.pool, "oci.chain_layers"); n != 2 {
+			t.Fatalf("oci.chain_layers = %d, want 2", n)
+		}
+		if n := countTableRows(t, env.pool, "oci.inflight_layers"); n != 0 {
+			t.Fatalf("oci.inflight_layers = %d, want 0", n)
+		}
+		if n := countTableRows(t, env.pool, "layer.layers"); n != 2 {
+			t.Fatalf("layer.layers = %d, want 2", n)
+		}
+		if rc := chainRefCount(t, env.pool, liveImg.ChainIDs[0]); rc != 1 {
+			t.Fatalf("shared base ref_count = %d, want 1", rc)
+		}
+		if got, _ := readLayerFile(t, env.layers, liveImg.LayerID, "/base.txt"); string(got) != "shared-base" {
+			t.Fatalf("liveImg /base.txt = %q", got)
+		}
+		if got, _ := readLayerFile(t, env.layers, liveImg.LayerID, "/live.txt"); string(got) != "live" {
+			t.Fatalf("liveImg /live.txt = %q", got)
+		}
+	})
 }
 
 func TestConcurrentPullSingleflight(t *testing.T) {
@@ -1381,13 +1865,13 @@ func TestSingleflightContextCancellation(t *testing.T) {
 	})
 }
 
-func TestConcurrentPullAndGC(t *testing.T) {
+func TestConcurrentPullRemoveAndPrune(t *testing.T) {
 	env := newTestOCIEnv(t, nil)
 	ctx := context.Background()
 	plat := Platform{OS: "linux", Architecture: "amd64"}
 
 	sharedBase := makeTestLayer(t, buildTar(t, []tarEntrySpec{
-		{hdr: tar.Header{Name: "base.txt", Mode: 0o644}, body: []byte("gc-race-base")},
+		{hdr: tar.Header{Name: "base.txt", Mode: 0o644}, body: []byte("race-base")},
 	}), compressionGzip, types.OCILayer)
 
 	const numImages = 6
@@ -1396,22 +1880,36 @@ func TestConcurrentPullAndGC(t *testing.T) {
 		upper := makeTestLayer(t, buildTar(t, []tarEntrySpec{
 			{hdr: tar.Header{Name: fmt.Sprintf("img-%d.txt", i), Mode: 0o644}, body: []byte(fmt.Sprintf("payload-%d", i))},
 		}), compressionGzip, types.OCILayer)
-		repoTag := fmt.Sprintf("gcrace/img-%d:v1", i)
+		repoTag := fmt.Sprintf("race/img-%d:v1", i)
 		env.reg.pushImage(t, repoTag, buildImage(t, plat, v1.Config{}, time.Time{}, sharedBase, upper))
 		refs[i] = env.reg.ref(repoTag)
 	}
 
-	stopGC := make(chan struct{})
-	gcErrCh := make(chan error, 1)
+	churnImgs := make([]v1.Image, 2)
+	for i := 0; i < 2; i++ {
+		upper := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+			{hdr: tar.Header{Name: "churn.txt", Mode: 0o644}, body: []byte(fmt.Sprintf("churn-%d", i))},
+		}), compressionGzip, types.OCILayer)
+		churnImgs[i] = buildImage(t, plat, v1.Config{}, time.Time{}, sharedBase, upper)
+	}
+	env.reg.pushImage(t, "race/churn:v1", churnImgs[0])
+	churnRefStr := env.reg.ref("race/churn:v1")
+	churnParsedRef, err := name.ParseReference(churnRefStr, name.Insecure)
+	if err != nil {
+		t.Fatalf("parse churn ref: %v", err)
+	}
+
+	stopPrune := make(chan struct{})
+	pruneErrCh := make(chan error, 1)
 	go func() {
 		for {
 			select {
-			case <-stopGC:
-				gcErrCh <- nil
+			case <-stopPrune:
+				pruneErrCh <- nil
 				return
 			default:
-				if _, err := env.store.GC(ctx); err != nil {
-					gcErrCh <- err
+				if _, err := env.store.Prune(ctx); err != nil {
+					pruneErrCh <- err
 					return
 				}
 			}
@@ -1419,7 +1917,7 @@ func TestConcurrentPullAndGC(t *testing.T) {
 	}()
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, numImages*3)
+	errCh := make(chan error, numImages*4+8)
 	for i := 0; i < numImages; i++ {
 		wg.Add(1)
 		go func(idx int) {
@@ -1435,8 +1933,8 @@ func TestConcurrentPullAndGC(t *testing.T) {
 					return
 				}
 				if round < 2 {
-					if err := env.store.Untag(ctx, refs[idx], plat); err != nil && !errors.Is(err, ErrNotFound) {
-						errCh <- fmt.Errorf("img %d round %d untag: %w", idx, round, err)
+					if _, err := env.store.Remove(ctx, refs[idx], RemoveOptions{Platform: plat}); err != nil && !errors.Is(err, ErrNotFound) {
+						errCh <- fmt.Errorf("img %d round %d remove: %w", idx, round, err)
 						return
 					}
 				}
@@ -1444,24 +1942,187 @@ func TestConcurrentPullAndGC(t *testing.T) {
 		}(i)
 	}
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for round := 0; round < 4; round++ {
+			if err := remote.Write(churnParsedRef, churnImgs[round%2], remote.WithTransport(env.reg.server.Client().Transport)); err != nil {
+				errCh <- fmt.Errorf("churn round %d write: %w", round, err)
+				return
+			}
+			if _, err := env.store.Pull(ctx, churnRefStr, PullOptions{Policy: PullAlways}); err != nil {
+				errCh <- fmt.Errorf("churn round %d pull: %w", round, err)
+				return
+			}
+		}
+	}()
+
 	wg.Wait()
-	close(stopGC)
-	if err := <-gcErrCh; err != nil {
-		t.Fatalf("concurrent GC error = %v", err)
+	close(stopPrune)
+	if err := <-pruneErrCh; err != nil {
+		t.Fatalf("concurrent Prune error = %v", err)
 	}
 	close(errCh)
 	for err := range errCh {
-		t.Fatalf("concurrent Pull+GC worker error = %v", err)
+		t.Fatalf("concurrent Pull+Remove+Prune worker error = %v", err)
+	}
+
+	if _, err := env.store.Prune(ctx); err != nil {
+		t.Fatalf("final Prune error = %v", err)
 	}
 
 	for i := 0; i < numImages; i++ {
 		img, err := env.store.Resolve(ctx, refs[i], plat)
 		if err != nil {
-			t.Fatalf("Resolve(%q) after Pull+GC error = %v", refs[i], err)
+			t.Fatalf("Resolve(%q) after stress error = %v", refs[i], err)
 		}
-		got, _ := readLayerFile(t, env.layers, img.LayerID, fmt.Sprintf("/img-%d.txt", i))
-		if string(got) != fmt.Sprintf("payload-%d", i) {
+		if got, _ := readLayerFile(t, env.layers, img.LayerID, "/base.txt"); string(got) != "race-base" {
+			t.Fatalf("img %d /base.txt = %q", i, got)
+		}
+		if got, _ := readLayerFile(t, env.layers, img.LayerID, fmt.Sprintf("/img-%d.txt", i)); string(got) != fmt.Sprintf("payload-%d", i) {
 			t.Fatalf("img %d payload = %q", i, got)
 		}
+	}
+
+	if n := countTableRows(t, env.pool, "oci.inflight_layers"); n != 0 {
+		t.Fatalf("leaked inflight_layers after stress = %d, want 0", n)
+	}
+	var zeroRefChains int64
+	if err := env.pool.QueryRow(ctx, "SELECT COUNT(*) FROM oci.chain_layers WHERE ref_count = 0").Scan(&zeroRefChains); err != nil {
+		t.Fatalf("count zero-ref chains error = %v", err)
+	}
+	if zeroRefChains != 0 {
+		t.Fatalf("leaked zero-ref chain_layers after stress = %d, want 0", zeroRefChains)
+	}
+}
+
+func TestStartupRecovery(t *testing.T) {
+	env := newTestOCIEnv(t, nil)
+	ctx := context.Background()
+	plat := Platform{OS: "linux", Architecture: "amd64"}
+
+	l0 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+		{hdr: tar.Header{Name: "base.txt", Mode: 0o644}, body: []byte("live-base")},
+	}), compressionGzip, types.OCILayer)
+	l1 := makeTestLayer(t, buildTar(t, []tarEntrySpec{
+		{hdr: tar.Header{Name: "live.txt", Mode: 0o644}, body: []byte("live-app")},
+	}), compressionGzip, types.OCILayer)
+	env.reg.pushImage(t, "recover/live:v1", buildImage(t, plat, v1.Config{}, time.Time{}, l0, l1))
+
+	liveImg, err := env.store.Pull(ctx, env.reg.ref("recover/live:v1"), PullOptions{})
+	if err != nil {
+		t.Fatalf("Pull live image error = %v", err)
+	}
+
+	inflightUnsealed, err := env.layers.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create inflightUnsealed error = %v", err)
+	}
+	inflightSealed, err := env.layers.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create inflightSealed error = %v", err)
+	}
+	if _, err := env.layers.Seal(ctx, inflightSealed.ID); err != nil {
+		t.Fatalf("Seal inflightSealed error = %v", err)
+	}
+
+	orphanParentLayer, err := env.layers.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create orphanParentLayer error = %v", err)
+	}
+	if _, err := env.layers.Seal(ctx, orphanParentLayer.ID); err != nil {
+		t.Fatalf("Seal orphanParentLayer error = %v", err)
+	}
+	orphanChildLayer, err := env.layers.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create orphanChildLayer error = %v", err)
+	}
+	if _, err := env.layers.Seal(ctx, orphanChildLayer.ID); err != nil {
+		t.Fatalf("Seal orphanChildLayer error = %v", err)
+	}
+	orphanLiveChildLayer, err := env.layers.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create orphanLiveChildLayer error = %v", err)
+	}
+	if _, err := env.layers.Seal(ctx, orphanLiveChildLayer.ID); err != nil {
+		t.Fatalf("Seal orphanLiveChildLayer error = %v", err)
+	}
+
+	nowNS := time.Now().UTC().UnixNano()
+	orphanParentChainID := "sha256:" + strings.Repeat("1", 64)
+	orphanChildChainID := "sha256:" + strings.Repeat("2", 64)
+	orphanLiveChildChainID := "sha256:" + strings.Repeat("3", 64)
+
+	if _, err := env.pool.Exec(ctx,
+		`INSERT INTO oci.inflight_layers (layer_id, created_at_ns) VALUES ($1, $2), ($3, $4)`,
+		string(inflightUnsealed.ID), nowNS,
+		string(inflightSealed.ID), nowNS,
+	); err != nil {
+		t.Fatalf("insert simulated inflight_layers error = %v", err)
+	}
+
+	if _, err := env.pool.Exec(ctx,
+		`INSERT INTO oci.chain_layers (chain_id, parent_chain_id, diff_id, layer_id, usage_bytes, usage_files, created_at_ns, ref_count)
+		 VALUES ($1, NULL, $1, $2, 0, 0, $3, 1),
+		        ($4, $1, $4, $5, 0, 0, $6, 0),
+		        ($7, $8, $7, $9, 0, 0, $10, 0)`,
+		orphanParentChainID, string(orphanParentLayer.ID), nowNS,
+		orphanChildChainID, string(orphanChildLayer.ID), nowNS+1,
+		orphanLiveChildChainID, liveImg.ChainIDs[0], string(orphanLiveChildLayer.ID), nowNS+2,
+	); err != nil {
+		t.Fatalf("insert simulated orphan chain_layers error = %v", err)
+	}
+	if _, err := env.pool.Exec(ctx,
+		`UPDATE oci.chain_layers SET ref_count = ref_count + 1 WHERE chain_id = $1`,
+		liveImg.ChainIDs[0],
+	); err != nil {
+		t.Fatalf("increment live base ref_count error = %v", err)
+	}
+
+	recoveredStore, err := New(ctx, Options{
+		DB:              env.pool,
+		Layers:          env.layers,
+		DefaultPlatform: plat,
+		Transport:       env.reg.server.Client().Transport,
+		Insecure:        true,
+	})
+	if err != nil {
+		t.Fatalf("oci.New() startup recovery error = %v", err)
+	}
+
+	for name, lid := range map[string]layer.LayerID{
+		"inflightUnsealed":     inflightUnsealed.ID,
+		"inflightSealed":       inflightSealed.ID,
+		"orphanParentLayer":    orphanParentLayer.ID,
+		"orphanChildLayer":     orphanChildLayer.ID,
+		"orphanLiveChildLayer": orphanLiveChildLayer.ID,
+	} {
+		if _, err := env.layers.StatLayer(ctx, lid); !errors.Is(err, layer.ErrNotFound) {
+			t.Fatalf("StatLayer(%s=%q) after startup recovery = %v, want layer.ErrNotFound", name, lid, err)
+		}
+	}
+
+	if n := countTableRows(t, env.pool, "oci.inflight_layers"); n != 0 {
+		t.Fatalf("oci.inflight_layers after recovery = %d, want 0", n)
+	}
+	if n := countTableRows(t, env.pool, "oci.chain_layers"); n != 2 {
+		t.Fatalf("oci.chain_layers after recovery = %d, want 2", n)
+	}
+	if rc := chainRefCount(t, env.pool, liveImg.ChainIDs[0]); rc != 1 {
+		t.Fatalf("live base ref_count after recovery = %d, want 1", rc)
+	}
+	if rc := chainRefCount(t, env.pool, liveImg.ChainIDs[1]); rc != 1 {
+		t.Fatalf("live top ref_count after recovery = %d, want 1", rc)
+	}
+
+	resolved, err := recoveredStore.Resolve(ctx, env.reg.ref("recover/live:v1"), plat)
+	if err != nil || resolved.Digest != liveImg.Digest {
+		t.Fatalf("Resolve live image after recovery = %+v, %v", resolved, err)
+	}
+	if got, _ := readLayerFile(t, env.layers, resolved.LayerID, "/base.txt"); string(got) != "live-base" {
+		t.Fatalf("live /base.txt after recovery = %q", got)
+	}
+	if got, _ := readLayerFile(t, env.layers, resolved.LayerID, "/live.txt"); string(got) != "live-app" {
+		t.Fatalf("live /live.txt after recovery = %q", got)
 	}
 }

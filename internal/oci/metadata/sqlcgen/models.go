@@ -16,6 +16,7 @@ type OciChainLayer struct {
 	UsageBytes    int64
 	UsageFiles    int64
 	CreatedAtNs   int64
+	RefCount      int64
 }
 
 type OciImage struct {

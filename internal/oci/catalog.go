@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/starsrc/bowl/internal/oci/metadata/sqlcgen"
 )
 
@@ -26,22 +25,32 @@ func (s *pgStore) Resolve(ctx context.Context, ref string, platform Platform) (I
 	if err != nil {
 		return Image{}, err
 	}
-	if parsed.IsDigest {
-		return s.getImageLocal(ctx, parsed.Digest)
-	}
-
 	normPlatform, err := NormalizePlatform(platform, s.defaultPlatform)
 	if err != nil {
 		return Image{}, err
 	}
 
+	img, ok, err := s.lookupTagImage(ctx, parsed.Canonical, normPlatform)
+	if err != nil {
+		return Image{}, err
+	}
+	if ok {
+		return img, nil
+	}
+	if parsed.IsDigest {
+		return s.getImageLocal(ctx, parsed.Digest)
+	}
+	return Image{}, ErrNotFound
+}
+
+func (s *pgStore) lookupTagImage(ctx context.Context, canonicalRef string, platform Platform) (Image, bool, error) {
 	var img Image
-	err = s.withReadTx(ctx, func(q *sqlcgen.Queries) error {
+	err := s.withReadTx(ctx, func(q *sqlcgen.Queries) error {
 		tagRow, err := q.GetTag(ctx, sqlcgen.GetTagParams{
-			Ref:     parsed.Canonical,
-			Os:      normPlatform.OS,
-			Arch:    normPlatform.Architecture,
-			Variant: normPlatform.Variant,
+			Ref:     canonicalRef,
+			Os:      platform.OS,
+			Arch:    platform.Architecture,
+			Variant: platform.Variant,
 		})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -59,10 +68,13 @@ func (s *pgStore) Resolve(ctx context.Context, ref string, platform Platform) (I
 		img, err = imageRowToImage(imgRow)
 		return err
 	})
-	if err != nil {
-		return Image{}, err
+	if err == nil {
+		return img, true, nil
 	}
-	return img, nil
+	if errors.Is(err, ErrNotFound) {
+		return Image{}, false, nil
+	}
+	return Image{}, false, err
 }
 
 func (s *pgStore) GetImage(ctx context.Context, digest string) (Image, error) {
@@ -133,11 +145,8 @@ func (s *pgStore) Tag(ctx context.Context, digest string, ref string, platform P
 		return Tag{}, err
 	}
 
-	unpin := s.pinImage(digest)
-	defer unpin()
-
 	var row sqlcgen.OciTag
-	s.gcOpMu.RLock()
+	s.refMu.Lock()
 	err = s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
 		if _, err := q.GetImage(ctx, digest); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -156,7 +165,7 @@ func (s *pgStore) Tag(ctx context.Context, digest string, ref string, platform P
 		})
 		return err
 	})
-	s.gcOpMu.RUnlock()
+	s.refMu.Unlock()
 	if err != nil {
 		return Tag{}, err
 	}
@@ -173,9 +182,6 @@ func (s *pgStore) GetTag(ctx context.Context, ref string, platform Platform) (Ta
 	parsed, err := ParseReference(ref, s.insecure)
 	if err != nil {
 		return Tag{}, err
-	}
-	if parsed.IsDigest {
-		return Tag{}, fmt.Errorf("%w: tag reference must not be a digest reference", ErrInvalidReference)
 	}
 	normPlatform, err := NormalizePlatform(platform, s.defaultPlatform)
 	if err != nil {
@@ -212,84 +218,4 @@ func (s *pgStore) ListTags(ctx context.Context) ([]Tag, error) {
 		out = append(out, tagRowToTag(row))
 	}
 	return out, nil
-}
-
-func (s *pgStore) Untag(ctx context.Context, ref string, platform Platform) error {
-	if ctx == nil {
-		return ErrNilContext
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	parsed, err := ParseReference(ref, s.insecure)
-	if err != nil {
-		return err
-	}
-	if parsed.IsDigest {
-		return fmt.Errorf("%w: tag reference must not be a digest reference", ErrInvalidReference)
-	}
-	normPlatform, err := NormalizePlatform(platform, s.defaultPlatform)
-	if err != nil {
-		return err
-	}
-	n, err := s.queries.DeleteTag(ctx, sqlcgen.DeleteTagParams{
-		Ref:     parsed.Canonical,
-		Os:      normPlatform.OS,
-		Arch:    normPlatform.Architecture,
-		Variant: normPlatform.Variant,
-	})
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-func (s *pgStore) DeleteImage(ctx context.Context, digest string, opts DeleteImageOptions) error {
-	if ctx == nil {
-		return ErrNilContext
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := ValidateDigest(digest); err != nil {
-		return err
-	}
-
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
-		if _, err := q.GetImage(ctx, digest); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-		if !opts.Force {
-			count, err := q.CountTagsByImage(ctx, digest)
-			if err != nil {
-				return err
-			}
-			if count > 0 {
-				return ErrImageInUse
-			}
-		} else {
-			if _, err := q.DeleteTagsByImage(ctx, digest); err != nil {
-				return err
-			}
-		}
-		n, err := q.DeleteImage(ctx, digest)
-		if err != nil {
-			var pgErr *pgconn.PgError
-			if !opts.Force && errors.As(err, &pgErr) && pgErr.Code == "23503" {
-				return ErrImageInUse
-			}
-			return err
-		}
-		if n == 0 {
-			return ErrNotFound
-		}
-		return nil
-	})
-	return err
 }

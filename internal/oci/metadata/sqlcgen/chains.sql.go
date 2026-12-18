@@ -11,6 +11,50 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const decChainLayerRef = `-- name: DecChainLayerRef :one
+UPDATE oci.chain_layers
+SET ref_count = ref_count - 1
+WHERE chain_id = $1
+RETURNING chain_id, parent_chain_id, layer_id, ref_count
+`
+
+type DecChainLayerRefRow struct {
+	ChainID       string
+	ParentChainID pgtype.Text
+	LayerID       string
+	RefCount      int64
+}
+
+func (q *Queries) DecChainLayerRef(ctx context.Context, chainID string) (DecChainLayerRefRow, error) {
+	row := q.db.QueryRow(ctx, decChainLayerRef, chainID)
+	var i DecChainLayerRefRow
+	err := row.Scan(
+		&i.ChainID,
+		&i.ParentChainID,
+		&i.LayerID,
+		&i.RefCount,
+	)
+	return i, err
+}
+
+const deleteChainLayerIfZeroRef = `-- name: DeleteChainLayerIfZeroRef :one
+DELETE FROM oci.chain_layers
+WHERE chain_id = $1 AND ref_count = 0
+RETURNING parent_chain_id, layer_id
+`
+
+type DeleteChainLayerIfZeroRefRow struct {
+	ParentChainID pgtype.Text
+	LayerID       string
+}
+
+func (q *Queries) DeleteChainLayerIfZeroRef(ctx context.Context, chainID string) (DeleteChainLayerIfZeroRefRow, error) {
+	row := q.db.QueryRow(ctx, deleteChainLayerIfZeroRef, chainID)
+	var i DeleteChainLayerIfZeroRefRow
+	err := row.Scan(&i.ParentChainID, &i.LayerID)
+	return i, err
+}
+
 const deleteInflightLayer = `-- name: DeleteInflightLayer :exec
 DELETE FROM oci.inflight_layers
 WHERE layer_id = $1
@@ -21,88 +65,10 @@ func (q *Queries) DeleteInflightLayer(ctx context.Context, layerID string) error
 	return err
 }
 
-const deleteOrphanChainLayers = `-- name: DeleteOrphanChainLayers :many
-WITH RECURSIVE roots AS (
-    SELECT top_chain_id AS chain_id
-    FROM oci.images
-    UNION
-    SELECT unnest($1::text[]) AS chain_id
-),
-walk AS (
-    SELECT cl.chain_id, cl.parent_chain_id
-    FROM oci.chain_layers cl
-    JOIN roots r ON r.chain_id = cl.chain_id
-    UNION
-    SELECT p.chain_id, p.parent_chain_id
-    FROM oci.chain_layers p
-    JOIN walk w ON p.chain_id = w.parent_chain_id
-)
-DELETE FROM oci.chain_layers cl
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM walk w
-    WHERE w.chain_id = cl.chain_id
-)
-RETURNING cl.layer_id
-`
-
-func (q *Queries) DeleteOrphanChainLayers(ctx context.Context, pinnedChainIds []string) ([]string, error) {
-	rows, err := q.db.Query(ctx, deleteOrphanChainLayers, pinnedChainIds)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var layer_id string
-		if err := rows.Scan(&layer_id); err != nil {
-			return nil, err
-		}
-		items = append(items, layer_id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const deleteStaleInflightLayers = `-- name: DeleteStaleInflightLayers :many
-DELETE FROM oci.inflight_layers
-WHERE NOT (layer_id = ANY(COALESCE($1::text[], '{}'::text[])))
-  AND (owner_id = $2 OR created_at_ns <= $3)
-RETURNING layer_id
-`
-
-type DeleteStaleInflightLayersParams struct {
-	ActiveLayerIds []string
-	OwnerID        string
-	CutoffNs       int64
-}
-
-func (q *Queries) DeleteStaleInflightLayers(ctx context.Context, arg DeleteStaleInflightLayersParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, deleteStaleInflightLayers, arg.ActiveLayerIds, arg.OwnerID, arg.CutoffNs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var layer_id string
-		if err := rows.Scan(&layer_id); err != nil {
-			return nil, err
-		}
-		items = append(items, layer_id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const getChainLayer = `-- name: GetChainLayer :one
 SELECT
     chain_id, parent_chain_id, diff_id, layer_id,
-    usage_bytes, usage_files, created_at_ns
+    usage_bytes, usage_files, created_at_ns, ref_count
 FROM oci.chain_layers
 WHERE chain_id = $1
 `
@@ -118,8 +84,20 @@ func (q *Queries) GetChainLayer(ctx context.Context, chainID string) (OciChainLa
 		&i.UsageBytes,
 		&i.UsageFiles,
 		&i.CreatedAtNs,
+		&i.RefCount,
 	)
 	return i, err
+}
+
+const incChainLayerRef = `-- name: IncChainLayerRef :exec
+UPDATE oci.chain_layers
+SET ref_count = ref_count + 1
+WHERE chain_id = $1
+`
+
+func (q *Queries) IncChainLayerRef(ctx context.Context, chainID string) error {
+	_, err := q.db.Exec(ctx, incChainLayerRef, chainID)
+	return err
 }
 
 const insertChainLayer = `-- name: InsertChainLayer :one
@@ -133,7 +111,7 @@ INSERT INTO oci.chain_layers (
 ON CONFLICT (chain_id) DO NOTHING
 RETURNING
     chain_id, parent_chain_id, diff_id, layer_id,
-    usage_bytes, usage_files, created_at_ns
+    usage_bytes, usage_files, created_at_ns, ref_count
 `
 
 type InsertChainLayerParams struct {
@@ -165,26 +143,79 @@ func (q *Queries) InsertChainLayer(ctx context.Context, arg InsertChainLayerPara
 		&i.UsageBytes,
 		&i.UsageFiles,
 		&i.CreatedAtNs,
+		&i.RefCount,
 	)
 	return i, err
 }
 
 const insertInflightLayer = `-- name: InsertInflightLayer :exec
 INSERT INTO oci.inflight_layers (
-    layer_id, owner_id, created_at_ns
+    layer_id, created_at_ns
 ) VALUES (
-    $1, $2, $3
+    $1, $2
 )
 ON CONFLICT (layer_id) DO NOTHING
 `
 
 type InsertInflightLayerParams struct {
 	LayerID     string
-	OwnerID     string
 	CreatedAtNs int64
 }
 
 func (q *Queries) InsertInflightLayer(ctx context.Context, arg InsertInflightLayerParams) error {
-	_, err := q.db.Exec(ctx, insertInflightLayer, arg.LayerID, arg.OwnerID, arg.CreatedAtNs)
+	_, err := q.db.Exec(ctx, insertInflightLayer, arg.LayerID, arg.CreatedAtNs)
 	return err
+}
+
+const listAllInflightLayers = `-- name: ListAllInflightLayers :many
+SELECT layer_id
+FROM oci.inflight_layers
+ORDER BY created_at_ns ASC, layer_id ASC
+`
+
+func (q *Queries) ListAllInflightLayers(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listAllInflightLayers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var layer_id string
+		if err := rows.Scan(&layer_id); err != nil {
+			return nil, err
+		}
+		items = append(items, layer_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listZeroRefChainLayers = `-- name: ListZeroRefChainLayers :many
+SELECT chain_id
+FROM oci.chain_layers
+WHERE ref_count = 0
+ORDER BY created_at_ns DESC, chain_id ASC
+`
+
+func (q *Queries) ListZeroRefChainLayers(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listZeroRefChainLayers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var chain_id string
+		if err := rows.Scan(&chain_id); err != nil {
+			return nil, err
+		}
+		items = append(items, chain_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

@@ -3,6 +3,7 @@ package metadata_test
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -59,12 +60,114 @@ func TestMigrateIdempotentAndConcurrent(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM oci.schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("schema_migrations count = %d, want 1", count)
+	if count != 2 {
+		t.Fatalf("schema_migrations count = %d, want 2", count)
 	}
 }
 
-func TestQueriesCatalogAndGC(t *testing.T) {
+func TestMigration0002Backfill(t *testing.T) {
+	pool := pgtest.OpenPool(t)
+	ctx := context.Background()
+
+	raw0001, err := os.ReadFile("sql/migrations/0001_create_oci.sql")
+	if err != nil {
+		t.Fatalf("read 0001 migration: %v", err)
+	}
+
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS oci`); err != nil {
+		t.Fatalf("create schema: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS oci.schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(raw0001)); err != nil {
+		t.Fatalf("apply 0001: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO oci.schema_migrations (version) VALUES ('0001_create_oci.sql')`); err != nil {
+		t.Fatalf("record 0001: %v", err)
+	}
+
+	seedStatements := []string{
+		`INSERT INTO oci.chain_layers (chain_id, parent_chain_id, diff_id, layer_id, usage_bytes, usage_files, created_at_ns) VALUES
+			('sha256:c0', NULL, 'sha256:d0', 'layer-c0', 100, 1, 10),
+			('sha256:c1', 'sha256:c0', 'sha256:d1', 'layer-c1', 200, 2, 20),
+			('sha256:c2', 'sha256:c1', 'sha256:d2', 'layer-c2', 300, 3, 30),
+			('sha256:c1b', 'sha256:c0', 'sha256:d1b', 'layer-c1b', 150, 2, 25),
+			('sha256:o0', NULL, 'sha256:do0', 'layer-o0', 50, 1, 40),
+			('sha256:o1', 'sha256:o0', 'sha256:do1', 'layer-o1', 60, 1, 50)`,
+		`INSERT INTO oci.images (digest, config_digest, media_type, os, arch, variant, top_chain_id, diff_ids, chain_ids, config_json, manifest_size, created_at_ns, pulled_at_ns) VALUES
+			('sha256:img-a', 'sha256:cfg-a', 'application/vnd.oci.image.manifest.v1+json', 'linux', 'amd64', '', 'sha256:c2', ARRAY['sha256:d0','sha256:d1','sha256:d2'], ARRAY['sha256:c0','sha256:c1','sha256:c2'], '{}'::jsonb, 128, 100, 100),
+			('sha256:img-b', 'sha256:cfg-b', 'application/vnd.oci.image.manifest.v1+json', 'linux', 'amd64', '', 'sha256:c1b', ARRAY['sha256:d0','sha256:d1b'], ARRAY['sha256:c0','sha256:c1b'], '{}'::jsonb, 128, 100, 100),
+			('sha256:img-c', 'sha256:cfg-c', 'application/vnd.oci.image.manifest.v1+json', 'linux', 'amd64', '', 'sha256:c2', ARRAY['sha256:d0','sha256:d1','sha256:d2'], ARRAY['sha256:c0','sha256:c1','sha256:c2'], '{}'::jsonb, 128, 100, 100)`,
+		`INSERT INTO oci.inflight_layers (layer_id, owner_id, created_at_ns) VALUES
+			('inf-legacy-1', 'old-owner', 100),
+			('inf-legacy-2', 'old-owner', 200)`,
+	}
+	for _, stmt := range seedStatements {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("seed pre-0002 data: %v", err)
+		}
+	}
+
+	if err := metadata.Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 0002 failed: %v", err)
+	}
+
+	var migCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM oci.schema_migrations`).Scan(&migCount); err != nil {
+		t.Fatalf("count schema_migrations: %v", err)
+	}
+	if migCount != 2 {
+		t.Fatalf("schema_migrations count = %d, want 2", migCount)
+	}
+
+	q := sqlcgen.New(pool)
+	wantRefs := map[string]int64{
+		"sha256:c0":  2,
+		"sha256:c1":  1,
+		"sha256:c2":  2,
+		"sha256:c1b": 1,
+		"sha256:o0":  1,
+		"sha256:o1":  0,
+	}
+	for chainID, want := range wantRefs {
+		cl, err := q.GetChainLayer(ctx, chainID)
+		if err != nil {
+			t.Fatalf("GetChainLayer %s: %v", chainID, err)
+		}
+		if cl.RefCount != want {
+			t.Fatalf("chain %s ref_count = %d, want %d", chainID, cl.RefCount, want)
+		}
+	}
+
+	zeroRefs, err := q.ListZeroRefChainLayers(ctx)
+	if err != nil || !slices.Equal(zeroRefs, []string{"sha256:o1"}) {
+		t.Fatalf("ListZeroRefChainLayers = (%v, %v), want [sha256:o1]", zeroRefs, err)
+	}
+
+	inflight, err := q.ListAllInflightLayers(ctx)
+	if err != nil || !slices.Equal(inflight, []string{"inf-legacy-1", "inf-legacy-2"}) {
+		t.Fatalf("ListAllInflightLayers = (%v, %v), want [inf-legacy-1 inf-legacy-2]", inflight, err)
+	}
+
+	var ownerColCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'oci' AND table_name = 'inflight_layers' AND column_name = 'owner_id'`).Scan(&ownerColCount); err != nil {
+		t.Fatalf("check owner_id dropped: %v", err)
+	}
+	if ownerColCount != 0 {
+		t.Fatalf("owner_id column still exists on oci.inflight_layers")
+	}
+
+	var idxCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'oci' AND tablename = 'chain_layers' AND indexname = 'idx_oci_chain_layers_zero_ref'`).Scan(&idxCount); err != nil {
+		t.Fatalf("check zero_ref index: %v", err)
+	}
+	if idxCount != 1 {
+		t.Fatalf("idx_oci_chain_layers_zero_ref count = %d, want 1", idxCount)
+	}
+}
+
+func TestQueriesCatalogAndRefCount(t *testing.T) {
 	pool := pgtest.OpenPool(t)
 	ctx := context.Background()
 	if err := metadata.Migrate(ctx, pool); err != nil {
@@ -90,6 +193,14 @@ func TestQueriesCatalogAndGC(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("InsertChainLayer %s: %v", chainID, err)
+		}
+		if row.RefCount != 0 {
+			t.Fatalf("new chain %s ref_count = %d, want 0", chainID, row.RefCount)
+		}
+		if parentID != "" {
+			if err := q.IncChainLayerRef(ctx, parentID); err != nil {
+				t.Fatalf("IncChainLayerRef %s: %v", parentID, err)
+			}
 		}
 		return row
 	}
@@ -120,25 +231,49 @@ func TestQueriesCatalogAndGC(t *testing.T) {
 		t.Fatalf("expected CHECK violation for negative usage_bytes")
 	}
 
+	if _, err := q.DecChainLayerRef(ctx, "sha256:c0"); err == nil {
+		t.Fatalf("expected CHECK violation when decrementing ref_count below 0")
+	}
+
 	insertChain("sha256:c1", "sha256:c0", "sha256:d1", "layer-c1", 250, 5, 20)
 	insertChain("sha256:c2", "sha256:c1", "sha256:d2", "layer-c2", 400, 9, 30)
 	insertChain("sha256:c1b", "sha256:c0", "sha256:d1b", "layer-c1b", 220, 4, 25)
 
-	insertChain("sha256:o0", "", "sha256:do0", "layer-o0", 50, 1, 40)
-	insertChain("sha256:o1", "sha256:o0", "sha256:do1", "layer-o1", 60, 2, 41)
-	insertChain("sha256:o2", "sha256:o1", "sha256:do2", "layer-o2", 70, 3, 42)
+	insertChain("sha256:z-early", "", "sha256:dz0", "layer-z0", 50, 1, 40)
+	insertChain("sha256:z-late-b", "", "sha256:dz1", "layer-z1", 60, 2, 50)
+	insertChain("sha256:z-late-a", "", "sha256:dz2", "layer-z2", 70, 3, 50)
 
-	insertChain("sha256:p0", "", "sha256:dp0", "layer-p0", 80, 1, 50)
-	insertChain("sha256:p1", "sha256:p0", "sha256:dp1", "layer-p1", 90, 2, 51)
-
+	gotC0, err := q.GetChainLayer(ctx, "sha256:c0")
+	if err != nil || gotC0.RefCount != 2 {
+		t.Fatalf("GetChainLayer c0 = (%+v, %v), want ref_count=2", gotC0, err)
+	}
 	gotC2, err := q.GetChainLayer(ctx, "sha256:c2")
-	if err != nil || !gotC2.ParentChainID.Valid || gotC2.ParentChainID.String != "sha256:c1" || gotC2.UsageBytes != 400 || gotC2.UsageFiles != 9 {
+	if err != nil || !gotC2.ParentChainID.Valid || gotC2.ParentChainID.String != "sha256:c1" || gotC2.UsageBytes != 400 || gotC2.UsageFiles != 9 || gotC2.RefCount != 0 {
 		t.Fatalf("GetChainLayer c2 = (%+v, %v)", gotC2, err)
 	}
 
-	upsertImage := func(digest, topChain string, diffIDs, chainIDs []string, arch string, pulledAt int64) sqlcgen.OciImage {
+	zeroRefs, err := q.ListZeroRefChainLayers(ctx)
+	wantZeroRefs := []string{"sha256:z-late-a", "sha256:z-late-b", "sha256:z-early", "sha256:c2", "sha256:c1b"}
+	if err != nil || !slices.Equal(zeroRefs, wantZeroRefs) {
+		t.Fatalf("ListZeroRefChainLayers = (%v, %v), want %v", zeroRefs, err, wantZeroRefs)
+	}
+
+	if _, err := q.DeleteChainLayerIfZeroRef(ctx, "sha256:c0"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("DeleteChainLayerIfZeroRef non-zero err = %v, want pgx.ErrNoRows", err)
+	}
+	for _, zID := range []string{"sha256:z-early", "sha256:z-late-a", "sha256:z-late-b"} {
+		delRow, err := q.DeleteChainLayerIfZeroRef(ctx, zID)
+		if err != nil || delRow.ParentChainID.Valid || delRow.LayerID == "" {
+			t.Fatalf("DeleteChainLayerIfZeroRef %s = (%+v, %v)", zID, delRow, err)
+		}
+	}
+	if _, err := q.DeleteChainLayerIfZeroRef(ctx, "sha256:z-early"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("DeleteChainLayerIfZeroRef missing err = %v, want pgx.ErrNoRows", err)
+	}
+
+	insertImage := func(digest, topChain string, diffIDs, chainIDs []string, arch string, pulledAt int64) sqlcgen.OciImage {
 		t.Helper()
-		img, err := q.UpsertImage(ctx, sqlcgen.UpsertImageParams{
+		img, err := q.InsertImage(ctx, sqlcgen.InsertImageParams{
 			Digest:       digest,
 			ConfigDigest: "sha256:cfg-" + digest,
 			MediaType:    "application/vnd.oci.image.manifest.v1+json",
@@ -154,18 +289,48 @@ func TestQueriesCatalogAndGC(t *testing.T) {
 			PulledAtNs:   pulledAt,
 		})
 		if err != nil {
-			t.Fatalf("UpsertImage %s: %v", digest, err)
+			t.Fatalf("InsertImage %s: %v", digest, err)
+		}
+		if err := q.IncChainLayerRef(ctx, topChain); err != nil {
+			t.Fatalf("IncChainLayerRef %s: %v", topChain, err)
 		}
 		return img
 	}
 
-	upsertImage("sha256:img-a", "sha256:c2", []string{"sha256:d0", "sha256:d1", "sha256:d2"}, []string{"sha256:c0", "sha256:c1", "sha256:c2"}, "amd64", 100)
-	upsertImage("sha256:img-b", "sha256:c1b", []string{"sha256:d0", "sha256:d1b"}, []string{"sha256:c0", "sha256:c1b"}, "arm64", 200)
-	upsertImage("sha256:img-c", "sha256:c2", []string{"sha256:d0", "sha256:d1", "sha256:d2"}, []string{"sha256:c0", "sha256:c1", "sha256:c2"}, "amd64", 200)
+	insertImage("sha256:img-a", "sha256:c2", []string{"sha256:d0", "sha256:d1", "sha256:d2"}, []string{"sha256:c0", "sha256:c1", "sha256:c2"}, "amd64", 100)
+	insertImage("sha256:img-b", "sha256:c1b", []string{"sha256:d0", "sha256:d1b"}, []string{"sha256:c0", "sha256:c1b"}, "arm64", 200)
+	insertImage("sha256:img-c", "sha256:c2", []string{"sha256:d0", "sha256:d1", "sha256:d2"}, []string{"sha256:c0", "sha256:c1", "sha256:c2"}, "amd64", 200)
 
-	updatedImgA := upsertImage("sha256:img-a", "sha256:c2", []string{"sha256:d0", "sha256:d1", "sha256:d2"}, []string{"sha256:c0", "sha256:c1", "sha256:c2"}, "amd64", 300)
-	if updatedImgA.PulledAtNs != 300 {
-		t.Fatalf("UpsertImage updated PulledAtNs = %d, want 300", updatedImgA.PulledAtNs)
+	if _, err := q.InsertImage(ctx, sqlcgen.InsertImageParams{
+		Digest:       "sha256:img-a",
+		ConfigDigest: "sha256:cfg-dup",
+		MediaType:    "application/vnd.oci.image.manifest.v1+json",
+		Os:           "linux",
+		Arch:         "amd64",
+		Variant:      "",
+		TopChainID:   "sha256:c2",
+		DiffIds:      []string{"sha256:d0"},
+		ChainIds:     []string{"sha256:c0"},
+		ConfigJson:   []byte(`{}`),
+		ManifestSize: 512,
+		CreatedAtNs:  100,
+		PulledAtNs:   999,
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("duplicate InsertImage err = %v, want pgx.ErrNoRows", err)
+	}
+
+	touchedImgA, err := q.TouchImagePulledAt(ctx, sqlcgen.TouchImagePulledAtParams{
+		Digest:     "sha256:img-a",
+		PulledAtNs: 300,
+	})
+	if err != nil || touchedImgA.PulledAtNs != 300 {
+		t.Fatalf("TouchImagePulledAt = (%+v, %v), want PulledAtNs=300", touchedImgA, err)
+	}
+	if _, err := q.TouchImagePulledAt(ctx, sqlcgen.TouchImagePulledAtParams{
+		Digest:     "sha256:missing",
+		PulledAtNs: 300,
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("TouchImagePulledAt missing err = %v, want pgx.ErrNoRows", err)
 	}
 
 	gotImgA, err := q.GetImage(ctx, "sha256:img-a")
@@ -251,6 +416,11 @@ func TestQueriesCatalogAndGC(t *testing.T) {
 		t.Fatalf("CountTagsByImage img-a = (%d, %v), want 2", cntA, err)
 	}
 
+	dangling, err := q.ListDanglingImages(ctx)
+	if err != nil || !slices.Equal(dangling, []string{"sha256:img-c"}) {
+		t.Fatalf("ListDanglingImages = (%v, %v), want [sha256:img-c]", dangling, err)
+	}
+
 	if _, err := q.DeleteImage(ctx, "sha256:img-a"); err == nil {
 		t.Fatalf("DeleteImage on tagged image should fail FK constraint")
 	}
@@ -274,111 +444,82 @@ func TestQueriesCatalogAndGC(t *testing.T) {
 		t.Fatalf("DeleteTag missing = (%d, %v), want (0, nil)", deletedMissing, err)
 	}
 
-	deletedImgs, err := q.DeleteUnreferencedImages(ctx, []string{"sha256:img-b"})
-	if err != nil || !slices.Equal(deletedImgs, []string{"sha256:img-c"}) {
-		t.Fatalf("DeleteUnreferencedImages with pin = (%v, %v), want [sha256:img-c]", deletedImgs, err)
+	dangling, err = q.ListDanglingImages(ctx)
+	if err != nil || !slices.Equal(dangling, []string{"sha256:img-b", "sha256:img-c"}) {
+		t.Fatalf("ListDanglingImages after untag = (%v, %v), want [sha256:img-b sha256:img-c]", dangling, err)
 	}
 
-	deletedImgs, err = q.DeleteUnreferencedImages(ctx, nil)
-	if err != nil || !slices.Equal(deletedImgs, []string{"sha256:img-b"}) {
-		t.Fatalf("DeleteUnreferencedImages nil pins = (%v, %v), want [sha256:img-b]", deletedImgs, err)
-	}
-
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatalf("Begin tx: %v", err)
-	}
-	reclaimedLayers, err := q.WithTx(tx).DeleteOrphanChainLayers(ctx, []string{"sha256:p1"})
-	if err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("DeleteOrphanChainLayers with pin: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("Commit DeleteOrphanChainLayers tx: %v", err)
-	}
-	slices.Sort(reclaimedLayers)
-	wantReclaimed := []string{"layer-c1b", "layer-o0", "layer-o1", "layer-o2"}
-	if !slices.Equal(reclaimedLayers, wantReclaimed) {
-		t.Fatalf("DeleteOrphanChainLayers = %v, want %v", reclaimedLayers, wantReclaimed)
-	}
-
-	for _, kept := range []string{"sha256:c0", "sha256:c1", "sha256:c2", "sha256:p0", "sha256:p1"} {
-		if _, err := q.GetChainLayer(ctx, kept); err != nil {
-			t.Fatalf("expected kept chain layer %s, got err: %v", kept, err)
+	cascadeDelete := func(digest string) []string {
+		t.Helper()
+		topChainID, err := q.DeleteImage(ctx, digest)
+		if err != nil {
+			t.Fatalf("DeleteImage %s: %v", digest, err)
 		}
+		var deletedLayers []string
+		cur := topChainID
+		for cur != "" {
+			dec, err := q.DecChainLayerRef(ctx, cur)
+			if err != nil {
+				t.Fatalf("DecChainLayerRef %s: %v", cur, err)
+			}
+			if dec.RefCount > 0 {
+				break
+			}
+			del, err := q.DeleteChainLayerIfZeroRef(ctx, cur)
+			if err != nil {
+				t.Fatalf("DeleteChainLayerIfZeroRef %s: %v", cur, err)
+			}
+			deletedLayers = append(deletedLayers, del.LayerID)
+			if del.ParentChainID.Valid {
+				cur = del.ParentChainID.String
+			} else {
+				cur = ""
+			}
+		}
+		return deletedLayers
 	}
 
-	reclaimedPinned, err := q.DeleteOrphanChainLayers(ctx, nil)
-	if err != nil {
-		t.Fatalf("DeleteOrphanChainLayers nil pins: %v", err)
+	if got := cascadeDelete("sha256:img-c"); len(got) != 0 {
+		t.Fatalf("cascadeDelete img-c deleted %v, want none (c2 still held by img-a)", got)
 	}
-	slices.Sort(reclaimedPinned)
-	if !slices.Equal(reclaimedPinned, []string{"layer-p0", "layer-p1"}) {
-		t.Fatalf("DeleteOrphanChainLayers nil pins = %v, want [layer-p0 layer-p1]", reclaimedPinned)
+	if got := cascadeDelete("sha256:img-b"); !slices.Equal(got, []string{"layer-c1b"}) {
+		t.Fatalf("cascadeDelete img-b deleted %v, want [layer-c1b]", got)
+	}
+
+	if _, err := q.DeleteImage(ctx, "sha256:img-b"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("DeleteImage missing err = %v, want pgx.ErrNoRows", err)
 	}
 
 	deletedByImg, err := q.DeleteTagsByImage(ctx, "sha256:img-a")
 	if err != nil || deletedByImg != 2 {
 		t.Fatalf("DeleteTagsByImage img-a = (%d, %v), want (2, nil)", deletedByImg, err)
 	}
-	deletedImgRows, err := q.DeleteImage(ctx, "sha256:img-a")
-	if err != nil || deletedImgRows != 1 {
-		t.Fatalf("DeleteImage img-a = (%d, %v), want (1, nil)", deletedImgRows, err)
-	}
-	reclaimedAll, err := q.DeleteOrphanChainLayers(ctx, []string{})
-	if err != nil {
-		t.Fatalf("DeleteOrphanChainLayers all: %v", err)
-	}
-	slices.Sort(reclaimedAll)
-	if !slices.Equal(reclaimedAll, []string{"layer-c0", "layer-c1", "layer-c2"}) {
-		t.Fatalf("DeleteOrphanChainLayers all = %v, want [layer-c0 layer-c1 layer-c2]", reclaimedAll)
+	if got := cascadeDelete("sha256:img-a"); !slices.Equal(got, []string{"layer-c2", "layer-c1", "layer-c0"}) {
+		t.Fatalf("cascadeDelete img-a deleted %v, want [layer-c2 layer-c1 layer-c0]", got)
 	}
 
-	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-active-own", OwnerID: "owner-1", CreatedAtNs: 50}); err != nil {
-		t.Fatalf("InsertInflightLayer inf-active-own: %v", err)
+	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-b", CreatedAtNs: 200}); err != nil {
+		t.Fatalf("InsertInflightLayer inf-b: %v", err)
 	}
-	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-active-own", OwnerID: "owner-1", CreatedAtNs: 99}); err != nil {
+	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-b", CreatedAtNs: 999}); err != nil {
 		t.Fatalf("InsertInflightLayer duplicate should be no-op: %v", err)
 	}
-	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-stale-own", OwnerID: "owner-1", CreatedAtNs: 9999}); err != nil {
-		t.Fatalf("InsertInflightLayer inf-stale-own: %v", err)
+	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-a2", CreatedAtNs: 100}); err != nil {
+		t.Fatalf("InsertInflightLayer inf-a2: %v", err)
 	}
-	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-stale-old", OwnerID: "owner-2", CreatedAtNs: 100}); err != nil {
-		t.Fatalf("InsertInflightLayer inf-stale-old: %v", err)
+	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-a1", CreatedAtNs: 100}); err != nil {
+		t.Fatalf("InsertInflightLayer inf-a1: %v", err)
 	}
-	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-fresh-other", OwnerID: "owner-2", CreatedAtNs: 200}); err != nil {
-		t.Fatalf("InsertInflightLayer inf-fresh-other: %v", err)
+	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-del", CreatedAtNs: 50}); err != nil {
+		t.Fatalf("InsertInflightLayer inf-del: %v", err)
 	}
-	if err := q.InsertInflightLayer(ctx, sqlcgen.InsertInflightLayerParams{LayerID: "inf-explicit", OwnerID: "owner-2", CreatedAtNs: 50}); err != nil {
-		t.Fatalf("InsertInflightLayer inf-explicit: %v", err)
-	}
-	if err := q.DeleteInflightLayer(ctx, "inf-explicit"); err != nil {
+	if err := q.DeleteInflightLayer(ctx, "inf-del"); err != nil {
 		t.Fatalf("DeleteInflightLayer: %v", err)
 	}
 
-	stale, err := q.DeleteStaleInflightLayers(ctx, sqlcgen.DeleteStaleInflightLayersParams{
-		ActiveLayerIds: []string{"inf-active-own"},
-		OwnerID:        "owner-1",
-		CutoffNs:       100,
-	})
-	if err != nil {
-		t.Fatalf("DeleteStaleInflightLayers: %v", err)
-	}
-	slices.Sort(stale)
-	if !slices.Equal(stale, []string{"inf-stale-old", "inf-stale-own"}) {
-		t.Fatalf("DeleteStaleInflightLayers = %v, want [inf-stale-old inf-stale-own]", stale)
-	}
-
-	staleRest, err := q.DeleteStaleInflightLayers(ctx, sqlcgen.DeleteStaleInflightLayersParams{
-		ActiveLayerIds: nil,
-		OwnerID:        "owner-1",
-		CutoffNs:       500,
-	})
-	if err != nil {
-		t.Fatalf("DeleteStaleInflightLayers nil active: %v", err)
-	}
-	slices.Sort(staleRest)
-	if !slices.Equal(staleRest, []string{"inf-active-own", "inf-fresh-other"}) {
-		t.Fatalf("DeleteStaleInflightLayers nil active = %v, want [inf-active-own inf-fresh-other]", staleRest)
+	inflight, err := q.ListAllInflightLayers(ctx)
+	wantInflight := []string{"inf-a1", "inf-a2", "inf-b"}
+	if err != nil || !slices.Equal(inflight, wantInflight) {
+		t.Fatalf("ListAllInflightLayers = (%v, %v), want %v", inflight, err, wantInflight)
 	}
 }

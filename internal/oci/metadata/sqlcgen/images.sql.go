@@ -22,48 +22,17 @@ func (q *Queries) CountTagsByImage(ctx context.Context, imageDigest string) (int
 	return count, err
 }
 
-const deleteImage = `-- name: DeleteImage :execrows
+const deleteImage = `-- name: DeleteImage :one
 DELETE FROM oci.images
 WHERE digest = $1
+RETURNING top_chain_id
 `
 
-func (q *Queries) DeleteImage(ctx context.Context, digest string) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteImage, digest)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const deleteUnreferencedImages = `-- name: DeleteUnreferencedImages :many
-DELETE FROM oci.images i
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM oci.tags t
-    WHERE t.image_digest = i.digest
-)
-  AND NOT (i.digest = ANY(COALESCE($1::text[], '{}'::text[])))
-RETURNING i.digest
-`
-
-func (q *Queries) DeleteUnreferencedImages(ctx context.Context, pinnedDigests []string) ([]string, error) {
-	rows, err := q.db.Query(ctx, deleteUnreferencedImages, pinnedDigests)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var digest string
-		if err := rows.Scan(&digest); err != nil {
-			return nil, err
-		}
-		items = append(items, digest)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+func (q *Queries) DeleteImage(ctx context.Context, digest string) (string, error) {
+	row := q.db.QueryRow(ctx, deleteImage, digest)
+	var top_chain_id string
+	err := row.Scan(&top_chain_id)
+	return top_chain_id, err
 }
 
 const getImage = `-- name: GetImage :one
@@ -118,6 +87,105 @@ func (q *Queries) GetImage(ctx context.Context, digest string) (GetImageRow, err
 		&i.UsageFiles,
 	)
 	return i, err
+}
+
+const insertImage = `-- name: InsertImage :one
+INSERT INTO oci.images (
+    digest, config_digest, media_type, os, arch, variant,
+    top_chain_id, diff_ids, chain_ids, config_json,
+    manifest_size, created_at_ns, pulled_at_ns
+) VALUES (
+    $1, $2, $3, $4, $5, $6,
+    $7, $8, $9, $10,
+    $11, $12, $13
+)
+ON CONFLICT (digest) DO NOTHING
+RETURNING
+    digest, config_digest, media_type, os, arch, variant,
+    top_chain_id, diff_ids, chain_ids, config_json,
+    manifest_size, created_at_ns, pulled_at_ns
+`
+
+type InsertImageParams struct {
+	Digest       string
+	ConfigDigest string
+	MediaType    string
+	Os           string
+	Arch         string
+	Variant      string
+	TopChainID   string
+	DiffIds      []string
+	ChainIds     []string
+	ConfigJson   []byte
+	ManifestSize int64
+	CreatedAtNs  int64
+	PulledAtNs   int64
+}
+
+func (q *Queries) InsertImage(ctx context.Context, arg InsertImageParams) (OciImage, error) {
+	row := q.db.QueryRow(ctx, insertImage,
+		arg.Digest,
+		arg.ConfigDigest,
+		arg.MediaType,
+		arg.Os,
+		arg.Arch,
+		arg.Variant,
+		arg.TopChainID,
+		arg.DiffIds,
+		arg.ChainIds,
+		arg.ConfigJson,
+		arg.ManifestSize,
+		arg.CreatedAtNs,
+		arg.PulledAtNs,
+	)
+	var i OciImage
+	err := row.Scan(
+		&i.Digest,
+		&i.ConfigDigest,
+		&i.MediaType,
+		&i.Os,
+		&i.Arch,
+		&i.Variant,
+		&i.TopChainID,
+		&i.DiffIds,
+		&i.ChainIds,
+		&i.ConfigJson,
+		&i.ManifestSize,
+		&i.CreatedAtNs,
+		&i.PulledAtNs,
+	)
+	return i, err
+}
+
+const listDanglingImages = `-- name: ListDanglingImages :many
+SELECT i.digest
+FROM oci.images i
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM oci.tags t
+    WHERE t.image_digest = i.digest
+)
+ORDER BY i.digest ASC
+`
+
+func (q *Queries) ListDanglingImages(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDanglingImages)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var digest string
+		if err := rows.Scan(&digest); err != nil {
+			return nil, err
+		}
+		items = append(items, digest)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listImages = `-- name: ListImages :many
@@ -187,56 +255,23 @@ func (q *Queries) ListImages(ctx context.Context) ([]ListImagesRow, error) {
 	return items, nil
 }
 
-const upsertImage = `-- name: UpsertImage :one
-INSERT INTO oci.images (
-    digest, config_digest, media_type, os, arch, variant,
-    top_chain_id, diff_ids, chain_ids, config_json,
-    manifest_size, created_at_ns, pulled_at_ns
-) VALUES (
-    $1, $2, $3, $4, $5, $6,
-    $7, $8, $9, $10,
-    $11, $12, $13
-)
-ON CONFLICT (digest) DO UPDATE
-SET pulled_at_ns = EXCLUDED.pulled_at_ns
+const touchImagePulledAt = `-- name: TouchImagePulledAt :one
+UPDATE oci.images
+SET pulled_at_ns = $2
+WHERE digest = $1
 RETURNING
     digest, config_digest, media_type, os, arch, variant,
     top_chain_id, diff_ids, chain_ids, config_json,
     manifest_size, created_at_ns, pulled_at_ns
 `
 
-type UpsertImageParams struct {
-	Digest       string
-	ConfigDigest string
-	MediaType    string
-	Os           string
-	Arch         string
-	Variant      string
-	TopChainID   string
-	DiffIds      []string
-	ChainIds     []string
-	ConfigJson   []byte
-	ManifestSize int64
-	CreatedAtNs  int64
-	PulledAtNs   int64
+type TouchImagePulledAtParams struct {
+	Digest     string
+	PulledAtNs int64
 }
 
-func (q *Queries) UpsertImage(ctx context.Context, arg UpsertImageParams) (OciImage, error) {
-	row := q.db.QueryRow(ctx, upsertImage,
-		arg.Digest,
-		arg.ConfigDigest,
-		arg.MediaType,
-		arg.Os,
-		arg.Arch,
-		arg.Variant,
-		arg.TopChainID,
-		arg.DiffIds,
-		arg.ChainIds,
-		arg.ConfigJson,
-		arg.ManifestSize,
-		arg.CreatedAtNs,
-		arg.PulledAtNs,
-	)
+func (q *Queries) TouchImagePulledAt(ctx context.Context, arg TouchImagePulledAtParams) (OciImage, error) {
+	row := q.db.QueryRow(ctx, touchImagePulledAt, arg.Digest, arg.PulledAtNs)
 	var i OciImage
 	err := row.Scan(
 		&i.Digest,
