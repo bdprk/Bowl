@@ -56,17 +56,16 @@ type Policy struct {
 	DenyDomains    []string
 	AllowCIDRs     []string
 	DenyCIDRs      []string
-	AllowedPorts   []int
-	DenyPrivateIPs bool
-	SecretIDs      []SecretID
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	AllowedPorts    []int
+	AllowPrivateIPs bool
+	SecretIDs       []SecretID
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 func DefaultPolicy() Policy {
 	return Policy{
-		DefaultAction:  ActionDeny,
-		DenyPrivateIPs: true,
+		DefaultAction: ActionDeny,
 	}
 }
 
@@ -106,20 +105,20 @@ type CreatePolicyOptions struct {
 	DenyDomains    []string
 	AllowCIDRs     []string
 	DenyCIDRs      []string
-	AllowedPorts   []int
-	DenyPrivateIPs bool
-	SecretIDs      []SecretID
+	AllowedPorts    []int
+	AllowPrivateIPs bool
+	SecretIDs       []SecretID
 }
 
 type UpdatePolicyOptions struct {
-	Name           string
-	DefaultAction  Action
-	AllowDomains   []string
-	DenyDomains    []string
-	AllowCIDRs     []string
-	DenyCIDRs      []string
-	AllowedPorts   []int
-	DenyPrivateIPs bool
+	Name            string
+	DefaultAction   Action
+	AllowDomains    []string
+	DenyDomains     []string
+	AllowCIDRs      []string
+	DenyCIDRs       []string
+	AllowedPorts    []int
+	AllowPrivateIPs bool
 }
 
 type CreateSecretOptions struct {

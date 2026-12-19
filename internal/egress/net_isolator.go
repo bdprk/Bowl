@@ -25,6 +25,7 @@ type NetworkAllocation struct {
 
 type NetIsolator interface {
 	Setup(ctx context.Context, sandboxID string) (NetworkAllocation, error)
+	Activate(ctx context.Context, sandboxID string, proxyPort uint16) error
 	Teardown(ctx context.Context, sandboxID string) error
 	Close() error
 }
@@ -96,7 +97,7 @@ func (a *SubnetAllocator) Allocate(sandboxID string) (int, NetworkAllocation, er
 	hostIP := uint32ToIPv4(netIP + 1)
 	guestIP := uint32ToIPv4(netIP + 2)
 	networkAddr := uint32ToIPv4(netIP)
-	mac := fmt.Sprintf("02:42:0a:c8:%02x:%02x", (slot>>8)&0xff, slot&0xff)
+	mac := fmt.Sprintf("02:42:0a:%02x:%02x:%02x", (slot>>16)&0xff, (slot>>8)&0xff, slot&0xff)
 
 	return slot, NetworkAllocation{
 		SandboxID:  sandboxID,
@@ -157,6 +158,24 @@ func (l *LoopbackIsolator) Setup(ctx context.Context, sandboxID string) (Network
 	}
 	l.active[sandboxID] = alloc
 	return alloc, nil
+}
+
+func (l *LoopbackIsolator) Activate(ctx context.Context, sandboxID string, proxyPort uint16) error {
+	if ctx == nil {
+		return ErrNilContext
+	}
+	if sandboxID == "" {
+		return fmt.Errorf("%w: sandbox id must not be empty", ErrInvalidInput)
+	}
+	if proxyPort == 0 {
+		return fmt.Errorf("%w: proxy port must not be zero", ErrInvalidInput)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, exists := l.active[sandboxID]; !exists {
+		return fmt.Errorf("%w: %s", ErrNotAttached, sandboxID)
+	}
+	return nil
 }
 
 func (l *LoopbackIsolator) Teardown(ctx context.Context, sandboxID string) error {

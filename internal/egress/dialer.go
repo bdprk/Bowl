@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -35,11 +36,29 @@ func NewSafeDialer(policy *CompiledPolicy, resolver HostResolver, timeout time.D
 		dialer: &net.Dialer{
 			Timeout:   timeout,
 			KeepAlive: 30 * time.Second,
+			Control: func(_, address string, _ syscall.RawConn) error {
+				if policy == nil {
+					return ErrPolicyDenied
+				}
+				ap, err := netip.ParseAddrPort(address)
+				if err != nil {
+					return fmt.Errorf("%w: invalid dial address %q", ErrPolicyDenied, address)
+				}
+				act, reason := policy.evaluateResolvedIP(ap.Addr(), true)
+				if act != ActionAllow {
+					return wrapPolicyReasonError(reason)
+				}
+				return nil
+			},
 		},
 	}
 }
 
 func (d *SafeDialer) DialHostPort(ctx context.Context, network, host string, port int) (net.Conn, netip.Addr, string, error) {
+	return d.DialProtocolHostPort(ctx, "", network, host, port)
+}
+
+func (d *SafeDialer) DialProtocolHostPort(ctx context.Context, protocol, network, host string, port int) (net.Conn, netip.Addr, string, error) {
 	if ctx == nil {
 		return nil, netip.Addr{}, "nil_context", ErrNilContext
 	}
@@ -47,7 +66,7 @@ func (d *SafeDialer) DialHostPort(ctx context.Context, network, host string, por
 		return nil, netip.Addr{}, "no_policy", ErrPolicyDenied
 	}
 
-	hostAllowed, needCIDRMatch, stage1Reason, denied := d.policy.checkStage1(host, port)
+	hostAllowed, stage1Reason, denied := d.policy.checkStage1(protocol, host, port)
 	if denied {
 		return nil, netip.Addr{}, stage1Reason, wrapPolicyReasonError(stage1Reason)
 	}
@@ -73,7 +92,7 @@ func (d *SafeDialer) DialHostPort(ctx context.Context, network, host string, por
 	allowedIPs := make([]netip.Addr, 0, len(candidates))
 	firstDenyReason := ""
 	for _, ip := range candidates {
-		act, rsn := d.policy.evaluateResolvedIP(ip, hostAllowed, needCIDRMatch)
+		act, rsn := d.policy.evaluateResolvedIP(ip, hostAllowed)
 		if act != ActionAllow {
 			if firstDenyReason == "" {
 				firstDenyReason = rsn
@@ -99,11 +118,7 @@ func (d *SafeDialer) DialHostPort(ctx context.Context, network, host string, por
 		target := net.JoinHostPort(ip.String(), portStr)
 		conn, err := d.dialer.DialContext(ctx, network, target)
 		if err == nil {
-			allowReason := stage1Reason
-			if allowReason == "" {
-				allowReason = "cidr_allowed"
-			}
-			return conn, ip, allowReason, nil
+			return conn, ip, stage1Reason, nil
 		}
 		lastErr = err
 	}

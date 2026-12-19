@@ -10,8 +10,18 @@ var extraBlockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:2::/48"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("fec0::/10"),
 }
 
 type CompiledPolicy struct {
@@ -75,18 +85,35 @@ func CompilePolicy(p Policy) (*CompiledPolicy, error) {
 		allowCIDRs:     allowCIDRs,
 		denyCIDRs:      denyCIDRs,
 		allowedPorts:   ports,
-		denyPrivateIPs: p.DenyPrivateIPs,
+		denyPrivateIPs: !p.AllowPrivateIPs,
 	}, nil
 }
 
+func (c *CompiledPolicy) isPortAllowed(protocol string, port int) bool {
+	if len(c.allowedPorts) > 0 {
+		_, ok := c.allowedPorts[port]
+		return ok
+	}
+	switch strings.ToLower(protocol) {
+	case "http":
+		return port == 80
+	case "connect":
+		return port == 443
+	default:
+		return port == 80 || port == 443
+	}
+}
+
 func (c *CompiledPolicy) EvaluateHostPort(host string, port int) (Action, string) {
+	return c.EvaluateProtocolHostPort("", host, port)
+}
+
+func (c *CompiledPolicy) EvaluateProtocolHostPort(protocol, host string, port int) (Action, string) {
 	if port < 1 || port > 65535 {
 		return ActionDeny, "invalid_port"
 	}
-	if len(c.allowedPorts) > 0 {
-		if _, ok := c.allowedPorts[port]; !ok {
-			return ActionDeny, "port_denied"
-		}
+	if !c.isPortAllowed(protocol, port) {
+		return ActionDeny, "port_denied"
 	}
 
 	norm := NormalizeHost(host)
@@ -112,6 +139,12 @@ func (c *CompiledPolicy) EvaluateIP(addr netip.Addr) (Action, string) {
 	if !addr.IsValid() {
 		return ActionDeny, "invalid_ip"
 	}
+	if addr.Zone() != "" {
+		if c.denyPrivateIPs {
+			return ActionDeny, "private_ip_denied"
+		}
+		return ActionDeny, "invalid_ip"
+	}
 	addr = addr.Unmap()
 	if c.denyPrivateIPs && IsPrivateOrSpecialIP(addr) {
 		return ActionDeny, "private_ip_denied"
@@ -128,43 +161,44 @@ func (c *CompiledPolicy) EvaluateIP(addr netip.Addr) (Action, string) {
 	return ActionDeny, "default_deny"
 }
 
-func (c *CompiledPolicy) checkStage1(host string, port int) (hostAllowed bool, needCIDRMatch bool, reason string, denied bool) {
+func (c *CompiledPolicy) checkStage1(protocol, host string, port int) (hostAllowed bool, reason string, denied bool) {
 	if port < 1 || port > 65535 {
-		return false, false, "invalid_port", true
+		return false, "invalid_port", true
 	}
-	if len(c.allowedPorts) > 0 {
-		if _, ok := c.allowedPorts[port]; !ok {
-			return false, false, "port_denied", true
-		}
+	if !c.isPortAllowed(protocol, port) {
+		return false, "port_denied", true
 	}
 	norm := NormalizeHost(host)
 	if norm == "" {
-		return false, false, "invalid_host", true
+		return false, "invalid_host", true
 	}
 	if addr, err := netip.ParseAddr(norm); err == nil {
 		act, rsn := c.EvaluateIP(addr)
 		if act != ActionAllow {
-			return false, false, rsn, true
+			return false, rsn, true
 		}
-		return true, false, rsn, false
+		return true, rsn, false
 	}
 	if matchAnyPattern(c.denyDomains, norm) {
-		return false, false, "domain_denied", true
+		return false, "domain_denied", true
 	}
 	if matchAnyPattern(c.allowDomains, norm) {
-		return true, false, "domain_allowed", false
+		return true, "domain_allowed", false
 	}
 	if c.defaultAction == ActionAllow {
-		return true, false, "default_allow", false
+		return true, "default_allow", false
 	}
-	if len(c.allowCIDRs) > 0 {
-		return false, true, "", false
-	}
-	return false, false, "default_deny", true
+	return false, "default_deny", true
 }
 
-func (c *CompiledPolicy) evaluateResolvedIP(addr netip.Addr, hostAllowed bool, needCIDRMatch bool) (Action, string) {
+func (c *CompiledPolicy) evaluateResolvedIP(addr netip.Addr, hostAllowed bool) (Action, string) {
 	if !addr.IsValid() {
+		return ActionDeny, "invalid_ip"
+	}
+	if addr.Zone() != "" {
+		if c.denyPrivateIPs {
+			return ActionDeny, "private_ip_denied"
+		}
 		return ActionDeny, "invalid_ip"
 	}
 	addr = addr.Unmap()
@@ -177,14 +211,11 @@ func (c *CompiledPolicy) evaluateResolvedIP(addr netip.Addr, hostAllowed bool, n
 	if hostAllowed {
 		return ActionAllow, "allowed"
 	}
-	if needCIDRMatch && matchAnyPrefix(c.allowCIDRs, addr) {
-		return ActionAllow, "cidr_allowed"
-	}
 	return ActionDeny, "default_deny"
 }
 
 func IsPrivateOrSpecialIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
@@ -285,8 +316,8 @@ func parseCIDRList(rawList []string) ([]netip.Prefix, error) {
 			continue
 		}
 		addr, err := netip.ParseAddr(s)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid IP/CIDR %q: %w", ErrInvalidInput, s, err)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("%w: invalid IP/CIDR %q", ErrInvalidInput, s)
 		}
 		addr = addr.Unmap()
 		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))

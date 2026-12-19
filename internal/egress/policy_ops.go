@@ -36,8 +36,8 @@ func (s *pgStore) CreatePolicy(ctx context.Context, opts CreatePolicyOptions) (P
 		DenyDomains:    opts.DenyDomains,
 		AllowCIDRs:     opts.AllowCIDRs,
 		DenyCIDRs:      opts.DenyCIDRs,
-		AllowedPorts:   opts.AllowedPorts,
-		DenyPrivateIPs: opts.DenyPrivateIPs,
+		AllowedPorts:    opts.AllowedPorts,
+		AllowPrivateIPs: opts.AllowPrivateIPs,
 	}
 	if err := ValidatePolicy(candidate); err != nil {
 		return Policy{}, err
@@ -60,7 +60,7 @@ func (s *pgStore) CreatePolicy(ctx context.Context, opts CreatePolicyOptions) (P
 			AllowCidrs:     nonNilStrings(opts.AllowCIDRs),
 			DenyCidrs:      nonNilStrings(opts.DenyCIDRs),
 			AllowedPorts:   intsToInt32s(opts.AllowedPorts),
-			DenyPrivateIps: opts.DenyPrivateIPs,
+			DenyPrivateIps: !opts.AllowPrivateIPs,
 			CreatedAtNs:    now,
 			UpdatedAtNs:    now,
 		})
@@ -166,8 +166,8 @@ func (s *pgStore) UpdatePolicy(ctx context.Context, id PolicyID, opts UpdatePoli
 		DenyDomains:    opts.DenyDomains,
 		AllowCIDRs:     opts.AllowCIDRs,
 		DenyCIDRs:      opts.DenyCIDRs,
-		AllowedPorts:   opts.AllowedPorts,
-		DenyPrivateIPs: opts.DenyPrivateIPs,
+		AllowedPorts:    opts.AllowedPorts,
+		AllowPrivateIPs: opts.AllowPrivateIPs,
 	}
 	if err := ValidatePolicy(candidate); err != nil {
 		return Policy{}, err
@@ -185,7 +185,7 @@ func (s *pgStore) UpdatePolicy(ctx context.Context, id PolicyID, opts UpdatePoli
 			AllowCidrs:     nonNilStrings(opts.AllowCIDRs),
 			DenyCidrs:      nonNilStrings(opts.DenyCIDRs),
 			AllowedPorts:   intsToInt32s(opts.AllowedPorts),
-			DenyPrivateIps: opts.DenyPrivateIPs,
+			DenyPrivateIps: !opts.AllowPrivateIPs,
 			UpdatedAtNs:    now,
 		})
 		if err != nil {
@@ -331,9 +331,9 @@ func policyRowToPolicy(row sqlcgen.EgressPolicy, secretIDs []string) Policy {
 		DenyDomains:    cloneStrings(row.DenyDomains),
 		AllowCIDRs:     cloneStrings(row.AllowCidrs),
 		DenyCIDRs:      cloneStrings(row.DenyCidrs),
-		AllowedPorts:   int32sToInts(row.AllowedPorts),
-		DenyPrivateIPs: row.DenyPrivateIps,
-		SecretIDs:      sids,
+		AllowedPorts:    int32sToInts(row.AllowedPorts),
+		AllowPrivateIPs: !row.DenyPrivateIps,
+		SecretIDs:       sids,
 		CreatedAt:      time.Unix(0, row.CreatedAtNs).UTC(),
 		UpdatedAt:      time.Unix(0, row.UpdatedAtNs).UTC(),
 	}

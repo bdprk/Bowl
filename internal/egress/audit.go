@@ -11,23 +11,40 @@ import (
 	"github.com/starsrc/bowl/internal/egress/metadata/sqlcgen"
 )
 
+const DefaultMaxMemoryAuditEvents = 10_000
+
 type AuditSink interface {
 	Record(ctx context.Context, ev AuditEvent) error
 }
 
 type MemoryAuditSink struct {
-	mu     sync.Mutex
-	nextID int64
-	events []AuditEvent
+	mu        sync.Mutex
+	nextID    int64
+	maxEvents int
+	events    []AuditEvent
+	head      int
+	count     int
 }
 
 func NewMemoryAuditSink() *MemoryAuditSink {
-	return &MemoryAuditSink{}
+	return NewMemoryAuditSinkWithLimit(DefaultMaxMemoryAuditEvents)
+}
+
+func NewMemoryAuditSinkWithLimit(maxEvents int) *MemoryAuditSink {
+	if maxEvents <= 0 {
+		maxEvents = DefaultMaxMemoryAuditEvents
+	}
+	return &MemoryAuditSink{
+		maxEvents: maxEvents,
+	}
 }
 
 func (m *MemoryAuditSink) Record(_ context.Context, ev AuditEvent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.maxEvents <= 0 {
+		m.maxEvents = DefaultMaxMemoryAuditEvents
+	}
 	m.nextID++
 	ev.ID = m.nextID
 	if ev.CreatedAt.IsZero() {
@@ -38,15 +55,27 @@ func (m *MemoryAuditSink) Record(_ context.Context, ev AuditEvent) error {
 		copy(copied, ev.SecretIDs)
 		ev.SecretIDs = copied
 	}
-	m.events = append(m.events, ev)
+	if len(m.events) < m.maxEvents {
+		m.events = append(m.events, ev)
+		m.count = len(m.events)
+		return nil
+	}
+	m.events[m.head] = ev
+	m.head = (m.head + 1) % m.maxEvents
+	m.count = m.maxEvents
 	return nil
 }
 
 func (m *MemoryAuditSink) Events() []AuditEvent {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]AuditEvent, len(m.events))
-	copy(out, m.events)
+	if m.count == 0 {
+		return []AuditEvent{}
+	}
+	out := make([]AuditEvent, m.count)
+	for i := 0; i < m.count; i++ {
+		out[i] = m.events[(m.head+i)%len(m.events)]
+	}
 	return out
 }
 
@@ -54,9 +83,9 @@ func (m *MemoryAuditSink) List(filter AuditFilter) []AuditEvent {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	filtered := make([]AuditEvent, 0, len(m.events))
-	for i := len(m.events) - 1; i >= 0; i-- {
-		ev := m.events[i]
+	filtered := make([]AuditEvent, 0, m.count)
+	for i := m.count - 1; i >= 0; i-- {
+		ev := m.events[(m.head+i)%len(m.events)]
 		if filter.SandboxID != "" && ev.SandboxID != filter.SandboxID {
 			continue
 		}
@@ -87,6 +116,8 @@ func (m *MemoryAuditSink) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.events = nil
+	m.head = 0
+	m.count = 0
 }
 
 func (s *pgStore) Record(ctx context.Context, ev AuditEvent) error {

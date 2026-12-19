@@ -205,8 +205,12 @@ func (s *pgStore) decryptSecret(id SecretID, nonce, ciphertext []byte) (string, 
 }
 
 func validateSecretFields(placeholder string, allowedHosts, headerNames []string) ([]string, []string, error) {
-	if strings.TrimSpace(placeholder) == "" {
+	trimmedPlaceholder := strings.TrimSpace(placeholder)
+	if trimmedPlaceholder == "" {
 		return nil, nil, fmt.Errorf("%w: placeholder must not be empty", ErrInvalidInput)
+	}
+	if len(trimmedPlaceholder) < 8 {
+		return nil, nil, fmt.Errorf("%w: placeholder must be at least 8 characters", ErrInvalidInput)
 	}
 	if len(allowedHosts) == 0 {
 		return nil, nil, fmt.Errorf("%w: allowed_hosts must not be empty", ErrInvalidInput)
@@ -218,6 +222,9 @@ func validateSecretFields(placeholder string, allowedHosts, headerNames []string
 			return nil, nil, err
 		}
 		hosts = append(hosts, pattern)
+	}
+	if len(headerNames) == 0 {
+		return nil, nil, fmt.Errorf("%w: header_names must not be empty", ErrInvalidInput)
 	}
 	headers := make([]string, 0, len(headerNames))
 	for _, raw := range headerNames {
