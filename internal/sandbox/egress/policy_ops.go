@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/starsrc/bowl/internal/egress/metadata/sqlcgen"
+	"github.com/starsrc/bowl/internal/sandbox/egress/metadata/sqlcgen"
 )
 
 func (s *pgStore) CreatePolicy(ctx context.Context, opts CreatePolicyOptions) (Policy, error) {

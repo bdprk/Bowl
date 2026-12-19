@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/starsrc/bowl/internal/egress/bpf"
+	"github.com/starsrc/bowl/internal/sandbox/egress/bpf"
 	"golang.org/x/sys/unix"
 )
 

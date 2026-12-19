@@ -49,12 +49,12 @@ sql:
         emit_empty_slices: true
         omit_unused_structs: true
   - engine: "postgresql"
-    schema: "internal/egress/metadata/sql/migrations"
-    queries: "internal/egress/metadata/sql/queries"
+    schema: "internal/sandbox/egress/metadata/sql/migrations"
+    queries: "internal/sandbox/egress/metadata/sql/queries"
     gen:
       go:
         package: "sqlcgen"
-        out: "internal/egress/metadata/sqlcgen"
+        out: "internal/sandbox/egress/metadata/sqlcgen"
         sql_package: "pgx/v5"
         emit_interface: false
         emit_json_tags: false

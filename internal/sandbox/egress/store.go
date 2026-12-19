@@ -12,8 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/starsrc/bowl/internal/egress/metadata"
-	"github.com/starsrc/bowl/internal/egress/metadata/sqlcgen"
+	"github.com/starsrc/bowl/internal/sandbox/egress/metadata"
+	"github.com/starsrc/bowl/internal/sandbox/egress/metadata/sqlcgen"
 )
 
 var (

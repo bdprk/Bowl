@@ -16,7 +16,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
-	"github.com/starsrc/bowl/internal/egress/bpf"
+	"github.com/starsrc/bowl/internal/sandbox/egress/bpf"
 	"golang.org/x/sys/unix"
 )
 

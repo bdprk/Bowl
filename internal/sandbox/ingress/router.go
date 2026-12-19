@@ -10,10 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/starsrc/bowl/internal/sandbox/agentproto"
 )
 
 const (
-	ReservedControlPort uint16 = 5200
+	ReservedControlPort uint16 = uint16(agentproto.DefaultPort)
 
 	DefaultMaxConns = 64
 
@@ -128,6 +130,11 @@ func (s *MemoryRouteStore) Lookup(sandboxID string) (Route, bool) {
 		return Route{}, false
 	}
 	return cloneRoute(r), true
+}
+
+func ValidateRoute(r Route) error {
+	_, err := validateAndCloneRoute(r)
+	return err
 }
 
 func validateAndCloneRoute(r Route) (Route, error) {

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/starsrc/bowl/internal/egress/metadata/sqlcgen"
+	"github.com/starsrc/bowl/internal/sandbox/egress/metadata/sqlcgen"
 )
 
 const DefaultMaxMemoryAuditEvents = 10_000

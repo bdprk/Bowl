@@ -1,20 +1,26 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/starsrc/bowl/internal/egress"
 	"github.com/starsrc/bowl/internal/sandbox/agentproto"
+	"github.com/starsrc/bowl/internal/sandbox/egress"
+	"github.com/starsrc/bowl/internal/sandbox/ingress"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
 	"github.com/starsrc/bowl/internal/volume"
@@ -298,14 +304,45 @@ func TestDialIngressEndToEndAndRateLimit(t *testing.T) {
 
 type stubVolumeStore struct {
 	volume.Store
+	getCalls    atomic.Int64
+	createCalls atomic.Int64
+	branches    sync.Map
 }
 
-func (stubVolumeStore) GetVolume(_ context.Context, id volume.VolumeID) (volume.Volume, error) {
+func (s *stubVolumeStore) GetVolume(_ context.Context, id volume.VolumeID) (volume.Volume, error) {
+	s.getCalls.Add(1)
 	return volume.Volume{ID: id, Kind: volume.VolumeKindRootfs, DefaultBranch: "main"}, nil
 }
 
-func (stubVolumeStore) OpenBlockMount(_ context.Context, _ volume.AcquireMountOptions) (*volume.BlockMount, error) {
+func (s *stubVolumeStore) CreateVolume(_ context.Context, _ volume.CreateVolumeOptions) (volume.Volume, volume.Commit, error) {
+	s.createCalls.Add(1)
+	return volume.Volume{ID: "vol-created", Kind: volume.VolumeKindRootfs, DefaultBranch: "main"}, volume.Commit{ID: "c1", Status: volume.CommitStatusSuccess}, nil
+}
+
+func (s *stubVolumeStore) WaitCommitReady(_ context.Context, _ volume.VolumeID, commitID volume.CommitID) (volume.Commit, error) {
+	return volume.Commit{ID: commitID, Status: volume.CommitStatusSuccess}, nil
+}
+
+func (s *stubVolumeStore) DeleteVolume(_ context.Context, _ volume.VolumeID) error {
+	return nil
+}
+
+func (s *stubVolumeStore) OpenBlockMount(_ context.Context, _ volume.AcquireMountOptions) (*volume.BlockMount, error) {
 	return nil, nil
+}
+
+func (s *stubVolumeStore) ResolveRef(_ context.Context, _ volume.VolumeID, _ string) (volume.Commit, error) {
+	return volume.Commit{ID: "c1", Status: volume.CommitStatusSuccess}, nil
+}
+
+func (s *stubVolumeStore) CreateBranch(_ context.Context, _ volume.VolumeID, name string, _ string) (volume.Branch, error) {
+	s.branches.Store(name, true)
+	return volume.Branch{Name: name}, nil
+}
+
+func (s *stubVolumeStore) DeleteBranch(_ context.Context, _ volume.VolumeID, name string) error {
+	s.branches.Delete(name)
+	return nil
 }
 
 type fakeSockBlockServer struct {
@@ -377,7 +414,7 @@ func TestCreateJailerRollbackCleansChrootAndChmodsRootfsSock(t *testing.T) {
 	}
 
 	mgr, err := NewManager(Options{
-		Volumes:     stubVolumeStore{},
+		Volumes:     &stubVolumeStore{},
 		VMM:         vmmDrv,
 		BlockServer: fakeSockBlockDriver{},
 		WorkDir:     workDir,
@@ -409,7 +446,7 @@ func TestCreateJailerRollbackCleansChrootAndChmodsRootfsSock(t *testing.T) {
 func TestSandboxesDirTightenedPermissions(t *testing.T) {
 	dir := t.TempDir()
 	mgr, err := NewManager(Options{
-		Volumes:     stubVolumeStore{},
+		Volumes:     &stubVolumeStore{},
 		VMM:         vmm.NewMockDriver(),
 		BlockServer: vhostblk.NewMockDriver(),
 		WorkDir:     dir,
@@ -428,4 +465,349 @@ func TestSandboxesDirTightenedPermissions(t *testing.T) {
 		t.Fatalf("sandboxes dir perm = %o, want 0700", fi.Mode().Perm())
 	}
 	_ = fmt.Sprintf("verified %s", sbDir)
+}
+
+type hookRouteStore struct {
+	ingress.RouteStore
+	onRegister func(route ingress.Route)
+}
+
+func (s *hookRouteStore) Register(route ingress.Route) error {
+	if err := s.RouteStore.Register(route); err != nil {
+		return err
+	}
+	if s.onRegister != nil {
+		s.onRegister(route)
+	}
+	return nil
+}
+
+func TestCreateIngressRollbackAfterRegisterOnClose(t *testing.T) {
+	workDir, err := os.MkdirTemp("/tmp", "bowl-ing-rb-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	memStore := ingress.NewMemoryRouteStore()
+	hookStore := &hookRouteStore{RouteStore: memStore}
+	mgr, err := NewManager(Options{
+		Volumes:     &stubVolumeStore{},
+		Ingress:     hookStore,
+		VMM:         vmm.NewMockDriver(),
+		BlockServer: fakeSockBlockDriver{},
+		WorkDir:     workDir,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	hookStore.onRegister = func(_ ingress.Route) {
+		_ = mgr.Close()
+	}
+
+	secret := []byte(strings.Repeat("k", ingress.MinAuthSecretBytes))
+	_, err = mgr.Create(context.Background(), CreateOptions{
+		ID: "sb-close-rb",
+		Existing: &ExistingVolumeSpec{
+			VolumeID: "vol-1",
+			Branch:   "main",
+		},
+		ExposedPorts: []uint16{8080},
+		Ingress: &IngressOptions{
+			AuthSecret: secret,
+		},
+	})
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("Create err = %v, want ErrClosed", err)
+	}
+	if _, ok := memStore.Lookup("sb-close-rb"); ok {
+		t.Fatalf("expected ingress route unregistered during Create rollback")
+	}
+}
+
+func TestManagerIngressProxyLifecycleValidationRollbackAndFork(t *testing.T) {
+	ctx := context.Background()
+
+	guestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Has-Token", strconv.FormatBool(r.Header.Get(ingress.HeaderIngressToken) != ""))
+		_, _ = io.WriteString(w, "guest:"+r.URL.Path)
+	}))
+	defer guestSrv.Close()
+
+	var failNextBootstrap atomic.Bool
+	mockVMM := vmm.NewMockDriver(vmm.MockHooks{
+		OnBootstrap: func(ctx context.Context, vm *vmm.MockVM, req agentproto.BootstrapRequest) (agentproto.BootstrapResponse, error) {
+			if failNextBootstrap.Swap(false) {
+				return agentproto.BootstrapResponse{}, errors.New("simulated bootstrap failure")
+			}
+			return agentproto.BootstrapResponse{ExposedPorts: req.ExposedPorts}, nil
+		},
+		OnDialIngress: func(ctx context.Context, vm *vmm.MockVM, port uint32) (net.Conn, error) {
+			if port != agentproto.IngressPort {
+				return nil, fmt.Errorf("unexpected ingress port %d", port)
+			}
+			clientConn, serverConn := net.Pipe()
+			go func() {
+				defer serverConn.Close()
+				line, err := readLineExactBounded(serverConn, 64)
+				if err != nil {
+					return
+				}
+				if line != "OPEN 8080\n" {
+					_, _ = io.WriteString(serverConn, "ERR denied\n")
+					return
+				}
+				_, _ = io.WriteString(serverConn, "OK\n")
+				upstream, err := net.Dial("tcp", guestSrv.Listener.Addr().String())
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(upstream, serverConn)
+					if tc, ok := upstream.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(serverConn, upstream)
+				}()
+				wg.Wait()
+			}()
+			return clientConn, nil
+		},
+	})
+
+	vols := &stubVolumeStore{}
+	resolver := ImageResolverFunc(func(ctx context.Context, imageRef string) (volume.RootfsSource, error) {
+		return volume.RootfsSource{ImageRef: imageRef}, nil
+	})
+
+	noIngDir, err := os.MkdirTemp("/tmp", "bowl-noing-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp noIngDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(noIngDir) })
+	noIngMgr, err := NewManager(Options{
+		Volumes:     vols,
+		VMM:         mockVMM,
+		BlockServer: fakeSockBlockDriver{},
+		Images:      resolver,
+		WorkDir:     noIngDir,
+	})
+	if err != nil {
+		t.Fatalf("NewManager noIng: %v", err)
+	}
+	defer noIngMgr.Close()
+	if noIngMgr.Egress() != nil {
+		t.Fatalf("expected nil Egress(), got %v", noIngMgr.Egress())
+	}
+
+	secret := bytes.Repeat([]byte{0x51}, ingress.MinAuthSecretBytes)
+	childSecret := bytes.Repeat([]byte{0x52}, ingress.MinAuthSecretBytes)
+
+	if _, err := noIngMgr.Create(ctx, CreateOptions{
+		ID:           "sb-no-store",
+		Existing:     &ExistingVolumeSpec{VolumeID: "vol-1", Branch: "main"},
+		ExposedPorts: []uint16{8080},
+		Ingress:      &IngressOptions{AuthSecret: secret},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Ingress without RouteStore err = %v, want ErrInvalidInput", err)
+	}
+
+	workDir, err := os.MkdirTemp("/tmp", "bowl-ing-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp workDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	routeStore := ingress.NewMemoryRouteStore()
+	mgr, err := NewManager(Options{
+		Volumes:     vols,
+		Ingress:     routeStore,
+		VMM:         mockVMM,
+		BlockServer: fakeSockBlockDriver{},
+		Images:      resolver,
+		WorkDir:     workDir,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	proxy, err := ingress.NewProxy(ingress.ServerOptions{
+		SandboxDomain:     "sb.example.test",
+		Store:             routeStore,
+		Dialer:            mgr.IngressDialer(),
+		AllowInsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer proxy.Close()
+
+	validationCases := []struct {
+		name string
+		opts CreateOptions
+	}{
+		{
+			name: "ingress without exposed ports",
+			opts: CreateOptions{
+				ID:       "sb-no-ports",
+				Existing: &ExistingVolumeSpec{VolumeID: "vol-1", Branch: "main"},
+				Ingress:  &IngressOptions{AuthSecret: secret},
+			},
+		},
+		{
+			name: "exposed ports without ingress fail-closed",
+			opts: CreateOptions{
+				ID:           "sb-fail-closed",
+				Existing:     &ExistingVolumeSpec{VolumeID: "vol-1", Branch: "main"},
+				ExposedPorts: []uint16{8080},
+			},
+		},
+		{
+			name: "short private auth secret",
+			opts: CreateOptions{
+				ID:           "sb-short-secret",
+				Existing:     &ExistingVolumeSpec{VolumeID: "vol-1", Branch: "main"},
+				ExposedPorts: []uint16{8080},
+				Ingress:      &IngressOptions{AuthSecret: []byte("short")},
+			},
+		},
+		{
+			name: "non-dns sandbox id",
+			opts: CreateOptions{
+				ID:           "SB_Invalid_DNS",
+				NewVolume:    &NewRootfsVolumeSpec{ImageRef: "alpine:3.20"},
+				ExposedPorts: []uint16{8080},
+				Ingress:      &IngressOptions{AuthSecret: secret},
+			},
+		},
+	}
+	for _, tc := range validationCases {
+		if _, err := mgr.Create(ctx, tc.opts); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("%s: Create err = %v, want ErrInvalidInput", tc.name, err)
+		}
+		if _, ok := routeStore.Lookup(string(tc.opts.ID)); ok {
+			t.Fatalf("%s: route leaked for %s", tc.name, tc.opts.ID)
+		}
+	}
+	if vols.getCalls.Load() != 0 || vols.createCalls.Load() != 0 {
+		t.Fatalf("early validation touched volumes: getCalls=%d createCalls=%d", vols.getCalls.Load(), vols.createCalls.Load())
+	}
+
+	failNextBootstrap.Store(true)
+	if _, err := mgr.Create(ctx, CreateOptions{
+		ID:           "sb-boot-fail",
+		Existing:     &ExistingVolumeSpec{VolumeID: "vol-1", Branch: "main"},
+		ExposedPorts: []uint16{8080},
+		Ingress:      &IngressOptions{AuthSecret: secret},
+	}); err == nil {
+		t.Fatalf("expected Create to fail on Bootstrap error")
+	}
+	if _, ok := routeStore.Lookup("sb-boot-fail"); ok {
+		t.Fatalf("bootstrap failure leaked route")
+	}
+
+	sb, err := mgr.Create(ctx, CreateOptions{
+		Existing:     &ExistingVolumeSpec{VolumeID: "vol-1", Branch: "main"},
+		ExposedPorts: []uint16{8080},
+		Ingress: &IngressOptions{
+			AuthSecret: secret,
+			MaxConns:   8,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create with Ingress: %v", err)
+	}
+	route, ok := routeStore.Lookup(string(sb.ID))
+	if !ok || route.Public || route.MaxConns != 8 {
+		t.Fatalf("unexpected registered route: ok=%v route=%+v", ok, route)
+	}
+
+	parentURL := "http://8080-" + string(sb.ID) + ".sb.example.test/hello"
+	unauthRec := httptest.NewRecorder()
+	proxy.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, parentURL, nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth status = %d, want 401", unauthRec.Code)
+	}
+
+	parentTok, err := ingress.SignToken(secret, string(sb.ID), time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("SignToken parent: %v", err)
+	}
+	authReq := httptest.NewRequest(http.MethodGet, parentURL, nil)
+	authReq.Header.Set(ingress.HeaderIngressToken, parentTok)
+	authRec := httptest.NewRecorder()
+	proxy.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK || authRec.Body.String() != "guest:/hello" {
+		t.Fatalf("auth response status=%d body=%q, want 200 guest:/hello", authRec.Code, authRec.Body.String())
+	}
+	if authRec.Header().Get("X-Has-Token") != "false" {
+		t.Fatalf("expected token stripped, got X-Has-Token=%q", authRec.Header().Get("X-Has-Token"))
+	}
+
+	child, err := mgr.Fork(ctx, sb.ID, ForkOptions{
+		NewBranch:    "child-ing",
+		ExposedPorts: []uint16{8080},
+		Ingress: &IngressOptions{
+			AuthSecret: childSecret,
+			MaxConns:   12,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Fork with Ingress: %v", err)
+	}
+	childRoute, ok := routeStore.Lookup(string(child.ID))
+	if !ok || childRoute.Public || childRoute.MaxConns != 12 {
+		t.Fatalf("unexpected child route: ok=%v route=%+v", ok, childRoute)
+	}
+
+	childTok, err := ingress.SignToken(childSecret, string(child.ID), time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("SignToken child: %v", err)
+	}
+	childURL := "http://8080-" + string(child.ID) + ".sb.example.test/child"
+	childReq := httptest.NewRequest(http.MethodGet, childURL, nil)
+	childReq.Header.Set(ingress.HeaderIngressToken, childTok)
+	childRec := httptest.NewRecorder()
+	proxy.ServeHTTP(childRec, childReq)
+	if childRec.Code != http.StatusOK || childRec.Body.String() != "guest:/child" {
+		t.Fatalf("child response status=%d body=%q, want 200 guest:/child", childRec.Code, childRec.Body.String())
+	}
+
+	if err := mgr.Destroy(ctx, child.ID); err != nil {
+		t.Fatalf("Destroy child: %v", err)
+	}
+	if _, ok := routeStore.Lookup(string(child.ID)); ok {
+		t.Fatalf("expected child route unregistered on Destroy")
+	}
+	afterChildReq := httptest.NewRequest(http.MethodGet, childURL, nil)
+	afterChildReq.Header.Set(ingress.HeaderIngressToken, childTok)
+	afterChildRec := httptest.NewRecorder()
+	proxy.ServeHTTP(afterChildRec, afterChildReq)
+	if afterChildRec.Code != http.StatusNotFound {
+		t.Fatalf("child request after Destroy status = %d, want 404", afterChildRec.Code)
+	}
+
+	if err := mgr.Destroy(ctx, sb.ID); err != nil {
+		t.Fatalf("Destroy parent: %v", err)
+	}
+	if _, ok := routeStore.Lookup(string(sb.ID)); ok {
+		t.Fatalf("expected parent route unregistered on Destroy")
+	}
+	afterParentReq := httptest.NewRequest(http.MethodGet, parentURL, nil)
+	afterParentReq.Header.Set(ingress.HeaderIngressToken, parentTok)
+	afterParentRec := httptest.NewRecorder()
+	proxy.ServeHTTP(afterParentRec, afterParentReq)
+	if afterParentRec.Code != http.StatusNotFound {
+		t.Fatalf("parent request after Destroy status = %d, want 404", afterParentRec.Code)
+	}
 }

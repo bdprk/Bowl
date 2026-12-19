@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/starsrc/bowl/internal/egress"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
+	"github.com/starsrc/bowl/internal/sandbox/egress"
 )
 
 type staticResolver struct {

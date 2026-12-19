@@ -8,9 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/starsrc/bowl/internal/egress/metadata"
-	"github.com/starsrc/bowl/internal/egress/metadata/sqlcgen"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
+	"github.com/starsrc/bowl/internal/sandbox/egress/metadata"
+	"github.com/starsrc/bowl/internal/sandbox/egress/metadata/sqlcgen"
 )
 
 func TestMigrateInvalidInputs(t *testing.T) {

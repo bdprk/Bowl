@@ -15,8 +15,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/starsrc/bowl/internal/egress"
 	"github.com/starsrc/bowl/internal/sandbox/agentproto"
+	"github.com/starsrc/bowl/internal/sandbox/egress"
+	"github.com/starsrc/bowl/internal/sandbox/ingress"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
 	"github.com/starsrc/bowl/internal/volume"
@@ -199,21 +200,22 @@ func (c *rateLimitedConn) CloseWrite() error {
 }
 
 type instance struct {
-	id             SandboxID
-	volumeID       volume.VolumeID
-	branch         string
-	readOnly       bool
-	workDir        string
-	vhostSocket    string
-	vsockSocket    string
-	vsockCID       uint32
-	agentPort      uint32
-	caCertPath     string
-	exposedPorts   []uint16
-	exposedPortSet map[uint16]struct{}
-	ingressLimiter *bwTokenBucket
-	egressAtt      *egress.Attachment
-	createdAt      time.Time
+	id                SandboxID
+	volumeID          volume.VolumeID
+	branch            string
+	readOnly          bool
+	workDir           string
+	vhostSocket       string
+	vsockSocket       string
+	vsockCID          uint32
+	agentPort         uint32
+	caCertPath        string
+	exposedPorts      []uint16
+	exposedPortSet    map[uint16]struct{}
+	ingressLimiter    *bwTokenBucket
+	ingressRegistered bool
+	egressAtt         *egress.Attachment
+	createdAt         time.Time
 
 	blk       *volume.BlockMount
 	blkServer vhostblk.Server
@@ -251,14 +253,11 @@ func (inst *instance) info() Sandbox {
 		egressCopy = &cp
 	}
 
-	return Sandbox{
+	sb := Sandbox{
 		ID:           inst.id,
 		Status:       status,
 		VolumeID:     inst.volumeID,
 		Branch:       inst.branch,
-		BaseCommitID: inst.blk.BaseCommitID(),
-		BaseLayerID:  inst.blk.BaseLayerID(),
-		MountID:      inst.blk.Mount().ID,
 		ReadOnly:     inst.readOnly,
 		WorkDir:      inst.workDir,
 		VhostSocket:  inst.vhostSocket,
@@ -266,11 +265,18 @@ func (inst *instance) info() Sandbox {
 		Egress:       egressCopy,
 		CreatedAt:    inst.createdAt,
 	}
+	if inst.blk != nil {
+		sb.BaseCommitID = inst.blk.BaseCommitID()
+		sb.BaseLayerID = inst.blk.BaseLayerID()
+		sb.MountID = inst.blk.Mount().ID
+	}
+	return sb
 }
 
 type Manager struct {
 	volumes            volume.Store
 	egressMgr          egress.Manager
+	ingressStore       ingress.RouteStore
 	vmmDriver          vmm.Driver
 	blockServer        vhostblk.Driver
 	images             ImageResolver
@@ -320,6 +326,7 @@ func NewManager(opts Options) (*Manager, error) {
 	return &Manager{
 		volumes:            opts.Volumes,
 		egressMgr:          opts.Egress,
+		ingressStore:       opts.Ingress,
 		vmmDriver:          opts.VMM,
 		blockServer:        opts.BlockServer,
 		images:             opts.Images,
@@ -329,6 +336,16 @@ func NewManager(opts Options) (*Manager, error) {
 		cids:               newCIDPool(),
 		sandboxes:          make(map[SandboxID]*instance),
 	}, nil
+}
+
+func (m *Manager) Egress() egress.Manager {
+	return m.egressMgr
+}
+
+func (m *Manager) IngressDialer() ingress.GuestDialer {
+	return ingress.GuestDialerFunc(func(ctx context.Context, sandboxID string, guestPort uint16) (net.Conn, error) {
+		return m.DialIngress(ctx, SandboxID(sandboxID), guestPort)
+	})
 }
 
 func validateExposedPorts(ports []uint16, agentPort uint32) ([]uint16, map[uint16]struct{}, error) {
@@ -391,6 +408,35 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		if err != nil {
 			return Sandbox{}, err
 		}
+	}
+
+	if opts.Ingress != nil && m.ingressStore == nil {
+		return Sandbox{}, fmt.Errorf("%w: ingress options specified but Manager.Ingress is nil", ErrInvalidInput)
+	}
+	if opts.Ingress != nil && len(exposedPorts) == 0 {
+		return Sandbox{}, fmt.Errorf("%w: ingress options require at least one exposed port", ErrInvalidInput)
+	}
+	if m.ingressStore != nil && len(exposedPorts) > 0 && opts.Ingress == nil {
+		return Sandbox{}, fmt.Errorf("%w: exposed ports require Ingress options when Manager.Ingress is configured", ErrInvalidInput)
+	}
+
+	var (
+		hasIngressRoute bool
+		ingressRoute    ingress.Route
+	)
+	if opts.Ingress != nil {
+		ingressRoute = ingress.Route{
+			SandboxID:      string(id),
+			ExposedPorts:   exposedPortSet,
+			Public:         opts.Ingress.Public,
+			AuthSecret:     slices.Clone(opts.Ingress.AuthSecret),
+			MaxConns:       opts.Ingress.MaxConns,
+			MaxBytesPerSec: opts.Ingress.MaxBytesPerSec,
+		}
+		if err := ingress.ValidateRoute(ingressRoute); err != nil {
+			return Sandbox{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
+		hasIngressRoute = true
 	}
 
 	var (
@@ -483,10 +529,14 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		vhostSock         string
 		vsockPath         string
 		vsockCID          uint32
+		ingressRegistered bool
 	)
 	defer func() {
 		if committed {
 			return
+		}
+		if ingressRegistered && m.ingressStore != nil {
+			m.ingressStore.Unregister(string(id))
 		}
 		cleanCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
@@ -660,32 +710,40 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		caCertPath = defaultGuestCACertPath
 	}
 
+	if hasIngressRoute {
+		if err := m.ingressStore.Register(ingressRoute); err != nil {
+			return Sandbox{}, err
+		}
+		ingressRegistered = true
+	}
+
 	hbCtx, hbCancel := context.WithCancel(context.Background())
 	hbDone := make(chan struct{})
 	go m.heartbeatLoop(hbCtx, hbDone, blk)
 
 	inst := &instance{
-		id:             id,
-		volumeID:       volID,
-		branch:         branch,
-		readOnly:       readOnly,
-		workDir:        sbWorkDir,
-		vhostSocket:    blkSrv.SocketPath(),
-		vsockSocket:    vsockPath,
-		vsockCID:       vsockCID,
-		agentPort:      agentPort,
-		caCertPath:     caCertPath,
-		exposedPorts:   exposedPorts,
-		exposedPortSet: exposedPortSet,
-		ingressLimiter: newBWTokenBucket(m.ingressRateBytesPS),
-		egressAtt:      egressAtt,
-		createdAt:      time.Now().UTC(),
-		blk:            blk,
-		blkServer:      blkSrv,
-		vm:             vmInst,
-		agent:          agentCli,
-		hbCancel:       hbCancel,
-		hbDone:         hbDone,
+		id:                id,
+		volumeID:          volID,
+		branch:            branch,
+		readOnly:          readOnly,
+		workDir:           sbWorkDir,
+		vhostSocket:       blkSrv.SocketPath(),
+		vsockSocket:       vsockPath,
+		vsockCID:          vsockCID,
+		agentPort:         agentPort,
+		caCertPath:        caCertPath,
+		exposedPorts:      exposedPorts,
+		exposedPortSet:    exposedPortSet,
+		ingressLimiter:    newBWTokenBucket(m.ingressRateBytesPS),
+		ingressRegistered: ingressRegistered,
+		egressAtt:         egressAtt,
+		createdAt:         time.Now().UTC(),
+		blk:               blk,
+		blkServer:         blkSrv,
+		vm:                vmInst,
+		agent:             agentCli,
+		hbCancel:          hbCancel,
+		hbDone:            hbDone,
 	}
 
 	m.mu.Lock()
@@ -790,6 +848,9 @@ func mergeExecEnv(reqEnv []string, egressAtt *egress.Attachment, caCertPath stri
 
 func (m *Manager) heartbeatLoop(ctx context.Context, done chan struct{}, blk *volume.BlockMount) {
 	defer close(done)
+	if blk == nil {
+		return
+	}
 	interval := m.leaseTTL / 3
 	if interval < minHeartbeatInterval {
 		interval = minHeartbeatInterval
@@ -1128,6 +1189,7 @@ func (m *Manager) Fork(ctx context.Context, id SandboxID, opts ForkOptions) (San
 		KernelBootArgs: opts.KernelBootArgs,
 		AgentPort:      opts.AgentPort,
 		ExposedPorts:   opts.ExposedPorts,
+		Ingress:        opts.Ingress,
 		Env:            opts.Env,
 	})
 	if err != nil {
@@ -1167,6 +1229,10 @@ func (m *Manager) teardownInstance(ctx context.Context, inst *instance) error {
 	}
 	inst.destroyed = true
 	inst.commitMu.Unlock()
+
+	if inst.ingressRegistered && m.ingressStore != nil {
+		m.ingressStore.Unregister(string(inst.id))
+	}
 
 	cleanCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()

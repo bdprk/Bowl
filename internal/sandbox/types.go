@@ -4,9 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/starsrc/bowl/internal/egress"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/sandbox/agentproto"
+	"github.com/starsrc/bowl/internal/sandbox/egress"
+	"github.com/starsrc/bowl/internal/sandbox/ingress"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
 	"github.com/starsrc/bowl/internal/volume"
@@ -25,12 +26,20 @@ func (f ImageResolverFunc) Resolve(ctx context.Context, imageRef string) (volume
 type Options struct {
 	Volumes                volume.Store
 	Egress                 egress.Manager
+	Ingress                ingress.RouteStore
 	VMM                    vmm.Driver
 	BlockServer            vhostblk.Driver
 	Images                 ImageResolver
 	WorkDir                string
 	LeaseTTL               time.Duration
 	IngressRateBytesPerSec int64
+}
+
+type IngressOptions struct {
+	Public         bool
+	AuthSecret     []byte
+	MaxConns       int
+	MaxBytesPerSec int64
 }
 
 type ExistingVolumeSpec struct {
@@ -61,6 +70,7 @@ type CreateOptions struct {
 	KernelBootArgs string
 	AgentPort      uint32
 	ExposedPorts   []uint16
+	Ingress        *IngressOptions
 	Env            map[string]string
 }
 
@@ -84,6 +94,7 @@ type ForkOptions struct {
 	KernelBootArgs   string
 	AgentPort        uint32
 	ExposedPorts     []uint16
+	Ingress          *IngressOptions
 	Env              map[string]string
 }
 
