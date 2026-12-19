@@ -3,6 +3,7 @@ package sandbox
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -15,9 +16,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/sandbox/agentproto"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
 	"github.com/starsrc/bowl/internal/sandbox/ingress"
+	"github.com/starsrc/bowl/internal/sandbox/metadata/sqlcgen"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
 	"github.com/starsrc/bowl/internal/volume"
@@ -27,12 +31,14 @@ var _ vhostblk.BlockBackend = (*volume.BlockMount)(nil)
 
 const (
 	cleanupTimeout                = 10 * time.Second
+	startupDBTimeout              = 30 * time.Second
 	thawTimeout                   = 5 * time.Second
 	agentPollInterval             = 20 * time.Millisecond
 	minHeartbeatInterval          = 20 * time.Millisecond
 	maxUDSPathLen                 = 100
 	defaultGuestCACertPath        = "/run/bowl-egress-ca.pem"
 	defaultIngressRateBytesPerSec = 50 << 20
+	defaultIngressTokenTTL        = 15 * time.Minute
 	ingressHandshakeMaxLineBytes  = 64
 	ingressHandshakeTimeout       = 5 * time.Second
 )
@@ -204,6 +210,9 @@ type instance struct {
 	volumeID          volume.VolumeID
 	branch            string
 	readOnly          bool
+	vcpuCount         int
+	memSizeMiB        int
+	egressPolicyID    egress.PolicyID
 	workDir           string
 	vhostSocket       string
 	vsockSocket       string
@@ -214,6 +223,8 @@ type instance struct {
 	exposedPortSet    map[uint16]struct{}
 	ingressLimiter    *bwTokenBucket
 	ingressRegistered bool
+	ingressSummary    *IngressSummary
+	ingressAuthSecret []byte
 	egressAtt         *egress.Attachment
 	createdAt         time.Time
 
@@ -227,11 +238,13 @@ type instance struct {
 
 	commitMu  sync.Mutex
 	destroyed bool
+	stoppedAt time.Time
 }
 
 func (inst *instance) info() Sandbox {
 	inst.commitMu.Lock()
 	destroyed := inst.destroyed
+	stoppedAt := inst.stoppedAt
 	inst.commitMu.Unlock()
 
 	status := StatusRunning
@@ -252,18 +265,28 @@ func (inst *instance) info() Sandbox {
 		}
 		egressCopy = &cp
 	}
+	var ingressCopy *IngressSummary
+	if inst.ingressSummary != nil {
+		cp := *inst.ingressSummary
+		ingressCopy = &cp
+	}
 
 	sb := Sandbox{
-		ID:           inst.id,
-		Status:       status,
-		VolumeID:     inst.volumeID,
-		Branch:       inst.branch,
-		ReadOnly:     inst.readOnly,
-		WorkDir:      inst.workDir,
-		VhostSocket:  inst.vhostSocket,
-		ExposedPorts: slices.Clone(inst.exposedPorts),
-		Egress:       egressCopy,
-		CreatedAt:    inst.createdAt,
+		ID:             inst.id,
+		Status:         status,
+		VolumeID:       inst.volumeID,
+		Branch:         inst.branch,
+		ReadOnly:       inst.readOnly,
+		VCPUCount:      inst.vcpuCount,
+		MemSizeMiB:     inst.memSizeMiB,
+		EgressPolicyID: inst.egressPolicyID,
+		WorkDir:        inst.workDir,
+		VhostSocket:    inst.vhostSocket,
+		ExposedPorts:   slices.Clone(inst.exposedPorts),
+		Ingress:        ingressCopy,
+		Egress:         egressCopy,
+		CreatedAt:      inst.createdAt,
+		StoppedAt:      stoppedAt,
 	}
 	if inst.blk != nil {
 		sb.BaseCommitID = inst.blk.BaseCommitID()
@@ -274,6 +297,8 @@ func (inst *instance) info() Sandbox {
 }
 
 type Manager struct {
+	db                 *pgxpool.Pool
+	queries            *sqlcgen.Queries
 	volumes            volume.Store
 	egressMgr          egress.Manager
 	ingressStore       ingress.RouteStore
@@ -323,7 +348,24 @@ func NewManager(opts Options) (*Manager, error) {
 		return nil, err
 	}
 
+	var queries *sqlcgen.Queries
+	if opts.DB != nil {
+		dbCtx, cancel := context.WithTimeout(context.Background(), startupDBTimeout)
+		defer cancel()
+		if !opts.SkipMigrate {
+			if err := Migrate(dbCtx, opts.DB); err != nil {
+				return nil, err
+			}
+		}
+		queries = sqlcgen.New(opts.DB)
+		if _, err := queries.ReconcileRunningSandboxes(dbCtx, time.Now().UTC().UnixNano()); err != nil {
+			return nil, fmt.Errorf("sandbox: reconcile running sandboxes: %w", err)
+		}
+	}
+
 	return &Manager{
+		db:                 opts.DB,
+		queries:            queries,
 		volumes:            opts.Volumes,
 		egressMgr:          opts.Egress,
 		ingressStore:       opts.Ingress,
@@ -386,6 +428,12 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	if m.egressMgr == nil && (opts.EgressPolicyID != "" || opts.InlineEgress != nil || len(opts.InlineSecrets) > 0) {
 		return Sandbox{}, fmt.Errorf("%w: egress options specified but Manager.Egress is nil", ErrInvalidInput)
 	}
+	if opts.VCPUCount < 0 {
+		return Sandbox{}, fmt.Errorf("%w: VCPUCount must not be negative", ErrInvalidInput)
+	}
+	if opts.MemSizeMiB < 0 {
+		return Sandbox{}, fmt.Errorf("%w: MemSizeMiB must not be negative", ErrInvalidInput)
+	}
 
 	agentPort := opts.AgentPort
 	if agentPort == 0 {
@@ -421,20 +469,41 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	}
 
 	var (
-		hasIngressRoute bool
-		ingressRoute    ingress.Route
+		hasIngressRoute   bool
+		ingressRoute      ingress.Route
+		ingressSummary    *IngressSummary
+		ingressAuthSecret []byte
 	)
 	if opts.Ingress != nil {
+		authSecret := slices.Clone(opts.Ingress.AuthSecret)
+		if !opts.Ingress.Public && len(authSecret) == 0 {
+			authSecret = make([]byte, ingress.MinAuthSecretBytes)
+			if _, err := rand.Read(authSecret); err != nil {
+				return Sandbox{}, fmt.Errorf("sandbox: generate ingress auth secret: %w", err)
+			}
+		}
 		ingressRoute = ingress.Route{
 			SandboxID:      string(id),
 			ExposedPorts:   exposedPortSet,
 			Public:         opts.Ingress.Public,
-			AuthSecret:     slices.Clone(opts.Ingress.AuthSecret),
+			AuthSecret:     authSecret,
 			MaxConns:       opts.Ingress.MaxConns,
 			MaxBytesPerSec: opts.Ingress.MaxBytesPerSec,
 		}
 		if err := ingress.ValidateRoute(ingressRoute); err != nil {
 			return Sandbox{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
+		maxConns := ingressRoute.MaxConns
+		if maxConns == 0 {
+			maxConns = ingress.DefaultMaxConns
+		}
+		ingressSummary = &IngressSummary{
+			Public:         ingressRoute.Public,
+			MaxConns:       maxConns,
+			MaxBytesPerSec: ingressRoute.MaxBytesPerSec,
+		}
+		if !ingressRoute.Public {
+			ingressAuthSecret = slices.Clone(authSecret)
 		}
 		hasIngressRoute = true
 	}
@@ -530,6 +599,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		vsockPath         string
 		vsockCID          uint32
 		ingressRegistered bool
+		dbInserted        bool
 	)
 	defer func() {
 		if committed {
@@ -540,6 +610,9 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		}
 		cleanCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
+		if dbInserted && m.queries != nil {
+			_, _ = m.queries.DeleteSandbox(cleanCtx, string(id))
+		}
 		if agentCli != nil {
 			_ = agentCli.Close()
 		}
@@ -717,15 +790,19 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		ingressRegistered = true
 	}
 
-	hbCtx, hbCancel := context.WithCancel(context.Background())
-	hbDone := make(chan struct{})
-	go m.heartbeatLoop(hbCtx, hbDone, blk)
+	egressPolicyID := opts.EgressPolicyID
+	if egressPolicyID == "" && egressAtt != nil {
+		egressPolicyID = egressAtt.PolicyID
+	}
 
 	inst := &instance{
 		id:                id,
 		volumeID:          volID,
 		branch:            branch,
 		readOnly:          readOnly,
+		vcpuCount:         opts.VCPUCount,
+		memSizeMiB:        opts.MemSizeMiB,
+		egressPolicyID:    egressPolicyID,
 		workDir:           sbWorkDir,
 		vhostSocket:       blkSrv.SocketPath(),
 		vsockSocket:       vsockPath,
@@ -736,15 +813,31 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		exposedPortSet:    exposedPortSet,
 		ingressLimiter:    newBWTokenBucket(m.ingressRateBytesPS),
 		ingressRegistered: ingressRegistered,
+		ingressSummary:    ingressSummary,
+		ingressAuthSecret: ingressAuthSecret,
 		egressAtt:         egressAtt,
 		createdAt:         time.Now().UTC(),
 		blk:               blk,
 		blkServer:         blkSrv,
 		vm:                vmInst,
 		agent:             agentCli,
-		hbCancel:          hbCancel,
-		hbDone:            hbDone,
 	}
+
+	if m.queries != nil {
+		if _, err := m.queries.InsertSandbox(ctx, insertSandboxParams(inst.info())); err != nil {
+			if isUniqueViolation(err) {
+				return Sandbox{}, fmt.Errorf("%w: %s", ErrAlreadyExists, id)
+			}
+			return Sandbox{}, fmt.Errorf("sandbox: persist metadata: %w", err)
+		}
+		dbInserted = true
+	}
+
+	hbCtx, hbCancel := context.WithCancel(context.Background())
+	hbDone := make(chan struct{})
+	go m.heartbeatLoop(hbCtx, hbDone, blk)
+	inst.hbCancel = hbCancel
+	inst.hbDone = hbDone
 
 	m.mu.Lock()
 	if m.closed {
@@ -901,11 +994,34 @@ func (m *Manager) Get(ctx context.Context, id SandboxID) (Sandbox, error) {
 	if err := ctx.Err(); err != nil {
 		return Sandbox{}, err
 	}
-	inst, err := m.getInstance(id)
-	if err != nil {
+	if err := ValidateSandboxID(id); err != nil {
 		return Sandbox{}, err
 	}
-	return inst.info(), nil
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return Sandbox{}, ErrClosed
+	}
+	inst, exists := m.sandboxes[id]
+	m.mu.RUnlock()
+	if exists {
+		if inst == nil {
+			return Sandbox{}, ErrNotFound
+		}
+		return inst.info(), nil
+	}
+	if m.queries == nil {
+		return Sandbox{}, ErrNotFound
+	}
+	row, err := m.queries.GetSandbox(ctx, string(id))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Sandbox{}, ErrNotFound
+		}
+		return Sandbox{}, err
+	}
+	return sandboxFromRow(row), nil
 }
 
 func (m *Manager) List(ctx context.Context) ([]Sandbox, error) {
@@ -936,6 +1052,150 @@ func (m *Manager) List(ctx context.Context) ([]Sandbox, error) {
 		return cmp.Compare(a.ID, b.ID)
 	})
 	return out, nil
+}
+
+func (m *Manager) ListSandboxes(ctx context.Context, opts ListOptions) ([]Sandbox, error) {
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !opts.IncludeStopped || m.queries == nil {
+		m.mu.RLock()
+		if m.closed {
+			m.mu.RUnlock()
+			return nil, ErrClosed
+		}
+		insts := make([]*instance, 0, len(m.sandboxes))
+		for _, inst := range m.sandboxes {
+			if inst != nil {
+				insts = append(insts, inst)
+			}
+		}
+		m.mu.RUnlock()
+
+		out := make([]Sandbox, 0, len(insts))
+		for _, inst := range insts {
+			out = append(out, inst.info())
+		}
+		sortSandboxesByCreatedDesc(out)
+		return out, nil
+	}
+
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return nil, ErrClosed
+	}
+
+	rows, err := m.queries.ListSandboxes(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return nil, ErrClosed
+	}
+	liveByID := make(map[SandboxID]Sandbox, len(m.sandboxes))
+	for id, inst := range m.sandboxes {
+		if inst != nil {
+			liveByID[id] = inst.info()
+		}
+	}
+	m.mu.RUnlock()
+
+	out := make([]Sandbox, 0, len(rows)+len(liveByID))
+	for _, row := range rows {
+		id := SandboxID(row.ID)
+		if liveSB, ok := liveByID[id]; ok {
+			out = append(out, liveSB)
+			delete(liveByID, id)
+			continue
+		}
+		out = append(out, sandboxFromRow(row))
+	}
+	for _, liveSB := range liveByID {
+		out = append(out, liveSB)
+	}
+	sortSandboxesByCreatedDesc(out)
+	return out, nil
+}
+
+func (m *Manager) MintIngressToken(ctx context.Context, id SandboxID, ttl time.Duration) (IngressToken, error) {
+	if ctx == nil {
+		return IngressToken{}, ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return IngressToken{}, err
+	}
+	if err := ValidateSandboxID(id); err != nil {
+		return IngressToken{}, err
+	}
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return IngressToken{}, ErrClosed
+	}
+	inst, exists := m.sandboxes[id]
+	m.mu.RUnlock()
+
+	if !exists {
+		if m.queries != nil {
+			row, err := m.queries.GetSandbox(ctx, string(id))
+			if err == nil {
+				return IngressToken{}, fmt.Errorf("%w: sandbox %s is %s", ErrNotRunning, id, row.Status)
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return IngressToken{}, err
+			}
+		}
+		return IngressToken{}, ErrNotFound
+	}
+	if inst == nil {
+		return IngressToken{}, ErrNotFound
+	}
+
+	inst.commitMu.Lock()
+	destroyed := inst.destroyed
+	inst.commitMu.Unlock()
+	if destroyed {
+		return IngressToken{}, ErrNotRunning
+	}
+
+	if len(inst.exposedPorts) == 0 || inst.ingressSummary == nil {
+		return IngressToken{}, fmt.Errorf("%w: sandbox %s does not have ingress configured", ErrInvalidInput, id)
+	}
+	if inst.ingressSummary.Public {
+		return IngressToken{}, fmt.Errorf("%w: sandbox %s ingress is public", ErrInvalidInput, id)
+	}
+	if len(inst.ingressAuthSecret) < ingress.MinAuthSecretBytes {
+		return IngressToken{}, fmt.Errorf("%w: sandbox %s has no private ingress auth secret", ErrInvalidInput, id)
+	}
+
+	if ttl <= 0 {
+		ttl = defaultIngressTokenTTL
+	}
+	now := time.Now().UTC()
+	expiresAt := now.Add(ttl).Truncate(time.Second)
+	if !expiresAt.After(now) {
+		expiresAt = now.Truncate(time.Second).Add(time.Second)
+	}
+
+	tok, err := ingress.SignToken(inst.ingressAuthSecret, string(inst.id), expiresAt)
+	if err != nil {
+		return IngressToken{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	return IngressToken{
+		Token:        tok,
+		ExpiresAt:    expiresAt,
+		SandboxID:    inst.id,
+		ExposedPorts: slices.Clone(inst.exposedPorts),
+	}, nil
 }
 
 func (m *Manager) BlockDevice(id SandboxID) (*volume.BlockMount, error) {
@@ -1222,12 +1482,14 @@ func (m *Manager) Destroy(ctx context.Context, id SandboxID) error {
 }
 
 func (m *Manager) teardownInstance(ctx context.Context, inst *instance) error {
+	stoppedAt := time.Now().UTC()
 	inst.commitMu.Lock()
 	if inst.destroyed {
 		inst.commitMu.Unlock()
 		return nil
 	}
 	inst.destroyed = true
+	inst.stoppedAt = stoppedAt
 	inst.commitMu.Unlock()
 
 	if inst.ingressRegistered && m.ingressStore != nil {
@@ -1283,6 +1545,14 @@ func (m *Manager) teardownInstance(ctx context.Context, inst *instance) error {
 	}
 	if inst.vsockCID >= 3 && m.cids != nil {
 		m.cids.release(inst.vsockCID)
+	}
+	if m.queries != nil {
+		if _, err := m.queries.MarkSandboxStopped(cleanCtx, sqlcgen.MarkSandboxStoppedParams{
+			ID:          string(inst.id),
+			StoppedAtNs: stoppedAt.UnixNano(),
+		}); err != nil {
+			recordErr(err)
+		}
 	}
 	return firstErr
 }

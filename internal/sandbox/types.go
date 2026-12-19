@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/sandbox/agentproto"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
@@ -24,6 +25,8 @@ func (f ImageResolverFunc) Resolve(ctx context.Context, imageRef string) (volume
 }
 
 type Options struct {
+	DB                     *pgxpool.Pool
+	SkipMigrate            bool
 	Volumes                volume.Store
 	Egress                 egress.Manager
 	Ingress                ingress.RouteStore
@@ -33,6 +36,23 @@ type Options struct {
 	WorkDir                string
 	LeaseTTL               time.Duration
 	IngressRateBytesPerSec int64
+}
+
+type IngressSummary struct {
+	Public         bool
+	MaxConns       int
+	MaxBytesPerSec int64
+}
+
+type ListOptions struct {
+	IncludeStopped bool
+}
+
+type IngressToken struct {
+	Token        string
+	ExpiresAt    time.Time
+	SandboxID    SandboxID
+	ExposedPorts []uint16
 }
 
 type IngressOptions struct {
@@ -109,17 +129,22 @@ const (
 )
 
 type Sandbox struct {
-	ID           SandboxID
-	Status       Status
-	VolumeID     volume.VolumeID
-	Branch       string
-	BaseCommitID volume.CommitID
-	BaseLayerID  layer.LayerID
-	MountID      volume.MountID
-	ReadOnly     bool
-	WorkDir      string
-	VhostSocket  string
-	ExposedPorts []uint16
-	Egress       *egress.Attachment
-	CreatedAt    time.Time
+	ID             SandboxID
+	Status         Status
+	VolumeID       volume.VolumeID
+	Branch         string
+	BaseCommitID   volume.CommitID
+	BaseLayerID    layer.LayerID
+	MountID        volume.MountID
+	ReadOnly       bool
+	VCPUCount      int
+	MemSizeMiB     int
+	EgressPolicyID egress.PolicyID
+	WorkDir        string
+	VhostSocket    string
+	ExposedPorts   []uint16
+	Ingress        *IngressSummary
+	Egress         *egress.Attachment
+	CreatedAt      time.Time
+	StoppedAt      time.Time
 }
