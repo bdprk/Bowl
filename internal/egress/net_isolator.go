@@ -33,6 +33,8 @@ type NetIsolator interface {
 type TAPIsolatorOptions struct {
 	BaseCIDR   string
 	NamePrefix string
+	OwnerUID   int
+	OwnerGID   int
 }
 
 type SubnetAllocator struct {

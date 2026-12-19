@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -126,9 +128,29 @@ func TestVsockRejectsNonHostCID(t *testing.T) {
 
 func TestExecOutputBounded(t *testing.T) {
 	h := newAgentHandler()
-	if h.effectiveMaxOutputBytes() != agentproto.MaxFrameSize/2 {
-		t.Fatalf("default maxOutputBytes = %d, want %d", h.effectiveMaxOutputBytes(), agentproto.MaxFrameSize/2)
+	if h.effectiveMaxOutputBytes() != maxExecOutput {
+		t.Fatalf("default maxOutputBytes = %d, want %d", h.effectiveMaxOutputBytes(), maxExecOutput)
 	}
+
+	maxResp := agentproto.ExecResponse{
+		Stdout: bytes.Repeat([]byte("a"), maxExecOutput),
+		Stderr: bytes.Repeat([]byte("b"), maxExecOutput),
+	}
+	rawResult, err := json.Marshal(maxResp)
+	if err != nil {
+		t.Fatalf("marshal max ExecResponse: %v", err)
+	}
+	envBytes, err := json.Marshal(agentproto.Response{ID: 1, Result: rawResult})
+	if err != nil {
+		t.Fatalf("marshal max Response envelope: %v", err)
+	}
+	if len(envBytes) > agentproto.MaxFrameSize {
+		t.Fatalf("encoded max ExecResponse frame size = %d exceeds MaxFrameSize %d", len(envBytes), agentproto.MaxFrameSize)
+	}
+	if err := agentproto.WriteFrame(io.Discard, envBytes); err != nil {
+		t.Fatalf("WriteFrame max ExecResponse: %v", err)
+	}
+
 	h.maxOutputBytes = 64
 
 	resp, err := h.Exec(context.Background(), agentproto.ExecRequest{

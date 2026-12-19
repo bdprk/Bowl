@@ -956,3 +956,78 @@ func TestIngressResponseHeaderTimeoutAndMaxHeaderBytes(t *testing.T) {
 		t.Fatalf("NewHTTPServer defaults mismatch: %+v", srv)
 	}
 }
+
+func TestIngressUnregisterPoolRaceNoLeak(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(backend.Close)
+
+	store := NewMemoryRouteStore()
+	route := Route{
+		SandboxID:    "sbrace",
+		ExposedPorts: map[uint16]struct{}{8080: {}},
+		Public:       true,
+	}
+	if err := store.Register(route); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	proxy, err := NewProxy(ServerOptions{
+		SandboxDomain:     testSandboxDomain,
+		Store:             store,
+		Dialer:            newStaticDialer(map[string]string{"sbrace:8080": backend.Listener.Addr().String()}),
+		AllowInsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	t.Cleanup(proxy.Close)
+
+	store.Unregister("sbrace")
+	if pool := proxy.getOrCreatePool(route); pool != nil {
+		t.Fatalf("expected nil pool for unregistered sandbox, got %+v", pool)
+	}
+	proxy.mu.Lock()
+	leaked := len(proxy.pools)
+	proxy.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("expected 0 pools after unregistered getOrCreatePool, got %d", leaked)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					req := httptest.NewRequest(http.MethodGet, "http://8080-sbrace.sandbox.example.com/", nil)
+					rec := httptest.NewRecorder()
+					proxy.ServeHTTP(rec, req)
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 100; i++ {
+		if err := store.Register(route); err != nil {
+			t.Fatalf("Register iter %d: %v", i, err)
+		}
+		store.Unregister("sbrace")
+	}
+	close(stop)
+	wg.Wait()
+	store.Unregister("sbrace")
+
+	proxy.mu.Lock()
+	remaining := len(proxy.pools)
+	proxy.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 pools after concurrent ServeHTTP + Unregister, got %d", remaining)
+	}
+}

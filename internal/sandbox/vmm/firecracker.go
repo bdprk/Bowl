@@ -53,6 +53,8 @@ type FirecrackerOptions struct {
 
 type RuntimePaths struct {
 	UseJailer       bool
+	UID             int
+	GID             int
 	ChrootDir       string
 	HostRootfsSock  string
 	GuestRootfsSock string
@@ -99,6 +101,8 @@ func (d *FirecrackerDriver) SandboxRuntimePaths(sandboxID string) RuntimePaths {
 	chrootRoot := filepath.Join(d.opts.ChrootBaseDir, execName, sandboxID, "root")
 	return RuntimePaths{
 		UseJailer:       true,
+		UID:             d.opts.UID,
+		GID:             d.opts.GID,
 		ChrootDir:       chrootRoot,
 		HostRootfsSock:  filepath.Join(chrootRoot, "blk.sock"),
 		GuestRootfsSock: "/blk.sock",
@@ -191,7 +195,9 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 		if err := os.MkdirAll(paths.ChrootDir, 0o750); err != nil {
 			return nil, fmt.Errorf("create jailer chroot dir: %w", err)
 		}
-		if err := os.MkdirAll(filepath.Join(paths.ChrootDir, "run"), 0o750); err != nil {
+		runDir := filepath.Join(paths.ChrootDir, "run")
+		if err := os.MkdirAll(runDir, 0o750); err != nil {
+			_ = os.RemoveAll(chrootInstanceDir)
 			return nil, fmt.Errorf("create jailer chroot run dir: %w", err)
 		}
 		stagedKernel := filepath.Join(paths.ChrootDir, "vmlinux")
@@ -203,6 +209,10 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 		var err error
 		apiRootfsSock, err = resolveChrootSocketPath(paths.ChrootDir, cfg.RootfsVhostSocket)
 		if err != nil {
+			_ = os.RemoveAll(chrootInstanceDir)
+			return nil, err
+		}
+		if err := prepareJailerPermissions(paths.ChrootDir, runDir, cfg.RootfsVhostSocket, d.opts.UID, d.opts.GID, os.Geteuid() == 0, os.Chown); err != nil {
 			_ = os.RemoveAll(chrootInstanceDir)
 			return nil, err
 		}
@@ -368,8 +378,10 @@ func (d *FirecrackerDriver) buildJailerArgs(sandboxID string) []string {
 
 func stageReadOnlyFile(src, dst string) error {
 	_ = os.Remove(dst)
-	if err := os.Link(src, dst); err == nil {
-		return nil
+	if info, err := os.Stat(src); err == nil && info.Mode().Perm()&0o004 != 0 {
+		if err := os.Link(src, dst); err == nil {
+			return nil
+		}
 	}
 	in, err := os.Open(src)
 	if err != nil {
@@ -385,9 +397,38 @@ func stageReadOnlyFile(src, dst string) error {
 		_ = os.Remove(dst)
 		return err
 	}
+	if err := out.Chmod(0o444); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(dst)
 		return err
+	}
+	return nil
+}
+
+func prepareJailerPermissions(chrootDir, runDir, rootfsSock string, uid, gid int, isRoot bool, chownFn func(string, int, int) error) error {
+	hostSock := rootfsSock != "" && rootfsSock != "/blk.sock"
+	if hostSock {
+		if err := os.Chmod(rootfsSock, 0o660); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("chmod jailer rootfs socket: %w", err)
+		}
+	}
+	if !isRoot {
+		return nil
+	}
+	if err := chownFn(chrootDir, -1, gid); err != nil {
+		return fmt.Errorf("chown jailer chroot dir: %w", err)
+	}
+	if err := chownFn(runDir, uid, gid); err != nil {
+		return fmt.Errorf("chown jailer chroot run dir: %w", err)
+	}
+	if hostSock {
+		if err := chownFn(rootfsSock, -1, gid); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("chown jailer rootfs socket: %w", err)
+		}
 	}
 	return nil
 }

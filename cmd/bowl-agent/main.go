@@ -27,7 +27,7 @@ const (
 	defaultCACertPath       = "/run/bowl-egress-ca.pem"
 	IngressPort             = agentproto.IngressPort
 	vmaddrCIDHost    uint32 = 2
-	maxExecOutput           = agentproto.MaxFrameSize / 2
+	maxExecOutput           = ((agentproto.MaxFrameSize - (64 << 10)) * 3 / 4) / 2
 	maxIngressLine          = 64
 	ingressHandshakeTimeout = 5 * time.Second
 	ingressDialTimeout      = 3 * time.Second

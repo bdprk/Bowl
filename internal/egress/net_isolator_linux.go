@@ -42,6 +42,8 @@ type tapEntry struct {
 
 type LinuxTAPIsolator struct {
 	prefix    string
+	ownerUID  int
+	ownerGID  int
 	allocator *SubnetAllocator
 	rulesMap  *ebpf.Map
 	prog      *ebpf.Program
@@ -58,6 +60,9 @@ func NewTAPIsolator(opts TAPIsolatorOptions) (NetIsolator, error) {
 	}
 	if len(prefix) > 8 {
 		return nil, fmt.Errorf("%w: TAP name prefix %q exceeds 8 characters", ErrInvalidInput, prefix)
+	}
+	if opts.OwnerUID < 0 || opts.OwnerGID < 0 {
+		return nil, fmt.Errorf("%w: TAP owner UID/GID must be >= 0", ErrInvalidInput)
 	}
 	alloc, err := NewSubnetAllocator(opts.BaseCIDR)
 	if err != nil {
@@ -78,6 +83,8 @@ func NewTAPIsolator(opts TAPIsolatorOptions) (NetIsolator, error) {
 
 	return &LinuxTAPIsolator{
 		prefix:    prefix,
+		ownerUID:  opts.OwnerUID,
+		ownerGID:  opts.OwnerGID,
 		allocator: alloc,
 		rulesMap:  rulesMap,
 		prog:      prog,
@@ -109,7 +116,7 @@ func (t *LinuxTAPIsolator) Setup(ctx context.Context, sandboxID string) (Network
 		return NetworkAllocation{}, err
 	}
 
-	if err := createPersistentTAP(devName); err != nil {
+	if err := createPersistentTAP(devName, t.ownerUID, t.ownerGID); err != nil {
 		t.allocator.Release(sandboxID)
 		return NetworkAllocation{}, err
 	}
@@ -350,7 +357,7 @@ func isPrefixedSlotName(name, prefix string) bool {
 	return true
 }
 
-func createPersistentTAP(devName string) error {
+func createPersistentTAP(devName string, ownerUID, ownerGID int) error {
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("egress: open /dev/net/tun: %w", err)
@@ -364,8 +371,25 @@ func createPersistentTAP(devName string) error {
 	if err := ioctlPtr(fd, unix.TUNSETIFF, unsafe.Pointer(&ifr)); err != nil {
 		return fmt.Errorf("egress: TUNSETIFF %s: %w", devName, err)
 	}
+	if err := applyTAPOwnership(fd, devName, ownerUID, ownerGID, unix.IoctlSetInt); err != nil {
+		return err
+	}
 	if err := unix.IoctlSetInt(fd, unix.TUNSETPERSIST, 1); err != nil {
 		return fmt.Errorf("egress: TUNSETPERSIST %s: %w", devName, err)
+	}
+	return nil
+}
+
+func applyTAPOwnership(fd int, devName string, ownerUID, ownerGID int, ioctlSetInt func(int, uint, int) error) error {
+	if ownerUID > 0 {
+		if err := ioctlSetInt(fd, unix.TUNSETOWNER, ownerUID); err != nil {
+			return fmt.Errorf("egress: TUNSETOWNER %s uid=%d: %w", devName, ownerUID, err)
+		}
+	}
+	if ownerGID > 0 {
+		if err := ioctlSetInt(fd, unix.TUNSETGROUP, ownerGID); err != nil {
+			return fmt.Errorf("egress: TUNSETGROUP %s gid=%d: %w", devName, ownerGID, err)
+		}
 	}
 	return nil
 }
@@ -612,13 +636,47 @@ func encodeNLAttrU32(attrType uint16, v uint32) []byte {
 }
 
 func sendNetlinkAndWaitAck(fd int, msg []byte) error {
-	if err := unix.Sendto(fd, msg, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		return err
+	return sendNetlinkAndWaitAckOps(
+		fd,
+		msg,
+		func(fd int, p []byte) error {
+			return unix.Sendto(fd, p, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK})
+		},
+		func(fd int, p []byte) (int, error) {
+			n, _, err := unix.Recvfrom(fd, p, 0)
+			return n, err
+		},
+	)
+}
+
+func sendNetlinkAndWaitAckOps(
+	fd int,
+	msg []byte,
+	sendFn func(int, []byte) error,
+	recvFn func(int, []byte) (int, error),
+) error {
+	for {
+		err := sendFn(fd, msg)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
 	var resp [4096]byte
-	n, _, err := unix.Recvfrom(fd, resp[:], 0)
-	if err != nil {
-		return err
+	var n int
+	for {
+		var err error
+		n, err = recvFn(fd, resp[:])
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
 	if n < 20 {
 		return fmt.Errorf("short netlink response (%d bytes)", n)

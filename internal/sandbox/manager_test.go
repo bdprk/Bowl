@@ -300,6 +300,112 @@ type stubVolumeStore struct {
 	volume.Store
 }
 
+func (stubVolumeStore) GetVolume(_ context.Context, id volume.VolumeID) (volume.Volume, error) {
+	return volume.Volume{ID: id, Kind: volume.VolumeKindRootfs, DefaultBranch: "main"}, nil
+}
+
+func (stubVolumeStore) OpenBlockMount(_ context.Context, _ volume.AcquireMountOptions) (*volume.BlockMount, error) {
+	return nil, nil
+}
+
+type fakeSockBlockServer struct {
+	sockPath string
+}
+
+func (s *fakeSockBlockServer) SocketPath() string { return s.sockPath }
+func (s *fakeSockBlockServer) Close() error {
+	_ = os.Remove(s.sockPath)
+	return nil
+}
+
+type fakeSockBlockDriver struct{}
+
+func (fakeSockBlockDriver) Serve(_ context.Context, socketPath string, _ vhostblk.BlockBackend) (vhostblk.Server, error) {
+	if err := os.WriteFile(socketPath, nil, 0o600); err != nil {
+		return nil, err
+	}
+	return &fakeSockBlockServer{sockPath: socketPath}, nil
+}
+
+type failingJailerVMM struct {
+	chrootBase   string
+	observedMode os.FileMode
+	startErr     error
+}
+
+func (d *failingJailerVMM) Name() string { return "fake-jailer" }
+
+func (d *failingJailerVMM) SandboxRuntimePaths(sandboxID string) vmm.RuntimePaths {
+	chrootRoot := filepath.Join(d.chrootBase, "firecracker", sandboxID, "root")
+	return vmm.RuntimePaths{
+		UseJailer:       true,
+		UID:             1001,
+		GID:             1002,
+		ChrootDir:       chrootRoot,
+		HostRootfsSock:  filepath.Join(chrootRoot, "blk.sock"),
+		GuestRootfsSock: "/blk.sock",
+		HostVsockPath:   filepath.Join(chrootRoot, "vsock.sock"),
+		GuestVsockPath:  "/vsock.sock",
+		HostAPISockPath: filepath.Join(chrootRoot, "run", "firecracker.socket"),
+	}
+}
+
+func (d *failingJailerVMM) Start(_ context.Context, cfg vmm.StartConfig) (vmm.VM, error) {
+	if fi, err := os.Stat(cfg.RootfsVhostSocket); err == nil {
+		d.observedMode = fi.Mode().Perm()
+	}
+	return nil, d.startErr
+}
+
+func TestCreateJailerRollbackCleansChrootAndChmodsRootfsSock(t *testing.T) {
+	workDir, err := os.MkdirTemp("/tmp", "bowl-mgr-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp workDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	chrootBase, err := os.MkdirTemp("/tmp", "bowl-j-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp chrootBase: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(chrootBase) })
+
+	wantErr := errors.New("simulated start failure")
+	vmmDrv := &failingJailerVMM{
+		chrootBase: chrootBase,
+		startErr:   wantErr,
+	}
+
+	mgr, err := NewManager(Options{
+		Volumes:     stubVolumeStore{},
+		VMM:         vmmDrv,
+		BlockServer: fakeSockBlockDriver{},
+		WorkDir:     workDir,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	_, err = mgr.Create(context.Background(), CreateOptions{
+		ID: "sbj1",
+		Existing: &ExistingVolumeSpec{
+			VolumeID: "vol-1",
+			Branch:   "main",
+		},
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Create err = %v, want %v", err, wantErr)
+	}
+	if vmmDrv.observedMode != 0o660 {
+		t.Fatalf("blk.sock mode observed in VMM.Start = %o, want 0660", vmmDrv.observedMode)
+	}
+	chrootInstDir := filepath.Dir(vmmDrv.SandboxRuntimePaths("sbj1").ChrootDir)
+	if _, statErr := os.Stat(chrootInstDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected jailer chroot instance dir %q cleaned up on Create rollback, stat err=%v", chrootInstDir, statErr)
+	}
+}
+
 func TestSandboxesDirTightenedPermissions(t *testing.T) {
 	dir := t.TempDir()
 	mgr, err := NewManager(Options{

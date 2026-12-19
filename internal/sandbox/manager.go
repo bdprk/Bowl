@@ -473,15 +473,16 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 
 	committed := false
 	var (
-		blk       *volume.BlockMount
-		blkSrv    vhostblk.Server
-		egressAtt *egress.Attachment
-		vmInst    vmm.VM
-		agentCli  *agentproto.Client
-		sbWorkDir string
-		vhostSock string
-		vsockPath string
-		vsockCID  uint32
+		blk               *volume.BlockMount
+		blkSrv            vhostblk.Server
+		egressAtt         *egress.Attachment
+		vmInst            vmm.VM
+		agentCli          *agentproto.Client
+		sbWorkDir         string
+		chrootInstanceDir string
+		vhostSock         string
+		vsockPath         string
+		vsockCID          uint32
 	)
 	defer func() {
 		if committed {
@@ -512,6 +513,9 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		}
 		if sbWorkDir != "" {
 			_ = os.RemoveAll(sbWorkDir)
+		}
+		if chrootInstanceDir != "" {
+			_ = os.RemoveAll(chrootInstanceDir)
 		}
 		if vsockCID >= 3 {
 			m.cids.release(vsockCID)
@@ -550,6 +554,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		runtimePaths = prov.SandboxRuntimePaths(string(id))
 	}
 	if runtimePaths.UseJailer {
+		chrootInstanceDir = filepath.Dir(runtimePaths.ChrootDir)
 		if err := os.MkdirAll(runtimePaths.ChrootDir, 0o750); err != nil {
 			return Sandbox{}, err
 		}
@@ -575,6 +580,16 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	blkSrv, err = m.blockServer.Serve(ctx, vhostSock, blk)
 	if err != nil {
 		return Sandbox{}, err
+	}
+	if runtimePaths.UseJailer {
+		if err := os.Chmod(vhostSock, 0o660); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return Sandbox{}, fmt.Errorf("chmod jailer rootfs socket: %w", err)
+		}
+		if os.Geteuid() == 0 && runtimePaths.GID > 0 {
+			if err := os.Chown(vhostSock, -1, runtimePaths.GID); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return Sandbox{}, fmt.Errorf("chown jailer rootfs socket: %w", err)
+			}
+		}
 	}
 
 	if m.egressMgr != nil {

@@ -172,6 +172,11 @@ func (p *Proxy) getOrCreatePool(route Route) *sandboxPool {
 		}
 	}
 
+	if _, ok := p.store.Lookup(route.SandboxID); !ok {
+		p.mu.Unlock()
+		return nil
+	}
+
 	var readBucket, writeBucket *tokenBucket
 	if route.MaxBytesPerSec > 0 {
 		readBucket = newTokenBucket(route.MaxBytesPerSec)
@@ -275,6 +280,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pool := p.getOrCreatePool(route)
+	if pool == nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 	select {
 	case pool.sem <- struct{}{}:
 		defer func() { <-pool.sem }()

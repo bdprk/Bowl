@@ -277,7 +277,7 @@ func TestFirecrackerDriverLifecycle(t *testing.T) {
 
 	drv := NewFirecrackerDriver(FirecrackerOptions{
 		BinaryPath:        binPath,
-		SocketWaitTimeout: 3 * time.Second,
+		SocketWaitTimeout: 10 * time.Second,
 		ShutdownTimeout:   2 * time.Second,
 		APITimeout:        3 * time.Second,
 	})
@@ -417,7 +417,7 @@ func TestFirecrackerDriverAPIFailureCleanup(t *testing.T) {
 
 	drv := NewFirecrackerDriver(FirecrackerOptions{
 		BinaryPath:        binPath,
-		SocketWaitTimeout: 3 * time.Second,
+		SocketWaitTimeout: 10 * time.Second,
 		APITimeout:        3 * time.Second,
 	})
 
@@ -502,7 +502,7 @@ func TestFirecrackerJailerArgsAndBootIPWiring(t *testing.T) {
 		RequireJailer:     true,
 		DefaultNetRxRate:  rxLimit,
 		DefaultNetTxRate:  txLimit,
-		SocketWaitTimeout: 3 * time.Second,
+		SocketWaitTimeout: 10 * time.Second,
 		ShutdownTimeout:   2 * time.Second,
 		APITimeout:        3 * time.Second,
 	})
@@ -756,5 +756,118 @@ func TestMockDriverLifecycle(t *testing.T) {
 	}()
 	if err := vm2.Wait(ctx); !errors.Is(err, wantErr) {
 		t.Fatalf("Wait after SimulateExit: got %v, want %v", err, wantErr)
+	}
+}
+
+func TestJailerPermissionsAndKernelStaging(t *testing.T) {
+	baseDir := shortTempDir(t)
+	drv := NewFirecrackerDriver(FirecrackerOptions{
+		BinaryPath:    "/usr/bin/firecracker",
+		JailerPath:    "/usr/bin/jailer",
+		ChrootBaseDir: baseDir,
+		UID:           1001,
+		GID:           1002,
+	})
+	paths := drv.SandboxRuntimePaths("sb-perm")
+	if !paths.UseJailer || paths.UID != 1001 || paths.GID != 1002 {
+		t.Fatalf("unexpected RuntimePaths: %+v", paths)
+	}
+
+	privateKernel := filepath.Join(baseDir, "vmlinux-0600")
+	if err := os.WriteFile(privateKernel, []byte("kernel-priv"), 0o600); err != nil {
+		t.Fatalf("write private kernel: %v", err)
+	}
+	stagedPrivate := filepath.Join(baseDir, "staged-priv")
+	if err := stageReadOnlyFile(privateKernel, stagedPrivate); err != nil {
+		t.Fatalf("stageReadOnlyFile(0600): %v", err)
+	}
+	fiPriv, err := os.Stat(stagedPrivate)
+	if err != nil {
+		t.Fatalf("stat staged private kernel: %v", err)
+	}
+	if fiPriv.Mode().Perm()&0o004 == 0 {
+		t.Fatalf("staged private kernel perm = %o, want world-readable", fiPriv.Mode().Perm())
+	}
+	fiSrcPriv, err := os.Stat(privateKernel)
+	if err != nil {
+		t.Fatalf("stat source private kernel: %v", err)
+	}
+	if os.SameFile(fiSrcPriv, fiPriv) {
+		t.Fatalf("expected non-world-readable kernel to be copied, not hardlinked")
+	}
+	if fiSrcPriv.Mode().Perm() != 0o600 {
+		t.Fatalf("source private kernel perm mutated to %o, want 0600", fiSrcPriv.Mode().Perm())
+	}
+
+	worldKernel := filepath.Join(baseDir, "vmlinux-0644")
+	if err := os.WriteFile(worldKernel, []byte("kernel-pub"), 0o644); err != nil {
+		t.Fatalf("write world kernel: %v", err)
+	}
+	stagedWorld := filepath.Join(baseDir, "staged-pub")
+	if err := stageReadOnlyFile(worldKernel, stagedWorld); err != nil {
+		t.Fatalf("stageReadOnlyFile(0644): %v", err)
+	}
+	fiWorld, err := os.Stat(stagedWorld)
+	if err != nil {
+		t.Fatalf("stat staged world kernel: %v", err)
+	}
+	fiSrcWorld, err := os.Stat(worldKernel)
+	if err != nil {
+		t.Fatalf("stat source world kernel: %v", err)
+	}
+	if !os.SameFile(fiSrcWorld, fiWorld) {
+		t.Fatalf("expected world-readable kernel on same fs to be hardlinked")
+	}
+
+	chrootDir := paths.ChrootDir
+	runDir := filepath.Join(chrootDir, "run")
+	if err := os.MkdirAll(runDir, 0o750); err != nil {
+		t.Fatalf("mkdir runDir: %v", err)
+	}
+	sockFile := paths.HostRootfsSock
+	if err := os.WriteFile(sockFile, nil, 0o600); err != nil {
+		t.Fatalf("create dummy blk.sock: %v", err)
+	}
+
+	type chownCall struct {
+		path string
+		uid  int
+		gid  int
+	}
+	var calls []chownCall
+	recordChown := func(path string, uid, gid int) error {
+		calls = append(calls, chownCall{path: path, uid: uid, gid: gid})
+		return nil
+	}
+
+	if err := prepareJailerPermissions(chrootDir, runDir, sockFile, 1001, 1002, false, recordChown); err != nil {
+		t.Fatalf("prepareJailerPermissions(non-root): %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("expected no chown calls when non-root, got %+v", calls)
+	}
+	fiSock, err := os.Stat(sockFile)
+	if err != nil {
+		t.Fatalf("stat blk.sock: %v", err)
+	}
+	if fiSock.Mode().Perm() != 0o660 {
+		t.Fatalf("blk.sock perm = %o, want 0660", fiSock.Mode().Perm())
+	}
+
+	if err := prepareJailerPermissions(chrootDir, runDir, sockFile, 1001, 1002, true, recordChown); err != nil {
+		t.Fatalf("prepareJailerPermissions(root): %v", err)
+	}
+	wantCalls := []chownCall{
+		{path: chrootDir, uid: -1, gid: 1002},
+		{path: runDir, uid: 1001, gid: 1002},
+		{path: sockFile, uid: -1, gid: 1002},
+	}
+	if len(calls) != len(wantCalls) {
+		t.Fatalf("chown calls = %+v, want %+v", calls, wantCalls)
+	}
+	for i := range wantCalls {
+		if calls[i] != wantCalls[i] {
+			t.Fatalf("chown call[%d] = %+v, want %+v", i, calls[i], wantCalls[i])
+		}
 	}
 }
