@@ -60,4 +60,16 @@ sql:
         emit_json_tags: false
         emit_empty_slices: true
         omit_unused_structs: true
+  - engine: "postgresql"
+    schema: "internal/sandbox/metadata/sql/migrations"
+    queries: "internal/sandbox/metadata/sql/queries"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "internal/sandbox/metadata/sqlcgen"
+        sql_package: "pgx/v5"
+        emit_interface: false
+        emit_json_tags: false
+        emit_empty_slices: true
+        omit_unused_structs: true
 
