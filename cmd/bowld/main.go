@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -548,22 +550,30 @@ func Run(ctx context.Context, cfg Config) error {
 	return app.Run(ctx)
 }
 
-func main() {
-	cfg, err := parseConfig(os.Args[1:], os.LookupEnv)
+func runMain(args []string, lookupEnv func(string) (string, bool), stdout, stderr io.Writer, runFn func(context.Context, Config) error) int {
+	cfg, err := parseConfigWithUsage(args, lookupEnv, stdout)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(2)
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 2
 	}
 	if err := cfg.Validate(); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 2
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := Run(ctx, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+	if err := runFn(ctx, cfg); err != nil {
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 1
 	}
+	return 0
+}
+
+func main() {
+	os.Exit(runMain(os.Args[1:], os.LookupEnv, os.Stdout, os.Stderr, Run))
 }

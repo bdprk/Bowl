@@ -50,7 +50,7 @@ func (a *app) newImagePullCmd() *cobra.Command {
 		}),
 	}
 	cmd.Flags().StringVar(&platform, "platform", "", "Target platform (e.g. linux/amd64)")
-	cmd.Flags().StringVar(&policy, "policy", "", "Pull policy (always, if-not-present, never)")
+	cmd.Flags().StringVar(&policy, "policy", "", "Pull policy (if_not_present, always)")
 	return cmd
 }
 

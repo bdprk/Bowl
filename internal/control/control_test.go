@@ -1778,6 +1778,103 @@ func TestSandboxesEgressAndTasksRoundTrip(t *testing.T) {
 	}
 }
 
+func TestExposeDefaultsPrivateIngress(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	volResp, err := h.tcpClient.CreateVolume(ctx, api.CreateVolumeRequest{
+		Name:     "expose-rootfs",
+		Kind:     "rootfs",
+		ImageRef: "alpine:3.20",
+	}, true)
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+
+	sb, err := h.tcpClient.CreateSandbox(ctx, api.CreateSandboxRequest{
+		ID:           "sb-expose-default",
+		Existing:     &api.ExistingVolumeSpec{VolumeID: volResp.Volume.ID, Branch: "main"},
+		ExposedPorts: []uint16{8080},
+	})
+	if err != nil {
+		t.Fatalf("CreateSandbox with --expose only: %v", err)
+	}
+	if sb.Ingress == nil || sb.Ingress.Public {
+		t.Fatalf("expected private ingress summary, got %+v", sb.Ingress)
+	}
+	route, ok := h.routeStore.Lookup(sb.ID)
+	if !ok || route.Public || len(route.AuthSecret) < ingress.MinAuthSecretBytes {
+		t.Fatalf("expected private ingress route with auto-generated secret, ok=%v route=%+v", ok, route)
+	}
+	tok, err := h.tcpClient.MintIngressToken(ctx, sb.ID, api.IngressTokenRequest{TTLSeconds: 60})
+	if err != nil || tok.Token == "" {
+		t.Fatalf("MintIngressToken on default private ingress: %+v err=%v", tok, err)
+	}
+
+	forked, err := h.tcpClient.ForkSandbox(ctx, sb.ID, api.ForkSandboxRequest{
+		NewBranch:    "fork/expose",
+		SandboxID:    "sb-fork-expose-default",
+		ExposedPorts: []uint16{9090},
+	})
+	if err != nil {
+		t.Fatalf("ForkSandbox with --expose only: %v", err)
+	}
+	if forked.Ingress == nil || forked.Ingress.Public {
+		t.Fatalf("expected private ingress summary on fork, got %+v", forked.Ingress)
+	}
+	forkTok, err := h.tcpClient.MintIngressToken(ctx, forked.ID, api.IngressTokenRequest{TTLSeconds: 60})
+	if err != nil || forkTok.Token == "" {
+		t.Fatalf("MintIngressToken on forked default private ingress: %+v err=%v", forkTok, err)
+	}
+}
+
+func TestPullPolicyAliases(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	if _, err := h.tcpClient.PullImage(ctx, api.PullImageRequest{
+		Ref:    "docker.io/library/alpine:3.20",
+		Policy: "if-not-present",
+	}); err != nil {
+		t.Fatalf("PullImage(if-not-present): %v", err)
+	}
+	if h.images.lastPullPolicy != oci.PullIfNotPresent {
+		t.Fatalf("PullImage(if-not-present) mapped to %q, want %q", h.images.lastPullPolicy, oci.PullIfNotPresent)
+	}
+
+	if _, err := h.tcpClient.PullImage(ctx, api.PullImageRequest{
+		Ref:    "docker.io/library/alpine:3.20",
+		Policy: "if_not_present",
+	}); err != nil {
+		t.Fatalf("PullImage(if_not_present): %v", err)
+	}
+	if h.images.lastPullPolicy != oci.PullIfNotPresent {
+		t.Fatalf("PullImage(if_not_present) mapped to %q, want %q", h.images.lastPullPolicy, oci.PullIfNotPresent)
+	}
+
+	_, err := h.tcpClient.PullImage(ctx, api.PullImageRequest{
+		Ref:    "docker.io/library/alpine:3.20",
+		Policy: "never",
+	})
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || apiErr.Code != api.CodeInvalidInput {
+		t.Fatalf("PullImage(never) = %v, want 400 invalid_input", err)
+	}
+
+	h.images.lastPullPolicy = ""
+	if _, err := h.tcpClient.CreateVolume(ctx, api.CreateVolumeRequest{
+		Name:       "vol-pull-alias",
+		Kind:       "rootfs",
+		ImageRef:   "docker.io/library/alpine:3.20",
+		PullPolicy: "if-not-present",
+	}, false); err != nil {
+		t.Fatalf("CreateVolume(if-not-present): %v", err)
+	}
+	if h.images.lastPullPolicy != oci.PullIfNotPresent {
+		t.Fatalf("CreateVolume(if-not-present) mapped to %q, want %q", h.images.lastPullPolicy, oci.PullIfNotPresent)
+	}
+}
+
 func TestErrorMappingCoverage(t *testing.T) {
 	cases := []struct {
 		name       string

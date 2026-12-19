@@ -99,6 +99,10 @@ func envInt(lookup func(string) (string, bool), key string, fallback int) (int, 
 }
 
 func parseConfig(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
+	return parseConfigWithUsage(args, lookupEnv, io.Discard)
+}
+
+func parseConfigWithUsage(args []string, lookupEnv func(string) (string, bool), usageOut io.Writer) (Config, error) {
 	disableEgressDefault, err := envBool(lookupEnv, "BOWL_DISABLE_EGRESS", false)
 	if err != nil {
 		return Config{}, err
@@ -172,6 +176,10 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool)) (Config, 
 	fs.StringVar(&cfg.TAPPrefix, "tap-prefix", cfg.TAPPrefix, "TAP interface name prefix")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) && usageOut != nil {
+			fs.SetOutput(usageOut)
+			fs.Usage()
+		}
 		return Config{}, err
 	}
 	if fs.NArg() > 0 {

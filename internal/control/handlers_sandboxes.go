@@ -67,6 +67,16 @@ func ingressOptionsFromAPI(cfg *api.IngressConfig) *sandbox.IngressOptions {
 	}
 }
 
+func resolveIngressOptions(exposedPorts []uint16, cfg *api.IngressConfig) *sandbox.IngressOptions {
+	if cfg != nil {
+		return ingressOptionsFromAPI(cfg)
+	}
+	if len(exposedPorts) > 0 {
+		return &sandbox.IngressOptions{}
+	}
+	return nil
+}
+
 func (h *httpServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	if err := h.requireSandboxes(); err != nil {
 		writeError(w, err)
@@ -88,7 +98,7 @@ func (h *httpServer) handleCreateSandbox(w http.ResponseWriter, r *http.Request)
 		KernelBootArgs: req.KernelBootArgs,
 		AgentPort:      req.AgentPort,
 		ExposedPorts:   slices.Clone(req.ExposedPorts),
-		Ingress:        ingressOptionsFromAPI(req.Ingress),
+		Ingress:        resolveIngressOptions(req.ExposedPorts, req.Ingress),
 		Env:            req.Env,
 	}
 	if req.Existing != nil {
@@ -249,7 +259,7 @@ func (h *httpServer) handleForkSandbox(w http.ResponseWriter, r *http.Request) {
 		KernelBootArgs: req.KernelBootArgs,
 		AgentPort:      req.AgentPort,
 		ExposedPorts:   slices.Clone(req.ExposedPorts),
-		Ingress:        ingressOptionsFromAPI(req.Ingress),
+		Ingress:        resolveIngressOptions(req.ExposedPorts, req.Ingress),
 		Env:            req.Env,
 	})
 	if err != nil {

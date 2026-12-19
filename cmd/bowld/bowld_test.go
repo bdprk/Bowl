@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
+	"flag"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -247,5 +250,44 @@ func TestStartServersUDSTCPAndGracefulShutdown(t *testing.T) {
 	}
 	if _, err := StartServers(Config{UnixSocket: regularFile}, http.NewServeMux(), nil, nil); err == nil {
 		t.Fatalf("expected error refusing to overwrite non-socket file")
+	}
+}
+
+func TestHelpFlagOutputsUsageAndExitsZero(t *testing.T) {
+	emptyEnv := func(string) (string, bool) { return "", false }
+	noopRun := func(context.Context, Config) error {
+		t.Fatalf("Run should not be called on help or flag error")
+		return nil
+	}
+
+	for _, helpArg := range []string{"-h", "--help"} {
+		t.Run(helpArg, func(t *testing.T) {
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+			code := runMain([]string{helpArg}, emptyEnv, &stdout, &stderr, noopRun)
+			if code != 0 {
+				t.Fatalf("runMain(%q) = %d, want 0 (stderr=%q)", helpArg, code, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("expected empty stderr for %s, got %q", helpArg, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "Usage of bowld:") || !strings.Contains(stdout.String(), "-database-url") {
+				t.Fatalf("expected usage text on stdout for %s, got %q", helpArg, stdout.String())
+			}
+		})
+	}
+
+	if _, err := parseConfig([]string{"-h"}, emptyEnv); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("parseConfig(-h) = %v, want flag.ErrHelp", err)
+	}
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := runMain([]string{"--no-such-flag"}, emptyEnv, &stdout, &stderr, noopRun)
+	if code != 2 {
+		t.Fatalf("runMain(--no-such-flag) = %d, want 2", code)
+	}
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "no-such-flag") {
+		t.Fatalf("unexpected invalid flag output: stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 }

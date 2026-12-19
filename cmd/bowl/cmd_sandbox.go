@@ -101,7 +101,7 @@ func (a *app) newSandboxCreateCmd() *cobra.Command {
 				}
 			}
 
-			if cmd.Flags().Changed("ingress-public") || cmd.Flags().Changed("ingress-max-conns") || cmd.Flags().Changed("ingress-max-bytes-per-sec") {
+			if len(ports) > 0 || cmd.Flags().Changed("ingress-public") || cmd.Flags().Changed("ingress-max-conns") || cmd.Flags().Changed("ingress-max-bytes-per-sec") {
 				req.Ingress = &api.IngressConfig{
 					Public:         ingressPublic,
 					MaxConns:       ingressMaxConns,
@@ -361,7 +361,7 @@ func (a *app) newSandboxForkCmd() *cobra.Command {
 				Env:              envMap,
 			}
 
-			if cmd.Flags().Changed("ingress-public") || cmd.Flags().Changed("ingress-max-conns") || cmd.Flags().Changed("ingress-max-bytes-per-sec") {
+			if len(ports) > 0 || cmd.Flags().Changed("ingress-public") || cmd.Flags().Changed("ingress-max-conns") || cmd.Flags().Changed("ingress-max-bytes-per-sec") {
 				req.Ingress = &api.IngressConfig{
 					Public:         ingressPublic,
 					MaxConns:       ingressMaxConns,

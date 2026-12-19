@@ -162,7 +162,7 @@ func (s *Service) CreateVolume(ctx context.Context, req api.CreateVolumeRequest,
 		}
 		var img oci.Image
 		switch strings.ToLower(strings.TrimSpace(req.PullPolicy)) {
-		case "", string(oci.PullIfNotPresent):
+		case "", string(oci.PullIfNotPresent), "if-not-present":
 			img, err = s.images.Pull(ctx, req.ImageRef, oci.PullOptions{
 				Platform: plat,
 				Policy:   oci.PullIfNotPresent,

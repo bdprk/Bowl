@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
@@ -325,6 +327,18 @@ func TestPostgresMetadataPersistenceReconciliationAndMintIngressToken(t *testing
 	if _, err := mgr1.MintIngressToken(ctx, sb1.ID, time.Minute); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("MintIngressToken(stopped in DB) = %v, want ErrNotRunning", err)
 	}
+	if _, err := mgr1.Exec(ctx, sb1.ID, ExecRequest{Command: "echo"}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Exec(stopped in DB) = %v, want ErrNotRunning", err)
+	}
+	if _, err := mgr1.Commit(ctx, sb1.ID, CommitOptions{}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Commit(stopped in DB) = %v, want ErrNotRunning", err)
+	}
+	if _, err := mgr1.Fork(ctx, sb1.ID, ForkOptions{NewBranch: "fork-stopped"}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Fork(stopped in DB) = %v, want ErrNotRunning", err)
+	}
+	if err := mgr1.Destroy(ctx, sb1.ID); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Destroy(stopped in DB) = %v, want ErrNotRunning", err)
+	}
 	if _, err := mgr1.MintIngressToken(ctx, "sb-does-not-exist", time.Minute); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("MintIngressToken(missing) = %v, want ErrNotFound", err)
 	}
@@ -390,6 +404,18 @@ func TestPostgresMetadataPersistenceReconciliationAndMintIngressToken(t *testing
 	if _, err := mgr2.MintIngressToken(ctx, sb2.ID, time.Minute); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("MintIngressToken(reconciled) = %v, want ErrNotRunning", err)
 	}
+	if _, err := mgr2.Exec(ctx, sb2.ID, ExecRequest{Command: "echo"}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Exec(reconciled) = %v, want ErrNotRunning", err)
+	}
+	if _, err := mgr2.Commit(ctx, sb2.ID, CommitOptions{}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Commit(reconciled) = %v, want ErrNotRunning", err)
+	}
+	if _, err := mgr2.Fork(ctx, sb2.ID, ForkOptions{NewBranch: "fork-reconciled"}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Fork(reconciled) = %v, want ErrNotRunning", err)
+	}
+	if err := mgr2.Destroy(ctx, sb2.ID); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Destroy(reconciled) = %v, want ErrNotRunning", err)
+	}
 
 	sb3, err := mgr2.Create(ctx, CreateOptions{
 		ID:       "sb-pg-3",
@@ -435,5 +461,136 @@ func TestPostgresMetadataPersistenceReconciliationAndMintIngressToken(t *testing
 	}
 	if _, err := mgr3.Get(ctx, "sb-boot-err"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("failed boot leaked DB row: Get err = %v, want ErrNotFound", err)
+	}
+}
+
+type fakeSandboxRow struct {
+	row *sqlcgen.SandboxSandbox
+}
+
+func (r fakeSandboxRow) Scan(dest ...any) error {
+	if r.row == nil {
+		return pgx.ErrNoRows
+	}
+	*(dest[0].(*string)) = r.row.ID
+	*(dest[1].(*string)) = r.row.Status
+	*(dest[2].(*string)) = r.row.VolumeID
+	*(dest[3].(*string)) = r.row.Branch
+	*(dest[4].(*string)) = r.row.BaseCommitID
+	*(dest[5].(*string)) = r.row.BaseLayerID
+	*(dest[6].(*string)) = r.row.MountID
+	*(dest[7].(*bool)) = r.row.ReadOnly
+	*(dest[8].(*int32)) = r.row.VcpuCount
+	*(dest[9].(*int32)) = r.row.MemSizeMib
+	*(dest[10].(*string)) = r.row.EgressPolicyID
+	*(dest[11].(*[]int32)) = r.row.ExposedPorts
+	*(dest[12].(*bool)) = r.row.IngressPublic
+	*(dest[13].(*int32)) = r.row.IngressMaxConns
+	*(dest[14].(*int64)) = r.row.IngressMaxBytesPerSec
+	*(dest[15].(*string)) = r.row.WorkDir
+	*(dest[16].(*string)) = r.row.VhostSocket
+	*(dest[17].(*int64)) = r.row.CreatedAtNs
+	*(dest[18].(*int64)) = r.row.StoppedAtNs
+	return nil
+}
+
+type fakeSandboxDB struct {
+	rows map[string]sqlcgen.SandboxSandbox
+}
+
+func (db *fakeSandboxDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func (db *fakeSandboxDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, errors.New("unexpected Query call")
+}
+
+func (db *fakeSandboxDB) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
+	if len(args) == 1 {
+		if id, ok := args[0].(string); ok {
+			if row, found := db.rows[id]; found {
+				cp := row
+				return fakeSandboxRow{row: &cp}
+			}
+		}
+	}
+	return fakeSandboxRow{}
+}
+
+func TestStoppedPersistedSandboxReturnsErrNotRunning(t *testing.T) {
+	ctx := context.Background()
+	workDir, err := os.MkdirTemp("/tmp", "bowl-stopped-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	mgr, err := NewManager(Options{
+		Volumes:     &stubVolumeStore{},
+		VMM:         vmm.NewMockDriver(),
+		BlockServer: fakeSockBlockDriver{},
+		WorkDir:     workDir,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	now := time.Now().UTC().UnixNano()
+	mgr.queries = sqlcgen.New(&fakeSandboxDB{
+		rows: map[string]sqlcgen.SandboxSandbox{
+			"sb-stopped-1": {
+				ID:          "sb-stopped-1",
+				Status:      string(StatusStopped),
+				VolumeID:    "vol-1",
+				Branch:      "main",
+				CreatedAtNs: now - int64(time.Minute),
+				StoppedAtNs: now,
+			},
+		},
+	})
+
+	got, err := mgr.Get(ctx, "sb-stopped-1")
+	if err != nil || got.Status != StatusStopped {
+		t.Fatalf("Get(stopped) = (%+v, %v), want StatusStopped", got, err)
+	}
+
+	if _, err := mgr.Exec(ctx, "sb-stopped-1", ExecRequest{Command: "echo"}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Exec(stopped) = %v, want ErrNotRunning", err)
+	}
+	if _, err := mgr.Commit(ctx, "sb-stopped-1", CommitOptions{}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Commit(stopped) = %v, want ErrNotRunning", err)
+	}
+	if _, err := mgr.Fork(ctx, "sb-stopped-1", ForkOptions{NewBranch: "fork-1"}); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Fork(stopped) = %v, want ErrNotRunning", err)
+	}
+	if err := mgr.Destroy(ctx, "sb-stopped-1"); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Destroy(stopped) = %v, want ErrNotRunning", err)
+	}
+	if _, err := mgr.DialIngress(ctx, "sb-stopped-1", 8080); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("DialIngress(stopped) = %v, want ErrNotRunning", err)
+	}
+	if _, err := mgr.MintIngressToken(ctx, "sb-stopped-1", time.Minute); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("MintIngressToken(stopped) = %v, want ErrNotRunning", err)
+	}
+
+	if _, err := mgr.Exec(ctx, "sb-missing-1", ExecRequest{Command: "echo"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Exec(missing) = %v, want ErrNotFound", err)
+	}
+	if _, err := mgr.Commit(ctx, "sb-missing-1", CommitOptions{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Commit(missing) = %v, want ErrNotFound", err)
+	}
+	if _, err := mgr.Fork(ctx, "sb-missing-1", ForkOptions{NewBranch: "fork-1"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Fork(missing) = %v, want ErrNotFound", err)
+	}
+	if err := mgr.Destroy(ctx, "sb-missing-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Destroy(missing) = %v, want ErrNotFound", err)
+	}
+	if _, err := mgr.DialIngress(ctx, "sb-missing-1", 8080); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DialIngress(missing) = %v, want ErrNotFound", err)
+	}
+	if _, err := mgr.MintIngressToken(ctx, "sb-missing-1", time.Minute); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MintIngressToken(missing) = %v, want ErrNotFound", err)
 	}
 }

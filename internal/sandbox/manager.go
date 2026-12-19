@@ -971,17 +971,35 @@ func (m *Manager) rollbackNewVolume(volID volume.VolumeID) {
 	_ = m.volumes.DeleteVolume(cleanCtx, volID)
 }
 
-func (m *Manager) getInstance(id SandboxID) (*instance, error) {
+func (m *Manager) lookupPersistedNotRunning(ctx context.Context, id SandboxID) error {
+	if m.queries == nil || ctx == nil {
+		return ErrNotFound
+	}
+	row, err := m.queries.GetSandbox(ctx, string(id))
+	if err == nil {
+		return fmt.Errorf("%w: sandbox %s is %s", ErrNotRunning, id, row.Status)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (m *Manager) getInstance(ctx context.Context, id SandboxID) (*instance, error) {
 	if err := ValidateSandboxID(id); err != nil {
 		return nil, err
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	if m.closed {
+		m.mu.RUnlock()
 		return nil, ErrClosed
 	}
 	inst, ok := m.sandboxes[id]
-	if !ok || inst == nil {
+	m.mu.RUnlock()
+	if !ok {
+		return nil, m.lookupPersistedNotRunning(ctx, id)
+	}
+	if inst == nil {
 		return nil, ErrNotFound
 	}
 	return inst, nil
@@ -1132,32 +1150,9 @@ func (m *Manager) MintIngressToken(ctx context.Context, id SandboxID, ttl time.D
 	if err := ctx.Err(); err != nil {
 		return IngressToken{}, err
 	}
-	if err := ValidateSandboxID(id); err != nil {
+	inst, err := m.getInstance(ctx, id)
+	if err != nil {
 		return IngressToken{}, err
-	}
-
-	m.mu.RLock()
-	if m.closed {
-		m.mu.RUnlock()
-		return IngressToken{}, ErrClosed
-	}
-	inst, exists := m.sandboxes[id]
-	m.mu.RUnlock()
-
-	if !exists {
-		if m.queries != nil {
-			row, err := m.queries.GetSandbox(ctx, string(id))
-			if err == nil {
-				return IngressToken{}, fmt.Errorf("%w: sandbox %s is %s", ErrNotRunning, id, row.Status)
-			}
-			if !errors.Is(err, pgx.ErrNoRows) {
-				return IngressToken{}, err
-			}
-		}
-		return IngressToken{}, ErrNotFound
-	}
-	if inst == nil {
-		return IngressToken{}, ErrNotFound
 	}
 
 	inst.commitMu.Lock()
@@ -1199,7 +1194,7 @@ func (m *Manager) MintIngressToken(ctx context.Context, id SandboxID, ttl time.D
 }
 
 func (m *Manager) BlockDevice(id SandboxID) (*volume.BlockMount, error) {
-	inst, err := m.getInstance(id)
+	inst, err := m.getInstance(nil, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1213,7 +1208,7 @@ func (m *Manager) Exec(ctx context.Context, id SandboxID, req ExecRequest) (Exec
 	if err := ctx.Err(); err != nil {
 		return ExecResponse{}, err
 	}
-	inst, err := m.getInstance(id)
+	inst, err := m.getInstance(ctx, id)
 	if err != nil {
 		return ExecResponse{}, err
 	}
@@ -1230,7 +1225,7 @@ func (m *Manager) DialIngress(ctx context.Context, id SandboxID, guestPort uint1
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	inst, err := m.getInstance(id)
+	inst, err := m.getInstance(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1340,7 +1335,7 @@ func (m *Manager) Commit(ctx context.Context, id SandboxID, opts CommitOptions) 
 	if err := ctx.Err(); err != nil {
 		return volume.Commit{}, err
 	}
-	inst, err := m.getInstance(id)
+	inst, err := m.getInstance(ctx, id)
 	if err != nil {
 		return volume.Commit{}, err
 	}
@@ -1393,7 +1388,7 @@ func (m *Manager) Fork(ctx context.Context, id SandboxID, opts ForkOptions) (San
 	if err := volume.ValidateRefName(opts.NewBranch); err != nil {
 		return Sandbox{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	inst, err := m.getInstance(id)
+	inst, err := m.getInstance(ctx, id)
 	if err != nil {
 		return Sandbox{}, err
 	}
@@ -1471,7 +1466,11 @@ func (m *Manager) Destroy(ctx context.Context, id SandboxID) error {
 
 	m.mu.Lock()
 	inst, ok := m.sandboxes[id]
-	if !ok || inst == nil {
+	if !ok {
+		m.mu.Unlock()
+		return m.lookupPersistedNotRunning(ctx, id)
+	}
+	if inst == nil {
 		m.mu.Unlock()
 		return ErrNotFound
 	}

@@ -33,7 +33,7 @@ func (h *httpServer) handlePullImage(w http.ResponseWriter, r *http.Request) {
 	}
 	var policy oci.PullPolicy
 	switch strings.ToLower(strings.TrimSpace(req.Policy)) {
-	case "", string(oci.PullIfNotPresent):
+	case "", string(oci.PullIfNotPresent), "if-not-present":
 		policy = oci.PullIfNotPresent
 	case string(oci.PullAlways):
 		policy = oci.PullAlways

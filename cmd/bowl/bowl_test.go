@@ -776,3 +776,73 @@ func TestFullCommandTreeRouting(t *testing.T) {
 		t.Fatalf("expected %d HTTP requests, got %d", len(commands), len(seen))
 	}
 }
+
+func TestSandboxExposeSetsPrivateIngressDefault(t *testing.T) {
+	var createReqs []api.CreateSandboxRequest
+	var forkReqs []api.ForkSandboxRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			var req api.CreateSandboxRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			createReqs = append(createReqs, req)
+			writeJSONResp(w, http.StatusCreated, api.SandboxInfo{ID: "sb-1", Status: "running", VolumeID: "vol-1", Branch: "main"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes/sb-1/fork":
+			var req api.ForkSandboxRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			forkReqs = append(forkReqs, req)
+			writeJSONResp(w, http.StatusCreated, api.SandboxInfo{ID: "sb-2", Status: "running", VolumeID: "vol-1", Branch: req.NewBranch})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	env := map[string]string{"BOWL_HOST": srv.URL}
+
+	code, _, stderr := runCLI(t, []string{"sb", "create", "--volume", "vol-1", "--branch", "main", "--expose", "8080"}, nil, env)
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("sb create --expose failed: code=%d stderr=%q", code, stderr)
+	}
+	code, _, stderr = runCLI(t, []string{"sb", "create", "--volume", "vol-1", "--branch", "main"}, nil, env)
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("sb create without --expose failed: code=%d stderr=%q", code, stderr)
+	}
+	code, _, stderr = runCLI(t, []string{"sb", "fork", "sb-1", "--branch", "fork-1", "--expose", "8080"}, nil, env)
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("sb fork --expose failed: code=%d stderr=%q", code, stderr)
+	}
+	code, _, stderr = runCLI(t, []string{"sb", "fork", "sb-1", "--branch", "fork-2"}, nil, env)
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("sb fork without --expose failed: code=%d stderr=%q", code, stderr)
+	}
+
+	if len(createReqs) != 2 {
+		t.Fatalf("expected 2 create requests, got %d", len(createReqs))
+	}
+	if createReqs[0].Ingress == nil || createReqs[0].Ingress.Public {
+		t.Fatalf("expected non-nil private Ingress on sb create --expose, got %+v", createReqs[0].Ingress)
+	}
+	if createReqs[1].Ingress != nil {
+		t.Fatalf("expected nil Ingress on sb create without --expose, got %+v", createReqs[1].Ingress)
+	}
+
+	if len(forkReqs) != 2 {
+		t.Fatalf("expected 2 fork requests, got %d", len(forkReqs))
+	}
+	if forkReqs[0].Ingress == nil || forkReqs[0].Ingress.Public {
+		t.Fatalf("expected non-nil private Ingress on sb fork --expose, got %+v", forkReqs[0].Ingress)
+	}
+	if forkReqs[1].Ingress != nil {
+		t.Fatalf("expected nil Ingress on sb fork without --expose, got %+v", forkReqs[1].Ingress)
+	}
+
+	code, stdout, stderr := runCLI(t, []string{"img", "pull", "--help"}, nil, nil)
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("img pull --help failed: code=%d stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, "Pull policy (if_not_present, always)") {
+		t.Fatalf("unexpected img pull --help policy text: %q", stdout)
+	}
+}
