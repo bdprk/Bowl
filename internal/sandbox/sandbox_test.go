@@ -961,12 +961,12 @@ func TestEgressPolicyMITMSecretInjectionAndRedactedAudit(t *testing.T) {
 	})
 
 	pol, err := env.egressMgr.CreatePolicy(ctx, egress.CreatePolicyOptions{
-		Name:           "sandbox-egress-pol",
-		DefaultAction:  egress.ActionDeny,
-		AllowDomains:   []string{"api.allowed.test"},
-		DenyDomains:    []string{"api.blocked.test"},
-		AllowedPorts:   []int{upstreamPort},
-		DenyPrivateIPs: false,
+		Name:            "sandbox-egress-pol",
+		DefaultAction:   egress.ActionDeny,
+		AllowDomains:    []string{"api.allowed.test"},
+		DenyDomains:     []string{"api.blocked.test"},
+		AllowedPorts:    []int{upstreamPort},
+		AllowPrivateIPs: true,
 	})
 	if err != nil {
 		t.Fatalf("CreatePolicy: %v", err)
