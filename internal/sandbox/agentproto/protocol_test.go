@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -53,6 +54,12 @@ func TestServerAndPersistentClient(t *testing.T) {
 		HealthFunc: func(ctx context.Context, req HealthRequest) (HealthResponse, error) {
 			return HealthResponse{Ready: true, Version: "test-1", PID: 42}, nil
 		},
+		BootstrapFunc: func(ctx context.Context, req BootstrapRequest) (BootstrapResponse, error) {
+			return BootstrapResponse{
+				CACertPath:   "/run/bowl-egress-ca.pem",
+				ExposedPorts: req.ExposedPorts,
+			}, nil
+		},
 		ExecFunc: func(ctx context.Context, req ExecRequest) (ExecResponse, error) {
 			if req.Command == "fail" {
 				return ExecResponse{}, errors.New("boom")
@@ -91,6 +98,17 @@ func TestServerAndPersistentClient(t *testing.T) {
 	}
 	if !h.Ready || h.Version != "test-1" || h.PID != 42 {
 		t.Fatalf("unexpected health: %+v", h)
+	}
+
+	boot, err := cli.Bootstrap(ctx, BootstrapRequest{
+		CACertPEM:    []byte("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n"),
+		ExposedPorts: []uint16{8080, 3000},
+	})
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if boot.CACertPath != "/run/bowl-egress-ca.pem" || len(boot.ExposedPorts) != 2 || boot.ExposedPorts[0] != 8080 || boot.ExposedPorts[1] != 3000 {
+		t.Fatalf("unexpected bootstrap response: %+v", boot)
 	}
 
 	ex, err := cli.Exec(ctx, ExecRequest{
@@ -133,8 +151,18 @@ func TestServerAndPersistentClient(t *testing.T) {
 	}
 }
 
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "bowl-ap-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestDialClientAndFirecrackerVsockHandshake(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	sockPath := filepath.Join(dir, "vsock.sock")
 
 	ln, err := net.Listen("unix", sockPath)

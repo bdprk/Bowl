@@ -13,6 +13,7 @@ import (
 
 const (
 	DefaultPort  uint32 = 5200
+	IngressPort  uint32 = 5201
 	MaxFrameSize        = 32 << 20
 )
 
@@ -28,10 +29,11 @@ var (
 type Method string
 
 const (
-	MethodHealth Method = "health"
-	MethodExec   Method = "exec"
-	MethodFreeze Method = "freeze"
-	MethodThaw   Method = "thaw"
+	MethodHealth    Method = "health"
+	MethodBootstrap Method = "bootstrap"
+	MethodExec      Method = "exec"
+	MethodFreeze    Method = "freeze"
+	MethodThaw      Method = "thaw"
 )
 
 type Request struct {
@@ -67,6 +69,16 @@ type HealthResponse struct {
 	Ready   bool   `json:"ready"`
 	Version string `json:"version,omitempty"`
 	PID     int    `json:"pid,omitempty"`
+}
+
+type BootstrapRequest struct {
+	CACertPEM    []byte   `json:"ca_cert_pem,omitempty"`
+	ExposedPorts []uint16 `json:"exposed_ports,omitempty"`
+}
+
+type BootstrapResponse struct {
+	CACertPath   string   `json:"ca_cert_path,omitempty"`
+	ExposedPorts []uint16 `json:"exposed_ports,omitempty"`
 }
 
 type ExecRequest struct {
@@ -153,16 +165,18 @@ func writeFull(w io.Writer, p []byte) error {
 
 type Handler interface {
 	Health(ctx context.Context, req HealthRequest) (HealthResponse, error)
+	Bootstrap(ctx context.Context, req BootstrapRequest) (BootstrapResponse, error)
 	Exec(ctx context.Context, req ExecRequest) (ExecResponse, error)
 	Freeze(ctx context.Context, req FreezeRequest) (FreezeResponse, error)
 	Thaw(ctx context.Context, req ThawRequest) (ThawResponse, error)
 }
 
 type HandlerFuncs struct {
-	HealthFunc func(ctx context.Context, req HealthRequest) (HealthResponse, error)
-	ExecFunc   func(ctx context.Context, req ExecRequest) (ExecResponse, error)
-	FreezeFunc func(ctx context.Context, req FreezeRequest) (FreezeResponse, error)
-	ThawFunc   func(ctx context.Context, req ThawRequest) (ThawResponse, error)
+	HealthFunc    func(ctx context.Context, req HealthRequest) (HealthResponse, error)
+	BootstrapFunc func(ctx context.Context, req BootstrapRequest) (BootstrapResponse, error)
+	ExecFunc      func(ctx context.Context, req ExecRequest) (ExecResponse, error)
+	FreezeFunc    func(ctx context.Context, req FreezeRequest) (FreezeResponse, error)
+	ThawFunc      func(ctx context.Context, req ThawRequest) (ThawResponse, error)
 }
 
 func (f HandlerFuncs) Health(ctx context.Context, req HealthRequest) (HealthResponse, error) {
@@ -170,6 +184,13 @@ func (f HandlerFuncs) Health(ctx context.Context, req HealthRequest) (HealthResp
 		return f.HealthFunc(ctx, req)
 	}
 	return HealthResponse{Ready: true}, nil
+}
+
+func (f HandlerFuncs) Bootstrap(ctx context.Context, req BootstrapRequest) (BootstrapResponse, error) {
+	if f.BootstrapFunc != nil {
+		return f.BootstrapFunc(ctx, req)
+	}
+	return BootstrapResponse{}, nil
 }
 
 func (f HandlerFuncs) Exec(ctx context.Context, req ExecRequest) (ExecResponse, error) {
@@ -373,6 +394,14 @@ func (s *Server) dispatch(ctx context.Context, frame []byte) Response {
 			}
 		}
 		res, err = s.handler.Health(ctx, p)
+	case MethodBootstrap:
+		var p BootstrapRequest
+		if len(req.Params) > 0 {
+			if err = json.Unmarshal(req.Params, &p); err != nil {
+				return errorResponse(req.ID, "invalid_request", err.Error())
+			}
+		}
+		res, err = s.handler.Bootstrap(ctx, p)
 	case MethodExec:
 		var p ExecRequest
 		if len(req.Params) > 0 {

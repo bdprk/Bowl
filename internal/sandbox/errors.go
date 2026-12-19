@@ -11,4 +11,6 @@ var (
 	ErrNotRunning         = errors.New("sandbox: not running")
 	ErrVolumeKindMismatch = errors.New("sandbox: volume kind must be rootfs")
 	ErrReadOnly           = errors.New("sandbox: read-only sandbox cannot commit")
+	ErrPortNotExposed     = errors.New("sandbox: port not exposed")
+	ErrIngressHandshake   = errors.New("sandbox: ingress handshake failed")
 )

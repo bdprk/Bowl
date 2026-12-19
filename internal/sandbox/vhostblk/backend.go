@@ -3,6 +3,7 @@ package vhostblk
 import (
 	"context"
 	"errors"
+	"os"
 )
 
 const (
@@ -46,6 +47,10 @@ type Server interface {
 type driverConfig struct {
 	numQueues    uint32
 	maxQueueSize uint16
+	iopsPerSec   int64
+	bytesPerSec  int64
+	socketMode   os.FileMode
+	socketGID    int
 }
 
 type Option func(*driverConfig)
@@ -66,10 +71,39 @@ func WithMaxQueueSize(n uint16) Option {
 	}
 }
 
+func WithRateLimit(iopsPerSec, bytesPerSec int64) Option {
+	return func(cfg *driverConfig) {
+		if iopsPerSec >= 0 {
+			cfg.iopsPerSec = iopsPerSec
+		}
+		if bytesPerSec >= 0 {
+			cfg.bytesPerSec = bytesPerSec
+		}
+	}
+}
+
+func WithSocketMode(mode os.FileMode) Option {
+	return func(cfg *driverConfig) {
+		if mode.Perm() != 0 {
+			cfg.socketMode = mode.Perm()
+		}
+	}
+}
+
+func WithSocketGID(gid int) Option {
+	return func(cfg *driverConfig) {
+		if gid >= 0 {
+			cfg.socketGID = gid
+		}
+	}
+}
+
 func NewDriver(opts ...Option) Driver {
 	cfg := driverConfig{
 		numQueues:    DefaultNumQueues,
 		maxQueueSize: DefaultMaxQueueSize,
+		socketMode:   0o600,
+		socketGID:    -1,
 	}
 	for _, opt := range opts {
 		if opt != nil {

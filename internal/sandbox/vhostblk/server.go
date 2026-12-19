@@ -41,6 +41,22 @@ func (d *udsDriver) Serve(ctx context.Context, socketPath string, backend BlockB
 	if err != nil {
 		return nil, err
 	}
+	mode := d.cfg.socketMode
+	if mode == 0 {
+		mode = 0o600
+	}
+	if err := os.Chmod(socketPath, mode); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(socketPath)
+		return nil, err
+	}
+	if d.cfg.socketGID >= 0 {
+		if err := os.Chown(socketPath, -1, d.cfg.socketGID); err != nil {
+			_ = ln.Close()
+			_ = os.Remove(socketPath)
+			return nil, err
+		}
+	}
 
 	srvCtx, cancel := context.WithCancel(ctx)
 	s := &udsServer{
@@ -202,9 +218,12 @@ type vhostSession struct {
 
 func newVhostSession(conn *net.UnixConn, backend BlockBackend, cfg driverConfig) *vhostSession {
 	mem := NewMemoryTable()
+	limiter := newIORateLimiter(cfg.iopsPerSec, cfg.bytesPerSec)
 	queues := make([]*virtQueue, cfg.numQueues)
 	for i := uint32(0); i < cfg.numQueues; i++ {
-		queues[i] = newVirtQueue(i, backend, mem, cfg.maxQueueSize)
+		q := newVirtQueue(i, backend, mem, cfg.maxQueueSize)
+		q.limiter = limiter
+		queues[i] = q
 	}
 	return &vhostSession{
 		conn:    conn,

@@ -23,13 +23,14 @@ func (f ImageResolverFunc) Resolve(ctx context.Context, imageRef string) (volume
 }
 
 type Options struct {
-	Volumes     volume.Store
-	Egress      egress.Manager
-	VMM         vmm.Driver
-	BlockServer vhostblk.Driver
-	Images      ImageResolver
-	WorkDir     string
-	LeaseTTL    time.Duration
+	Volumes                volume.Store
+	Egress                 egress.Manager
+	VMM                    vmm.Driver
+	BlockServer            vhostblk.Driver
+	Images                 ImageResolver
+	WorkDir                string
+	LeaseTTL               time.Duration
+	IngressRateBytesPerSec int64
 }
 
 type ExistingVolumeSpec struct {
@@ -59,6 +60,7 @@ type CreateOptions struct {
 	KernelImage    string
 	KernelBootArgs string
 	AgentPort      uint32
+	ExposedPorts   []uint16
 	Env            map[string]string
 }
 
@@ -81,6 +83,7 @@ type ForkOptions struct {
 	KernelImage      string
 	KernelBootArgs   string
 	AgentPort        uint32
+	ExposedPorts     []uint16
 	Env              map[string]string
 }
 
@@ -105,6 +108,7 @@ type Sandbox struct {
 	ReadOnly     bool
 	WorkDir      string
 	VhostSocket  string
+	ExposedPorts []uint16
 	Egress       *egress.Attachment
 	CreatedAt    time.Time
 }

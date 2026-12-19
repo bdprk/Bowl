@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +23,8 @@ import (
 
 const (
 	defaultFirecrackerBinary = "firecracker"
+	defaultChrootBaseDir     = "/run/bowl/j"
+	defaultCgroupVersion     = "2"
 	defaultSocketWaitTimeout = 5 * time.Second
 	defaultShutdownTimeout   = 5 * time.Second
 	defaultAPITimeout        = 10 * time.Second
@@ -34,6 +37,28 @@ type FirecrackerOptions struct {
 	SocketWaitTimeout time.Duration
 	ShutdownTimeout   time.Duration
 	APITimeout        time.Duration
+
+	JailerPath       string
+	ChrootBaseDir    string
+	UID              int
+	GID              int
+	CgroupVersion    string
+	CgroupCPUQuota   string
+	CgroupMemoryMax  string
+	CgroupPidsMax    int
+	RequireJailer    bool
+	DefaultNetRxRate *RateLimiterConfig
+	DefaultNetTxRate *RateLimiterConfig
+}
+
+type RuntimePaths struct {
+	UseJailer       bool
+	ChrootDir       string
+	HostRootfsSock  string
+	GuestRootfsSock string
+	HostVsockPath   string
+	GuestVsockPath  string
+	HostAPISockPath string
 }
 
 type FirecrackerDriver struct {
@@ -43,6 +68,12 @@ type FirecrackerDriver struct {
 func NewFirecrackerDriver(opts FirecrackerOptions) *FirecrackerDriver {
 	if opts.BinaryPath == "" {
 		opts.BinaryPath = defaultFirecrackerBinary
+	}
+	if opts.ChrootBaseDir == "" {
+		opts.ChrootBaseDir = defaultChrootBaseDir
+	}
+	if opts.CgroupVersion == "" {
+		opts.CgroupVersion = defaultCgroupVersion
 	}
 	if opts.SocketWaitTimeout <= 0 {
 		opts.SocketWaitTimeout = defaultSocketWaitTimeout
@@ -58,6 +89,23 @@ func NewFirecrackerDriver(opts FirecrackerOptions) *FirecrackerDriver {
 
 func (d *FirecrackerDriver) Name() string {
 	return "firecracker"
+}
+
+func (d *FirecrackerDriver) SandboxRuntimePaths(sandboxID string) RuntimePaths {
+	if d.opts.JailerPath == "" {
+		return RuntimePaths{UseJailer: false}
+	}
+	execName := filepath.Base(d.opts.BinaryPath)
+	chrootRoot := filepath.Join(d.opts.ChrootBaseDir, execName, sandboxID, "root")
+	return RuntimePaths{
+		UseJailer:       true,
+		ChrootDir:       chrootRoot,
+		HostRootfsSock:  filepath.Join(chrootRoot, "blk.sock"),
+		GuestRootfsSock: "/blk.sock",
+		HostVsockPath:   filepath.Join(chrootRoot, "vsock.sock"),
+		GuestVsockPath:  "/vsock.sock",
+		HostAPISockPath: filepath.Join(chrootRoot, "run", "firecracker.socket"),
+	}
 }
 
 type fcMachineConfig struct {
@@ -79,9 +127,11 @@ type fcDrive struct {
 }
 
 type fcNetworkInterface struct {
-	IfaceID     string `json:"iface_id"`
-	HostDevName string `json:"host_dev_name"`
-	GuestMAC    string `json:"guest_mac,omitempty"`
+	IfaceID       string             `json:"iface_id"`
+	HostDevName   string             `json:"host_dev_name"`
+	GuestMAC      string             `json:"guest_mac,omitempty"`
+	RxRateLimiter *RateLimiterConfig `json:"rx_rate_limiter,omitempty"`
+	TxRateLimiter *RateLimiterConfig `json:"tx_rate_limiter,omitempty"`
 }
 
 type fcVsock struct {
@@ -111,38 +161,103 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 		return nil, fmt.Errorf("%w: empty rootfs vhost socket", ErrInvalidConfig)
 	}
 
-	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
+	useJailer := d.opts.JailerPath != ""
+	if d.opts.RequireJailer {
+		if d.opts.JailerPath == "" || d.opts.UID <= 0 || d.opts.GID <= 0 {
+			return nil, fmt.Errorf("%w: RequireJailer is set; JailerPath, UID (>0), and GID (>0) are required", ErrInvalidConfig)
+		}
+	}
+	if useJailer && (d.opts.UID <= 0 || d.opts.GID <= 0) {
+		return nil, fmt.Errorf("%w: jailer requires non-root UID (>0) and GID (>0)", ErrInvalidConfig)
+	}
+
+	if err := os.MkdirAll(cfg.WorkDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create work dir: %w", err)
 	}
 
-	apiSockPath := filepath.Join(cfg.WorkDir, "firecracker.sock")
-	_ = os.Remove(apiSockPath)
-	_ = os.Remove(cfg.VsockUDSPath)
+	var (
+		apiSockPath       string
+		hostVsockPath     string
+		apiKernelPath     string
+		apiRootfsSock     string
+		apiVsockPath      string
+		chrootInstanceDir string
+		cmd               *exec.Cmd
+	)
+
+	if useJailer {
+		paths := d.SandboxRuntimePaths(cfg.SandboxID)
+		chrootInstanceDir = filepath.Dir(paths.ChrootDir)
+		if err := os.MkdirAll(paths.ChrootDir, 0o750); err != nil {
+			return nil, fmt.Errorf("create jailer chroot dir: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Join(paths.ChrootDir, "run"), 0o750); err != nil {
+			return nil, fmt.Errorf("create jailer chroot run dir: %w", err)
+		}
+		stagedKernel := filepath.Join(paths.ChrootDir, "vmlinux")
+		if err := stageReadOnlyFile(cfg.KernelImagePath, stagedKernel); err != nil {
+			_ = os.RemoveAll(chrootInstanceDir)
+			return nil, fmt.Errorf("stage kernel into jailer chroot: %w", err)
+		}
+
+		var err error
+		apiRootfsSock, err = resolveChrootSocketPath(paths.ChrootDir, cfg.RootfsVhostSocket)
+		if err != nil {
+			_ = os.RemoveAll(chrootInstanceDir)
+			return nil, err
+		}
+		apiKernelPath = "/vmlinux"
+		apiVsockPath = paths.GuestVsockPath
+		apiSockPath = paths.HostAPISockPath
+		hostVsockPath = paths.HostVsockPath
+
+		_ = os.Remove(apiSockPath)
+		_ = os.Remove(hostVsockPath)
+
+		cmd = exec.Command(d.opts.JailerPath, d.buildJailerArgs(cfg.SandboxID)...)
+	} else {
+		apiSockPath = filepath.Join(cfg.WorkDir, "firecracker.sock")
+		hostVsockPath = cfg.VsockUDSPath
+		apiKernelPath = cfg.KernelImagePath
+		apiRootfsSock = cfg.RootfsVhostSocket
+		apiVsockPath = cfg.VsockUDSPath
+
+		_ = os.Remove(apiSockPath)
+		_ = os.Remove(hostVsockPath)
+
+		cmd = exec.Command(d.opts.BinaryPath, "--api-sock", apiSockPath, "--id", cfg.SandboxID)
+	}
 
 	logPath := filepath.Join(cfg.WorkDir, "firecracker.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
+		if chrootInstanceDir != "" {
+			_ = os.RemoveAll(chrootInstanceDir)
+		}
 		return nil, fmt.Errorf("open firecracker log: %w", err)
 	}
 
-	cmd := exec.Command(d.opts.BinaryPath, "--api-sock", apiSockPath, "--id", cfg.SandboxID)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
+		if chrootInstanceDir != "" {
+			_ = os.RemoveAll(chrootInstanceDir)
+		}
 		return nil, fmt.Errorf("start firecracker: %w", err)
 	}
 
 	vm := &firecrackerVM{
-		id:              cfg.SandboxID,
-		apiSockPath:     apiSockPath,
-		vsockPath:       cfg.VsockUDSPath,
-		agentPort:       cfg.AgentPort,
-		shutdownTimeout: d.opts.ShutdownTimeout,
-		cmd:             cmd,
-		logFile:         logFile,
-		httpClient:      newUnixHTTPClient(apiSockPath, d.opts.APITimeout),
-		waitCh:          make(chan struct{}),
+		id:                cfg.SandboxID,
+		apiSockPath:       apiSockPath,
+		vsockPath:         hostVsockPath,
+		chrootInstanceDir: chrootInstanceDir,
+		agentPort:         cfg.AgentPort,
+		shutdownTimeout:   d.opts.ShutdownTimeout,
+		cmd:               cmd,
+		logFile:           logFile,
+		httpClient:        newUnixHTTPClient(apiSockPath, d.opts.APITimeout),
+		waitCh:            make(chan struct{}),
 	}
 
 	go func() {
@@ -171,7 +286,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 	}
 
 	if err := vm.putJSON(ctx, "/boot-source", fcBootSource{
-		KernelImagePath: cfg.KernelImagePath,
+		KernelImagePath: apiKernelPath,
 		BootArgs:        cfg.KernelBootArgs,
 	}); err != nil {
 		return failCleanup(err)
@@ -179,7 +294,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 
 	if err := vm.putJSON(ctx, "/drives/rootfs", fcDrive{
 		DriveID:      "rootfs",
-		Socket:       cfg.RootfsVhostSocket,
+		Socket:       apiRootfsSock,
 		IsRootDevice: true,
 		IsReadOnly:   cfg.RootfsReadOnly,
 	}); err != nil {
@@ -187,10 +302,20 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 	}
 
 	if cfg.TapDeviceName != "" {
+		rxRate := cfg.NetRxRateLimiter
+		if rxRate == nil {
+			rxRate = d.opts.DefaultNetRxRate
+		}
+		txRate := cfg.NetTxRateLimiter
+		if txRate == nil {
+			txRate = d.opts.DefaultNetTxRate
+		}
 		if err := vm.putJSON(ctx, "/network-interfaces/eth0", fcNetworkInterface{
-			IfaceID:     "eth0",
-			HostDevName: cfg.TapDeviceName,
-			GuestMAC:    cfg.GuestMAC,
+			IfaceID:       "eth0",
+			HostDevName:   cfg.TapDeviceName,
+			GuestMAC:      cfg.GuestMAC,
+			RxRateLimiter: rxRate,
+			TxRateLimiter: txRate,
 		}); err != nil {
 			return failCleanup(err)
 		}
@@ -198,7 +323,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 
 	if err := vm.putJSON(ctx, "/vsock", fcVsock{
 		GuestCID: cfg.VsockCID,
-		UDSPath:  cfg.VsockUDSPath,
+		UDSPath:  apiVsockPath,
 	}); err != nil {
 		return failCleanup(err)
 	}
@@ -210,6 +335,72 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 	}
 
 	return vm, nil
+}
+
+func (d *FirecrackerDriver) buildJailerArgs(sandboxID string) []string {
+	args := []string{
+		"--id", sandboxID,
+		"--exec-file", d.opts.BinaryPath,
+		"--uid", strconv.Itoa(d.opts.UID),
+		"--gid", strconv.Itoa(d.opts.GID),
+		"--chroot-base-dir", d.opts.ChrootBaseDir,
+		"--cgroup-version", d.opts.CgroupVersion,
+	}
+	if d.opts.CgroupCPUQuota != "" {
+		val := d.opts.CgroupCPUQuota
+		if !strings.Contains(val, "=") {
+			val = "cpu.max=" + val
+		}
+		args = append(args, "--cgroup", val)
+	}
+	if d.opts.CgroupMemoryMax != "" {
+		val := d.opts.CgroupMemoryMax
+		if !strings.Contains(val, "=") {
+			val = "memory.max=" + val
+		}
+		args = append(args, "--cgroup", val)
+	}
+	if d.opts.CgroupPidsMax > 0 {
+		args = append(args, "--cgroup", fmt.Sprintf("pids.max=%d", d.opts.CgroupPidsMax))
+	}
+	return args
+}
+
+func stageReadOnlyFile(src, dst string) error {
+	_ = os.Remove(dst)
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o444)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
+}
+
+func resolveChrootSocketPath(chrootDir, sockPath string) (string, error) {
+	if sockPath == "/blk.sock" {
+		return "/blk.sock", nil
+	}
+	rel, err := filepath.Rel(chrootDir, sockPath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("%w: rootfs socket %q must be inside jailer chroot %q", ErrInvalidConfig, sockPath, chrootDir)
+	}
+	return "/" + filepath.ToSlash(rel), nil
 }
 
 func newUnixHTTPClient(sockPath string, timeout time.Duration) *http.Client {
@@ -248,14 +439,15 @@ func waitForUnixSocket(ctx context.Context, sockPath string, exited <-chan struc
 }
 
 type firecrackerVM struct {
-	id              string
-	apiSockPath     string
-	vsockPath       string
-	agentPort       uint32
-	shutdownTimeout time.Duration
-	cmd             *exec.Cmd
-	logFile         *os.File
-	httpClient      *http.Client
+	id                string
+	apiSockPath       string
+	vsockPath         string
+	chrootInstanceDir string
+	agentPort         uint32
+	shutdownTimeout   time.Duration
+	cmd               *exec.Cmd
+	logFile           *os.File
+	httpClient        *http.Client
 
 	waitCh  chan struct{}
 	waitErr error
@@ -374,6 +566,9 @@ func (vm *firecrackerVM) cleanupSockets() {
 	}
 	if vm.vsockPath != "" {
 		_ = os.Remove(vm.vsockPath)
+	}
+	if vm.chrootInstanceDir != "" {
+		_ = os.RemoveAll(vm.chrootInstanceDir)
 	}
 }
 

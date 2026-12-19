@@ -8,19 +8,106 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
 const (
-	maxIndirectDescs    = 1024
-	maxBatchConcurrency = 8
+	maxIndirectDescs       = 1024
+	maxBatchConcurrency    = 8
+	maxDiscardPayloadBytes = 128 * VirtioBlkDiscardSegSize
 )
+
+type tokenBucket struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newTokenBucket(ratePerSec int64, minBurst int64) *tokenBucket {
+	if ratePerSec <= 0 {
+		return nil
+	}
+	burst := float64(ratePerSec)
+	if float64(minBurst) > burst {
+		burst = float64(minBurst)
+	}
+	return &tokenBucket{
+		rate:   float64(ratePerSec),
+		burst:  burst,
+		tokens: burst,
+		last:   time.Now(),
+	}
+}
+
+func (b *tokenBucket) reserve(n int64) time.Duration {
+	if b == nil || n <= 0 {
+		return 0
+	}
+	b.mu.Lock()
+	now := time.Now()
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.last = now
+	}
+	b.tokens -= float64(n)
+	var wait time.Duration
+	if b.tokens < 0 {
+		wait = time.Duration((-b.tokens / b.rate) * float64(time.Second))
+	}
+	b.mu.Unlock()
+	return wait
+}
+
+type ioRateLimiter struct {
+	iops  *tokenBucket
+	bytes *tokenBucket
+}
+
+func newIORateLimiter(iopsPerSec, bytesPerSec int64) *ioRateLimiter {
+	if iopsPerSec <= 0 && bytesPerSec <= 0 {
+		return nil
+	}
+	return &ioRateLimiter{
+		iops:  newTokenBucket(iopsPerSec, 1),
+		bytes: newTokenBucket(bytesPerSec, VirtioBlkSectorSize),
+	}
+}
+
+func (l *ioRateLimiter) wait(ops, bytes int64, stopCh <-chan struct{}) bool {
+	if l == nil {
+		return true
+	}
+	w1 := l.iops.reserve(ops)
+	w2 := l.bytes.reserve(bytes)
+	wait := w1
+	if w2 > wait {
+		wait = w2
+	}
+	if wait <= 0 {
+		return true
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-stopCh:
+		return false
+	}
+}
 
 type virtQueue struct {
 	index        uint32
 	backend      BlockBackend
 	mem          *MemoryTable
 	maxQueueSize uint16
+	limiter      *ioRateLimiter
 
 	mu             sync.Mutex
 	size           uint16
@@ -39,6 +126,7 @@ type virtQueue struct {
 	errFD          int
 
 	stopSig    *wakeSignal
+	stopCh     chan struct{}
 	workerDone chan struct{}
 	running    bool
 }
@@ -221,7 +309,9 @@ func (q *virtQueue) syncWorkerLocked() {
 		return
 	}
 	done := make(chan struct{})
+	stopCh := make(chan struct{})
 	q.stopSig = sig
+	q.stopCh = stopCh
 	q.workerDone = done
 	q.running = true
 	kickFD := q.kickFD
@@ -239,15 +329,30 @@ func (q *virtQueue) stopWorkerLocked() {
 		return
 	}
 	sig := q.stopSig
+	stopCh := q.stopCh
 	done := q.workerDone
 	q.running = false
 	q.stopSig = nil
+	q.stopCh = nil
 	q.workerDone = nil
+	if stopCh != nil {
+		close(stopCh)
+	}
 	sig.trigger()
 	q.mu.Unlock()
 	<-done
 	sig.close()
 	q.mu.Lock()
+}
+
+func (q *virtQueue) waitRateLimit(ops, bytes int64) bool {
+	if q.limiter == nil {
+		return true
+	}
+	q.mu.Lock()
+	stopCh := q.stopCh
+	q.mu.Unlock()
+	return q.limiter.wait(ops, bytes, stopCh)
 }
 
 func (q *virtQueue) runWorker(
@@ -633,6 +738,10 @@ func (q *virtQueue) handleRead(req *parsedBlkReq) completedReq {
 		req.statusByte[0] = VirtioBlkSOK
 		return completedReq{head: req.head, usedLen: 1}
 	}
+	if !q.waitRateLimit(1, total) {
+		req.statusByte[0] = VirtioBlkSIOErr
+		return completedReq{head: req.head, usedLen: 1}
+	}
 	if nonEmpty == 1 {
 		n, err := q.backend.ReadAt(singleChunk, off)
 		if (err != nil && !(errors.Is(err, io.EOF) && n == len(singleChunk))) || n != len(singleChunk) {
@@ -695,6 +804,10 @@ func (q *virtQueue) handleWrite(req *parsedBlkReq) completedReq {
 		req.statusByte[0] = VirtioBlkSIOErr
 		return completedReq{head: req.head, usedLen: 1}
 	}
+	if !q.waitRateLimit(1, total) {
+		req.statusByte[0] = VirtioBlkSIOErr
+		return completedReq{head: req.head, usedLen: 1}
+	}
 	for _, chunk := range req.readChunks {
 		if len(chunk) == 0 {
 			continue
@@ -711,6 +824,10 @@ func (q *virtQueue) handleWrite(req *parsedBlkReq) completedReq {
 }
 
 func (q *virtQueue) handleFlush(req *parsedBlkReq) completedReq {
+	if !q.waitRateLimit(1, 0) {
+		req.statusByte[0] = VirtioBlkSIOErr
+		return completedReq{head: req.head, usedLen: 1}
+	}
 	if err := q.backend.Flush(); err != nil {
 		if errors.Is(err, ErrUnsupported) {
 			req.statusByte[0] = VirtioBlkSUnsupp
@@ -724,6 +841,10 @@ func (q *virtQueue) handleFlush(req *parsedBlkReq) completedReq {
 }
 
 func (q *virtQueue) handleGetID(req *parsedBlkReq) completedReq {
+	if !q.waitRateLimit(1, 0) {
+		req.statusByte[0] = VirtioBlkSIOErr
+		return completedReq{head: req.head, usedLen: 1}
+	}
 	var idBuf [MaxBlockIDBytes]byte
 	copy(idBuf[:], q.backend.ID())
 	rem := idBuf[:]
@@ -745,17 +866,18 @@ func (q *virtQueue) handleDiscard(req *parsedBlkReq) completedReq {
 		req.statusByte[0] = VirtioBlkSIOErr
 		return completedReq{head: req.head, usedLen: 1}
 	}
-	var payload []byte
-	if len(req.readChunks) == 1 {
-		payload = req.readChunks[0]
-	} else {
-		total := totalChunkBytes(req.readChunks)
-		payload = make([]byte, 0, total)
-		for _, c := range req.readChunks {
-			payload = append(payload, c...)
-		}
+	total := totalChunkBytes(req.readChunks)
+	if total <= 0 || total > maxDiscardPayloadBytes || total%VirtioBlkDiscardSegSize != 0 {
+		req.statusByte[0] = VirtioBlkSIOErr
+		return completedReq{head: req.head, usedLen: 1}
 	}
-	if len(payload) == 0 || len(payload)%VirtioBlkDiscardSegSize != 0 {
+	var payloadBuf [maxDiscardPayloadBytes]byte
+	pos := 0
+	for _, c := range req.readChunks {
+		pos += copy(payloadBuf[pos:], c)
+	}
+	payload := payloadBuf[:pos]
+	if !q.waitRateLimit(1, int64(len(payload))) {
 		req.statusByte[0] = VirtioBlkSIOErr
 		return completedReq{head: req.head, usedLen: 1}
 	}

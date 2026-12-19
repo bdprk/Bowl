@@ -186,6 +186,12 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 	return resp, err
 }
 
+func (c *Client) Bootstrap(ctx context.Context, req BootstrapRequest) (BootstrapResponse, error) {
+	var resp BootstrapResponse
+	err := c.Call(ctx, MethodBootstrap, req, &resp)
+	return resp, err
+}
+
 func (c *Client) WaitReady(ctx context.Context, pollInterval time.Duration) (HealthResponse, error) {
 	if ctx == nil {
 		return HealthResponse{}, ErrNilContext

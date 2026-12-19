@@ -3,16 +3,16 @@ package sandbox
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/starsrc/bowl/internal/egress"
@@ -25,22 +25,195 @@ import (
 var _ vhostblk.BlockBackend = (*volume.BlockMount)(nil)
 
 const (
-	cleanupTimeout       = 10 * time.Second
-	thawTimeout          = 5 * time.Second
-	agentPollInterval    = 20 * time.Millisecond
-	minHeartbeatInterval = 20 * time.Millisecond
+	cleanupTimeout                = 10 * time.Second
+	thawTimeout                   = 5 * time.Second
+	agentPollInterval             = 20 * time.Millisecond
+	minHeartbeatInterval          = 20 * time.Millisecond
+	maxUDSPathLen                 = 100
+	defaultGuestCACertPath        = "/run/bowl-egress-ca.pem"
+	defaultIngressRateBytesPerSec = 50 << 20
+	ingressHandshakeMaxLineBytes  = 64
+	ingressHandshakeTimeout       = 5 * time.Second
 )
 
+type runtimePathsProvider interface {
+	SandboxRuntimePaths(sandboxID string) vmm.RuntimePaths
+}
+
+type cidPool struct {
+	mu   sync.Mutex
+	next uint32
+	used map[uint32]struct{}
+	free []uint32
+}
+
+func newCIDPool() *cidPool {
+	return &cidPool{
+		next: 3,
+		used: make(map[uint32]struct{}),
+	}
+}
+
+func (p *cidPool) acquire() (uint32, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if n := len(p.free); n > 0 {
+		cid := p.free[n-1]
+		p.free = p.free[:n-1]
+		p.used[cid] = struct{}{}
+		return cid, nil
+	}
+
+	start := p.next
+	if start < 3 {
+		start = 3
+	}
+	cand := start
+	for {
+		if _, inUse := p.used[cand]; !inUse {
+			p.used[cand] = struct{}{}
+			if cand == math.MaxUint32 {
+				p.next = 3
+			} else {
+				p.next = cand + 1
+			}
+			return cand, nil
+		}
+		if cand == math.MaxUint32 {
+			cand = 3
+		} else {
+			cand++
+		}
+		if cand == start {
+			return 0, fmt.Errorf("%w: no available vsock CIDs", ErrInvalidInput)
+		}
+	}
+}
+
+func (p *cidPool) release(cid uint32) {
+	if cid < 3 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.used[cid]; !ok {
+		return
+	}
+	delete(p.used, cid)
+	p.free = append(p.free, cid)
+}
+
+type bwTokenBucket struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newBWTokenBucket(bytesPerSec int64) *bwTokenBucket {
+	if bytesPerSec <= 0 {
+		return nil
+	}
+	burst := float64(bytesPerSec) / 10
+	if burst < 64<<10 {
+		burst = 64 << 10
+	}
+	if float64(bytesPerSec) < burst {
+		burst = float64(bytesPerSec)
+	}
+	return &bwTokenBucket{
+		rate:   float64(bytesPerSec),
+		burst:  burst,
+		tokens: burst,
+		last:   time.Now(),
+	}
+}
+
+func (b *bwTokenBucket) wait(n int) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	now := time.Now()
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.last = now
+	}
+	b.tokens -= float64(n)
+	var delay time.Duration
+	if b.tokens < 0 {
+		delay = time.Duration((-b.tokens / b.rate) * float64(time.Second))
+	}
+	b.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+}
+
+type rateLimitedConn struct {
+	net.Conn
+	limiter *bwTokenBucket
+}
+
+func (c *rateLimitedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.limiter.wait(n)
+	}
+	return n, err
+}
+
+func (c *rateLimitedConn) Write(p []byte) (int, error) {
+	const maxChunk = 64 << 10
+	written := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > maxChunk {
+			chunk = p[:maxChunk]
+		}
+		c.limiter.wait(len(chunk))
+		n, err := c.Conn.Write(chunk)
+		written += n
+		if err != nil {
+			return written, err
+		}
+		p = p[n:]
+	}
+	return written, nil
+}
+
+type closeWriter interface {
+	CloseWrite() error
+}
+
+func (c *rateLimitedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 type instance struct {
-	id          SandboxID
-	volumeID    volume.VolumeID
-	branch      string
-	readOnly    bool
-	workDir     string
-	vhostSocket string
-	vsockSocket string
-	egressAtt   *egress.Attachment
-	createdAt   time.Time
+	id             SandboxID
+	volumeID       volume.VolumeID
+	branch         string
+	readOnly       bool
+	workDir        string
+	vhostSocket    string
+	vsockSocket    string
+	vsockCID       uint32
+	agentPort      uint32
+	caCertPath     string
+	exposedPorts   []uint16
+	exposedPortSet map[uint16]struct{}
+	ingressLimiter *bwTokenBucket
+	egressAtt      *egress.Attachment
+	createdAt      time.Time
 
 	blk       *volume.BlockMount
 	blkServer vhostblk.Server
@@ -89,20 +262,22 @@ func (inst *instance) info() Sandbox {
 		ReadOnly:     inst.readOnly,
 		WorkDir:      inst.workDir,
 		VhostSocket:  inst.vhostSocket,
+		ExposedPorts: slices.Clone(inst.exposedPorts),
 		Egress:       egressCopy,
 		CreatedAt:    inst.createdAt,
 	}
 }
 
 type Manager struct {
-	volumes     volume.Store
-	egressMgr   egress.Manager
-	vmmDriver   vmm.Driver
-	blockServer vhostblk.Driver
-	images      ImageResolver
-	workDir     string
-	leaseTTL    time.Duration
-	nextCID     atomic.Uint32
+	volumes            volume.Store
+	egressMgr          egress.Manager
+	vmmDriver          vmm.Driver
+	blockServer        vhostblk.Driver
+	images             ImageResolver
+	workDir            string
+	leaseTTL           time.Duration
+	ingressRateBytesPS int64
+	cids               *cidPool
 
 	mu        sync.RWMutex
 	closed    bool
@@ -125,26 +300,57 @@ func NewManager(opts Options) (*Manager, error) {
 	if opts.LeaseTTL < 0 {
 		return nil, fmt.Errorf("%w: LeaseTTL must not be negative", ErrInvalidInput)
 	}
+	if opts.IngressRateBytesPerSec < 0 {
+		return nil, fmt.Errorf("%w: IngressRateBytesPerSec must not be negative", ErrInvalidInput)
+	}
 
 	leaseTTL := opts.LeaseTTL
 	if leaseTTL == 0 {
 		leaseTTL = volume.DefaultMountTTL
 	}
+	ingressRate := opts.IngressRateBytesPerSec
+	if ingressRate == 0 {
+		ingressRate = defaultIngressRateBytesPerSec
+	}
 
-	if err := os.MkdirAll(filepath.Join(opts.WorkDir, "sandboxes"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(opts.WorkDir, "sandboxes"), 0o700); err != nil {
 		return nil, err
 	}
 
 	return &Manager{
-		volumes:     opts.Volumes,
-		egressMgr:   opts.Egress,
-		vmmDriver:   opts.VMM,
-		blockServer: opts.BlockServer,
-		images:      opts.Images,
-		workDir:     opts.WorkDir,
-		leaseTTL:    leaseTTL,
-		sandboxes:   make(map[SandboxID]*instance),
+		volumes:            opts.Volumes,
+		egressMgr:          opts.Egress,
+		vmmDriver:          opts.VMM,
+		blockServer:        opts.BlockServer,
+		images:             opts.Images,
+		workDir:            opts.WorkDir,
+		leaseTTL:           leaseTTL,
+		ingressRateBytesPS: ingressRate,
+		cids:               newCIDPool(),
+		sandboxes:          make(map[SandboxID]*instance),
 	}, nil
+}
+
+func validateExposedPorts(ports []uint16, agentPort uint32) ([]uint16, map[uint16]struct{}, error) {
+	if agentPort == 0 {
+		agentPort = agentproto.DefaultPort
+	}
+	if len(ports) == 0 {
+		return nil, nil, nil
+	}
+	set := make(map[uint16]struct{}, len(ports))
+	out := make([]uint16, 0, len(ports))
+	for _, p := range ports {
+		if p == 0 || uint32(p) == agentproto.DefaultPort || uint32(p) == agentPort {
+			return nil, nil, fmt.Errorf("%w: port %d cannot be exposed", ErrInvalidInput, p)
+		}
+		if _, dup := set[p]; !dup {
+			set[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out, set, nil
 }
 
 func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, error) {
@@ -162,6 +368,15 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	}
 	if m.egressMgr == nil && (opts.EgressPolicyID != "" || opts.InlineEgress != nil || len(opts.InlineSecrets) > 0) {
 		return Sandbox{}, fmt.Errorf("%w: egress options specified but Manager.Egress is nil", ErrInvalidInput)
+	}
+
+	agentPort := opts.AgentPort
+	if agentPort == 0 {
+		agentPort = agentproto.DefaultPort
+	}
+	exposedPorts, exposedPortSet, err := validateExposedPorts(opts.ExposedPorts, agentPort)
+	if err != nil {
+		return Sandbox{}, err
 	}
 
 	var id SandboxID
@@ -266,6 +481,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		sbWorkDir string
 		vhostSock string
 		vsockPath string
+		vsockCID  uint32
 	)
 	defer func() {
 		if committed {
@@ -297,6 +513,9 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		if sbWorkDir != "" {
 			_ = os.RemoveAll(sbWorkDir)
 		}
+		if vsockCID >= 3 {
+			m.cids.release(vsockCID)
+		}
 		m.mu.Lock()
 		if m.sandboxes[id] == nil {
 			delete(m.sandboxes, id)
@@ -309,7 +528,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	if readOnly {
 		mountMode = volume.MountModeRO
 	}
-	blk, err := m.volumes.OpenBlockMount(ctx, volume.AcquireMountOptions{
+	blk, err = m.volumes.OpenBlockMount(ctx, volume.AcquireMountOptions{
 		VolumeID:   volID,
 		Branch:     branch,
 		Mode:       mountMode,
@@ -322,12 +541,37 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	}
 
 	sbWorkDir = filepath.Join(m.workDir, "sandboxes", string(id))
-	if err := os.MkdirAll(sbWorkDir, 0o755); err != nil {
+	if err := os.MkdirAll(sbWorkDir, 0o700); err != nil {
 		return Sandbox{}, err
 	}
 
-	vhostSock = shortUDSPath(sbWorkDir, id, "blk")
-	vsockPath = shortUDSPath(sbWorkDir, id, "vsock")
+	var runtimePaths vmm.RuntimePaths
+	if prov, ok := m.vmmDriver.(runtimePathsProvider); ok {
+		runtimePaths = prov.SandboxRuntimePaths(string(id))
+	}
+	if runtimePaths.UseJailer {
+		if err := os.MkdirAll(runtimePaths.ChrootDir, 0o750); err != nil {
+			return Sandbox{}, err
+		}
+		if len(runtimePaths.HostRootfsSock) >= maxUDSPathLen {
+			return Sandbox{}, fmt.Errorf("%w: unix socket path %q length %d >= %d", ErrInvalidInput, runtimePaths.HostRootfsSock, len(runtimePaths.HostRootfsSock), maxUDSPathLen)
+		}
+		if len(runtimePaths.HostVsockPath) >= maxUDSPathLen {
+			return Sandbox{}, fmt.Errorf("%w: unix socket path %q length %d >= %d", ErrInvalidInput, runtimePaths.HostVsockPath, len(runtimePaths.HostVsockPath), maxUDSPathLen)
+		}
+		vhostSock = runtimePaths.HostRootfsSock
+		vsockPath = runtimePaths.HostVsockPath
+	} else {
+		vhostSock, err = shortUDSPath(sbWorkDir, id, "blk")
+		if err != nil {
+			return Sandbox{}, err
+		}
+		vsockPath, err = shortUDSPath(sbWorkDir, id, "vsock")
+		if err != nil {
+			return Sandbox{}, err
+		}
+	}
+
 	blkSrv, err = m.blockServer.Serve(ctx, vhostSock, blk)
 	if err != nil {
 		return Sandbox{}, err
@@ -346,20 +590,13 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		egressAtt = &att
 	}
 
-	mergedEnv := make(map[string]string)
-	if egressAtt != nil {
-		for k, v := range egressAtt.Env {
-			mergedEnv[k] = v
-		}
-	}
-	for k, v := range opts.Env {
-		mergedEnv[k] = v
+	vsockCID, err = m.cids.acquire()
+	if err != nil {
+		return Sandbox{}, err
 	}
 
-	agentPort := opts.AgentPort
-	if agentPort == 0 {
-		agentPort = agentproto.DefaultPort
-	}
+	mergedEnv := mergeStartEnv(opts.Env, egressAtt)
+
 	startCfg := vmm.StartConfig{
 		SandboxID:         string(id),
 		WorkDir:           sbWorkDir,
@@ -369,7 +606,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		KernelBootArgs:    opts.KernelBootArgs,
 		RootfsVhostSocket: blkSrv.SocketPath(),
 		RootfsReadOnly:    readOnly,
-		VsockCID:          m.nextCID.Add(1) + 2,
+		VsockCID:          vsockCID,
 		VsockUDSPath:      vsockPath,
 		AgentPort:         agentPort,
 		Env:               mergedEnv,
@@ -377,6 +614,8 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	if egressAtt != nil {
 		startCfg.TapDeviceName = egressAtt.TapDeviceName
 		startCfg.GuestMAC = egressAtt.GuestMAC
+		startCfg.GuestIP = egressAtt.GuestIP
+		startCfg.HostIP = egressAtt.HostIP
 	}
 
 	vmInst, err = m.vmmDriver.Start(ctx, startCfg)
@@ -391,26 +630,47 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		return Sandbox{}, err
 	}
 
+	bootReq := agentproto.BootstrapRequest{
+		ExposedPorts: exposedPorts,
+	}
+	if egressAtt != nil && len(egressAtt.CACertPEM) > 0 {
+		bootReq.CACertPEM = egressAtt.CACertPEM
+	}
+	bootResp, err := agentCli.Bootstrap(ctx, bootReq)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	caCertPath := bootResp.CACertPath
+	if len(bootReq.CACertPEM) > 0 && caCertPath == "" {
+		caCertPath = defaultGuestCACertPath
+	}
+
 	hbCtx, hbCancel := context.WithCancel(context.Background())
 	hbDone := make(chan struct{})
 	go m.heartbeatLoop(hbCtx, hbDone, blk)
 
 	inst := &instance{
-		id:          id,
-		volumeID:    volID,
-		branch:      branch,
-		readOnly:    readOnly,
-		workDir:     sbWorkDir,
-		vhostSocket: blkSrv.SocketPath(),
-		vsockSocket: vsockPath,
-		egressAtt:   egressAtt,
-		createdAt:   time.Now().UTC(),
-		blk:         blk,
-		blkServer:   blkSrv,
-		vm:          vmInst,
-		agent:       agentCli,
-		hbCancel:    hbCancel,
-		hbDone:      hbDone,
+		id:             id,
+		volumeID:       volID,
+		branch:         branch,
+		readOnly:       readOnly,
+		workDir:        sbWorkDir,
+		vhostSocket:    blkSrv.SocketPath(),
+		vsockSocket:    vsockPath,
+		vsockCID:       vsockCID,
+		agentPort:      agentPort,
+		caCertPath:     caCertPath,
+		exposedPorts:   exposedPorts,
+		exposedPortSet: exposedPortSet,
+		ingressLimiter: newBWTokenBucket(m.ingressRateBytesPS),
+		egressAtt:      egressAtt,
+		createdAt:      time.Now().UTC(),
+		blk:            blk,
+		blkServer:      blkSrv,
+		vm:             vmInst,
+		agent:          agentCli,
+		hbCancel:       hbCancel,
+		hbDone:         hbDone,
 	}
 
 	m.mu.Lock()
@@ -425,6 +685,92 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 
 	committed = true
 	return inst.info(), nil
+}
+
+func isProtectedProxyEnvKey(key string) bool {
+	switch strings.ToUpper(key) {
+	case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY":
+		return true
+	default:
+		return false
+	}
+}
+
+func isProtectedCAEnvKey(key string) bool {
+	switch key {
+	case "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE":
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeStartEnv(userEnv map[string]string, egressAtt *egress.Attachment) map[string]string {
+	merged := make(map[string]string, len(userEnv)+8)
+	for k, v := range userEnv {
+		if egressAtt != nil && isProtectedProxyEnvKey(k) {
+			continue
+		}
+		merged[k] = v
+	}
+	if egressAtt != nil {
+		for k, v := range egressAtt.Env {
+			merged[k] = v
+		}
+		if len(egressAtt.CACertPEM) > 0 {
+			merged["SSL_CERT_FILE"] = defaultGuestCACertPath
+			merged["NODE_EXTRA_CA_CERTS"] = defaultGuestCACertPath
+			merged["REQUESTS_CA_BUNDLE"] = defaultGuestCACertPath
+		}
+	}
+	return merged
+}
+
+func mergeExecEnv(reqEnv []string, egressAtt *egress.Attachment, caCertPath string) []string {
+	if egressAtt == nil {
+		return reqEnv
+	}
+	hasCA := len(egressAtt.CACertPEM) > 0
+	if hasCA && caCertPath == "" {
+		caCertPath = defaultGuestCACertPath
+	}
+
+	out := make([]string, 0, len(reqEnv)+len(egressAtt.Env)+3)
+	for _, kv := range reqEnv {
+		key := kv
+		if idx := strings.IndexByte(kv, '='); idx >= 0 {
+			key = kv[:idx]
+		}
+		if isProtectedProxyEnvKey(key) {
+			continue
+		}
+		if _, managed := egressAtt.Env[key]; managed {
+			continue
+		}
+		if hasCA && isProtectedCAEnvKey(key) {
+			continue
+		}
+		out = append(out, kv)
+	}
+
+	if len(egressAtt.Env) > 0 {
+		keys := make([]string, 0, len(egressAtt.Env))
+		for k := range egressAtt.Env {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			out = append(out, k+"="+egressAtt.Env[k])
+		}
+	}
+	if hasCA {
+		out = append(out,
+			"SSL_CERT_FILE="+caCertPath,
+			"NODE_EXTRA_CA_CERTS="+caCertPath,
+			"REQUESTS_CA_BUNDLE="+caCertPath,
+		)
+	}
+	return out
 }
 
 func (m *Manager) heartbeatLoop(ctx context.Context, done chan struct{}, blk *volume.BlockMount) {
@@ -535,7 +881,120 @@ func (m *Manager) Exec(ctx context.Context, id SandboxID, req ExecRequest) (Exec
 	if err != nil {
 		return ExecResponse{}, err
 	}
+	if inst.egressAtt != nil {
+		req.Env = mergeExecEnv(req.Env, inst.egressAtt, inst.caCertPath)
+	}
 	return inst.agent.Exec(ctx, req)
+}
+
+func (m *Manager) DialIngress(ctx context.Context, id SandboxID, guestPort uint16) (net.Conn, error) {
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	inst, err := m.getInstance(id)
+	if err != nil {
+		return nil, err
+	}
+	inst.commitMu.Lock()
+	destroyed := inst.destroyed
+	inst.commitMu.Unlock()
+	if destroyed {
+		return nil, ErrNotRunning
+	}
+
+	if guestPort == 0 || uint32(guestPort) == agentproto.DefaultPort || uint32(guestPort) == inst.agentPort {
+		return nil, fmt.Errorf("%w: port %d", ErrPortNotExposed, guestPort)
+	}
+	if _, ok := inst.exposedPortSet[guestPort]; !ok {
+		return nil, fmt.Errorf("%w: port %d", ErrPortNotExposed, guestPort)
+	}
+
+	conn, err := inst.vm.DialGuest(ctx, agentproto.IngressPort)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := handshakeIngressBridge(ctx, conn, guestPort); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	if inst.ingressLimiter != nil {
+		return &rateLimitedConn{
+			Conn:    conn,
+			limiter: inst.ingressLimiter,
+		}, nil
+	}
+	return conn, nil
+}
+
+func handshakeIngressBridge(ctx context.Context, conn net.Conn, guestPort uint16) error {
+	deadline := time.Now().Add(ingressHandshakeTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
+
+	stopWatch := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-stopWatch:
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		wg.Wait()
+		_ = conn.SetDeadline(time.Time{})
+	}()
+
+	cmd := fmt.Sprintf("OPEN %d\n", guestPort)
+	if _, err := io.WriteString(conn, cmd); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: write open: %v", ErrIngressHandshake, err)
+	}
+
+	line, err := readLineExactBounded(conn, ingressHandshakeMaxLineBytes)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: read response: %v", ErrIngressHandshake, err)
+	}
+	trimmed := strings.TrimRight(line, "\r\n")
+	if trimmed != "OK" {
+		return fmt.Errorf("%w: %q", ErrIngressHandshake, trimmed)
+	}
+	return nil
+}
+
+func readLineExactBounded(r io.Reader, limit int) (string, error) {
+	var (
+		b   [1]byte
+		out []byte
+	)
+	for len(out) < limit {
+		n, err := r.Read(b[:])
+		if n > 0 {
+			out = append(out, b[0])
+			if b[0] == '\n' {
+				return string(out), nil
+			}
+		}
+		if err != nil {
+			return string(out), err
+		}
+	}
+	return string(out), errors.New("handshake line too long")
 }
 
 func (m *Manager) Commit(ctx context.Context, id SandboxID, opts CommitOptions) (volume.Commit, error) {
@@ -653,6 +1112,7 @@ func (m *Manager) Fork(ctx context.Context, id SandboxID, opts ForkOptions) (San
 		KernelImage:    opts.KernelImage,
 		KernelBootArgs: opts.KernelBootArgs,
 		AgentPort:      opts.AgentPort,
+		ExposedPorts:   opts.ExposedPorts,
 		Env:            opts.Env,
 	})
 	if err != nil {
@@ -740,16 +1200,18 @@ func (m *Manager) teardownInstance(ctx context.Context, inst *instance) error {
 	if inst.vsockSocket != "" {
 		_ = os.Remove(inst.vsockSocket)
 	}
+	if inst.vsockCID >= 3 && m.cids != nil {
+		m.cids.release(inst.vsockCID)
+	}
 	return firstErr
 }
 
-func shortUDSPath(workDir string, id SandboxID, suffix string) string {
+func shortUDSPath(workDir string, id SandboxID, suffix string) (string, error) {
 	cand := filepath.Join(workDir, suffix+".sock")
-	if len(cand) < 100 {
-		return cand
+	if len(cand) >= maxUDSPathLen {
+		return "", fmt.Errorf("%w: unix socket path %q length %d >= %d", ErrInvalidInput, cand, len(cand), maxUDSPathLen)
 	}
-	sum := sha256.Sum256([]byte(workDir + "\x00" + string(id) + "\x00" + suffix))
-	return filepath.Join(os.TempDir(), fmt.Sprintf("bowl-%s-%s.sock", suffix, hex.EncodeToString(sum[:8])))
+	return cand, nil
 }
 
 func (m *Manager) Close() error {

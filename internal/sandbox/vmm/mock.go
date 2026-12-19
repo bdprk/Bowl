@@ -11,10 +11,12 @@ import (
 )
 
 type MockHooks struct {
-	OnExec       func(ctx context.Context, vm *MockVM, req agentproto.ExecRequest) (agentproto.ExecResponse, error)
-	OnFreeze     func(ctx context.Context, vm *MockVM, req agentproto.FreezeRequest) (agentproto.FreezeResponse, error)
-	OnThaw       func(ctx context.Context, vm *MockVM, req agentproto.ThawRequest) (agentproto.ThawResponse, error)
-	OnBlockWrite func(ctx context.Context, vm *MockVM, offset int64, data []byte) error
+	OnBootstrap   func(ctx context.Context, vm *MockVM, req agentproto.BootstrapRequest) (agentproto.BootstrapResponse, error)
+	OnExec        func(ctx context.Context, vm *MockVM, req agentproto.ExecRequest) (agentproto.ExecResponse, error)
+	OnFreeze      func(ctx context.Context, vm *MockVM, req agentproto.FreezeRequest) (agentproto.FreezeResponse, error)
+	OnThaw        func(ctx context.Context, vm *MockVM, req agentproto.ThawRequest) (agentproto.ThawResponse, error)
+	OnBlockWrite  func(ctx context.Context, vm *MockVM, offset int64, data []byte) error
+	OnDialIngress func(ctx context.Context, vm *MockVM, port uint32) (net.Conn, error)
 }
 
 type MockDriver struct {
@@ -68,6 +70,28 @@ func (d *MockDriver) Start(ctx context.Context, cfg StartConfig) (VM, error) {
 			return agentproto.HealthResponse{
 				Ready:   true,
 				Version: "mock-agent/1",
+			}, nil
+		},
+		BootstrapFunc: func(ctx context.Context, req agentproto.BootstrapRequest) (agentproto.BootstrapResponse, error) {
+			vm.bootstrapCount.Add(1)
+			reqCopy := agentproto.BootstrapRequest{
+				CACertPEM:    append([]byte(nil), req.CACertPEM...),
+				ExposedPorts: append([]uint16(nil), req.ExposedPorts...),
+			}
+			vm.mu.Lock()
+			vm.lastBootstrap = &reqCopy
+			fn := vm.hooks.OnBootstrap
+			vm.mu.Unlock()
+			if fn != nil {
+				return fn(ctx, vm, req)
+			}
+			var caPath string
+			if len(req.CACertPEM) > 0 {
+				caPath = "/run/bowl-egress-ca.pem"
+			}
+			return agentproto.BootstrapResponse{
+				CACertPath:   caPath,
+				ExposedPorts: reqCopy.ExposedPorts,
 			}, nil
 		},
 		ExecFunc: func(ctx context.Context, req agentproto.ExecRequest) (agentproto.ExecResponse, error) {
@@ -130,16 +154,18 @@ type MockVM struct {
 	vmCtx  context.Context
 	cancel context.CancelFunc
 
-	mu      sync.RWMutex
-	hooks   MockHooks
-	stopped bool
-	waitErr error
-	waitCh  chan struct{}
-	wg      sync.WaitGroup
+	mu            sync.RWMutex
+	hooks         MockHooks
+	lastBootstrap *agentproto.BootstrapRequest
+	stopped       bool
+	waitErr       error
+	waitCh        chan struct{}
+	wg            sync.WaitGroup
 
-	execCount   atomic.Int64
-	freezeCount atomic.Int64
-	thawCount   atomic.Int64
+	bootstrapCount atomic.Int64
+	execCount      atomic.Int64
+	freezeCount    atomic.Int64
+	thawCount      atomic.Int64
 }
 
 func (vm *MockVM) ID() string {
@@ -165,12 +191,19 @@ func (vm *MockVM) DialGuest(ctx context.Context, port uint32) (net.Conn, error) 
 	}
 	vm.mu.RLock()
 	stopped := vm.stopped
-	if !stopped {
+	onDialIngress := vm.hooks.OnDialIngress
+	if !stopped && port != agentproto.IngressPort {
 		vm.wg.Add(1)
 	}
 	vm.mu.RUnlock()
 	if stopped {
 		return nil, ErrVMStopped
+	}
+	if port == agentproto.IngressPort {
+		if onDialIngress == nil {
+			return nil, agentproto.ErrUnsupported
+		}
+		return onDialIngress(ctx, vm, port)
 	}
 
 	clientConn, serverConn := net.Pipe()
@@ -236,6 +269,22 @@ func (vm *MockVM) SimulateBlockWrite(ctx context.Context, offset int64, data []b
 		return nil
 	}
 	return fn(ctx, vm, offset, data)
+}
+
+func (vm *MockVM) BootstrapCount() int64 {
+	return vm.bootstrapCount.Load()
+}
+
+func (vm *MockVM) LastBootstrap() (agentproto.BootstrapRequest, bool) {
+	vm.mu.RLock()
+	defer vm.mu.RUnlock()
+	if vm.lastBootstrap == nil {
+		return agentproto.BootstrapRequest{}, false
+	}
+	return agentproto.BootstrapRequest{
+		CACertPEM:    append([]byte(nil), vm.lastBootstrap.CACertPEM...),
+		ExposedPorts: append([]uint16(nil), vm.lastBootstrap.ExposedPorts...),
+	}, true
 }
 
 func (vm *MockVM) ExecCount() int64 {

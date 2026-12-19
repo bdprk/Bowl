@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type discardRecord struct {
@@ -1214,5 +1215,139 @@ func TestScatterGatherReadCoalescing(t *testing.T) {
 		!bytes.Equal(c2, backend.data[baseOff+8192:baseOff+12288]) ||
 		!bytes.Equal(c3, backend.data[baseOff+12288:baseOff+16384]) {
 		t.Fatalf("scatter-gather coalesced read data mismatch")
+	}
+}
+
+func TestHandleDiscardRejectsOversizedSingleAndMultiChunk(t *testing.T) {
+	backend := newMemBlockBackend(256*1024, 512, false, "discard-guard")
+	q := newVirtQueue(0, backend, NewMemoryTable(), 64)
+
+	t.Run("oversized_single_chunk", func(t *testing.T) {
+		oversized := make([]byte, maxDiscardPayloadBytes+VirtioBlkDiscardSegSize)
+		status := []byte{0xff}
+		comp := q.handleDiscard(&parsedBlkReq{
+			head:       1,
+			header:     virtioBlkReqHeader{reqType: VirtioBlkTDiscard},
+			readChunks: [][]byte{oversized},
+			statusByte: status,
+		})
+		if status[0] != VirtioBlkSIOErr || comp.usedLen != 1 {
+			t.Fatalf("oversized single-chunk discard: status=%d usedLen=%d, want (IOErr, 1)", status[0], comp.usedLen)
+		}
+	})
+
+	t.Run("oversized_multi_chunk_aliased", func(t *testing.T) {
+		chunk := make([]byte, 1024)
+		chunks := make([][]byte, 64)
+		for i := range chunks {
+			chunks[i] = chunk
+		}
+		status := []byte{0xff}
+		comp := q.handleDiscard(&parsedBlkReq{
+			head:       2,
+			header:     virtioBlkReqHeader{reqType: VirtioBlkTDiscard},
+			readChunks: chunks,
+			statusByte: status,
+		})
+		if status[0] != VirtioBlkSIOErr || comp.usedLen != 1 {
+			t.Fatalf("oversized multi-chunk discard: status=%d usedLen=%d, want (IOErr, 1)", status[0], comp.usedLen)
+		}
+	})
+
+	t.Run("empty_and_unaligned", func(t *testing.T) {
+		for _, chunks := range [][][]byte{nil, {{}}, {make([]byte, VirtioBlkDiscardSegSize-1)}} {
+			status := []byte{0xff}
+			comp := q.handleDiscard(&parsedBlkReq{
+				head:       3,
+				header:     virtioBlkReqHeader{reqType: VirtioBlkTDiscard},
+				readChunks: chunks,
+				statusByte: status,
+			})
+			if status[0] != VirtioBlkSIOErr || comp.usedLen != 1 {
+				t.Fatalf("invalid discard (%d chunks): status=%d usedLen=%d, want (IOErr, 1)", len(chunks), status[0], comp.usedLen)
+			}
+		}
+	})
+
+	backend.mu.RLock()
+	if len(backend.discards) != 0 {
+		t.Fatalf("expected 0 backend discards after invalid requests, got %d", len(backend.discards))
+	}
+	backend.mu.RUnlock()
+
+	t.Run("valid_max_segments_multi_chunk_zero_heap_alloc", func(t *testing.T) {
+		var raw [maxDiscardPayloadBytes]byte
+		for i := 0; i < 128; i++ {
+			off := i * VirtioBlkDiscardSegSize
+			binary.LittleEndian.PutUint64(raw[off:off+8], uint64(i))
+			binary.LittleEndian.PutUint32(raw[off+8:off+12], 1)
+			binary.LittleEndian.PutUint32(raw[off+12:off+16], 0)
+		}
+		chunks := [][]byte{raw[0:512], raw[512:1024], raw[1024:1536], raw[1536:2048]}
+		status := []byte{0xff}
+		comp := q.handleDiscard(&parsedBlkReq{
+			head:       4,
+			header:     virtioBlkReqHeader{reqType: VirtioBlkTDiscard},
+			readChunks: chunks,
+			statusByte: status,
+		})
+		if status[0] != VirtioBlkSOK || comp.usedLen != 1 {
+			t.Fatalf("valid max discard: status=%d usedLen=%d, want (OK, 1)", status[0], comp.usedLen)
+		}
+		backend.mu.RLock()
+		nDiscards := len(backend.discards)
+		backend.mu.RUnlock()
+		if nDiscards != 128 {
+			t.Fatalf("expected 128 backend discards, got %d", nDiscards)
+		}
+	})
+}
+
+func TestRateLimiterAndDriverOptions(t *testing.T) {
+	drv := NewDriver(
+		WithRateLimit(50, 4096),
+		WithSocketMode(0o660),
+		WithSocketGID(1000),
+	).(*udsDriver)
+	if drv.cfg.iopsPerSec != 50 || drv.cfg.bytesPerSec != 4096 {
+		t.Fatalf("unexpected rate limit cfg: %+v", drv.cfg)
+	}
+	if drv.cfg.socketMode != 0o660 || drv.cfg.socketGID != 1000 {
+		t.Fatalf("unexpected socket cfg: %+v", drv.cfg)
+	}
+
+	defaultDrv := NewDriver().(*udsDriver)
+	if defaultDrv.cfg.socketMode != 0o600 || defaultDrv.cfg.socketGID != -1 {
+		t.Fatalf("unexpected default socket cfg: %+v", defaultDrv.cfg)
+	}
+
+	lim := newIORateLimiter(20, 0)
+	stopCh := make(chan struct{})
+	for i := 0; i < 20; i++ {
+		if !lim.wait(1, 0, stopCh) {
+			t.Fatalf("unexpected stop on op %d", i)
+		}
+	}
+	start := time.Now()
+	if !lim.wait(2, 0, stopCh) {
+		t.Fatalf("unexpected stop on throttled op")
+	}
+	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
+		t.Fatalf("expected rate limiter delay >= 40ms, got %v", elapsed)
+	}
+
+	limSlow := newIORateLimiter(1, 0)
+	_ = limSlow.wait(1, 0, stopCh)
+	cancelCh := make(chan struct{})
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		close(cancelCh)
+	}()
+	startCancel := time.Now()
+	if limSlow.wait(5, 0, cancelCh) {
+		t.Fatalf("expected wait to return false when stopCh closed")
+	}
+	if time.Since(startCancel) > 500*time.Millisecond {
+		t.Fatalf("rate limiter did not abort promptly on stopCh")
 	}
 }

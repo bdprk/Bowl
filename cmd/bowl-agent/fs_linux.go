@@ -111,37 +111,40 @@ func listenVsock(port uint32) (net.Listener, error) {
 }
 
 func (l *vsockListener) Accept() (net.Conn, error) {
-	var (
-		nfd       int
-		rsa       unix.Sockaddr
-		acceptErr error
-	)
-	err := l.rc.Read(func(fd uintptr) bool {
-		nfd, rsa, acceptErr = unix.Accept4(int(fd), unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
-		if errors.Is(acceptErr, unix.EAGAIN) || errors.Is(acceptErr, unix.EWOULDBLOCK) || errors.Is(acceptErr, unix.EINTR) {
-			return false
+	for {
+		var (
+			nfd       int
+			rsa       unix.Sockaddr
+			acceptErr error
+		)
+		err := l.rc.Read(func(fd uintptr) bool {
+			nfd, rsa, acceptErr = unix.Accept4(int(fd), unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
+			if errors.Is(acceptErr, unix.EAGAIN) || errors.Is(acceptErr, unix.EWOULDBLOCK) || errors.Is(acceptErr, unix.EINTR) {
+				return false
+			}
+			return true
+		})
+		if err != nil {
+			if errors.Is(err, os.ErrClosed) {
+				return nil, net.ErrClosed
+			}
+			return nil, err
 		}
-		return true
-	})
-	if err != nil {
-		if errors.Is(err, os.ErrClosed) {
-			return nil, net.ErrClosed
+		if acceptErr != nil {
+			return nil, acceptErr
 		}
-		return nil, err
-	}
-	if acceptErr != nil {
-		return nil, acceptErr
-	}
 
-	var remote vsockAddr
-	if vm, ok := rsa.(*unix.SockaddrVM); ok {
-		remote = vsockAddr{cid: vm.CID, port: vm.Port}
+		vm, ok := rsa.(*unix.SockaddrVM)
+		if !ok || !isAllowedVsockCID(vm.CID) {
+			_ = unix.Close(nfd)
+			continue
+		}
+		return &vsockConn{
+			file:   os.NewFile(uintptr(nfd), "vsock-conn"),
+			local:  l.addr,
+			remote: vsockAddr{cid: vm.CID, port: vm.Port},
+		}, nil
 	}
-	return &vsockConn{
-		file:   os.NewFile(uintptr(nfd), "vsock-conn"),
-		local:  l.addr,
-		remote: remote,
-	}, nil
 }
 
 func (l *vsockListener) Close() error {
@@ -168,6 +171,20 @@ func (c *vsockConn) Write(b []byte) (int, error) {
 
 func (c *vsockConn) Close() error {
 	return c.file.Close()
+}
+
+func (c *vsockConn) CloseWrite() error {
+	rc, err := c.file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var shutdownErr error
+	if err := rc.Control(func(fd uintptr) {
+		shutdownErr = unix.Shutdown(int(fd), unix.SHUT_WR)
+	}); err != nil {
+		return err
+	}
+	return shutdownErr
 }
 
 func (c *vsockConn) LocalAddr() net.Addr {

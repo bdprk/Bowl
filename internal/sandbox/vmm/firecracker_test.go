@@ -28,19 +28,58 @@ type recordedAPICall struct {
 }
 
 func TestFakeFirecrackerProcess(t *testing.T) {
-	if os.Getenv("BOWL_FAKE_FIRECRACKER") != "1" {
+	if os.Getenv("BOWL_FAKE_FIRECRACKER") != "1" && os.Getenv("BOWL_FAKE_JAILER") != "1" {
 		return
 	}
 
-	var apiSock string
+	var (
+		apiSock   string
+		chrootDir string
+	)
 	args := os.Args[1:]
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--api-sock" && i+1 < len(args) {
-			apiSock = args[i+1]
+	if os.Getenv("BOWL_FAKE_JAILER") == "1" {
+		var jailerArgs []string
+		for i, a := range args {
+			if a == "--" {
+				jailerArgs = args[i+1:]
+				break
+			}
 		}
-	}
-	if apiSock == "" {
-		os.Exit(2)
+		if argsPath := os.Getenv("BOWL_FAKE_JAILER_ARGS"); argsPath != "" {
+			raw, _ := json.Marshal(jailerArgs)
+			_ = os.WriteFile(argsPath, raw, 0o644)
+		}
+		var id, execFile, chrootBase string
+		for i := 0; i < len(jailerArgs); i++ {
+			switch jailerArgs[i] {
+			case "--id":
+				if i+1 < len(jailerArgs) {
+					id = jailerArgs[i+1]
+				}
+			case "--exec-file":
+				if i+1 < len(jailerArgs) {
+					execFile = jailerArgs[i+1]
+				}
+			case "--chroot-base-dir":
+				if i+1 < len(jailerArgs) {
+					chrootBase = jailerArgs[i+1]
+				}
+			}
+		}
+		if id == "" || execFile == "" || chrootBase == "" {
+			os.Exit(2)
+		}
+		chrootDir = filepath.Join(chrootBase, filepath.Base(execFile), id, "root")
+		apiSock = filepath.Join(chrootDir, "run", "firecracker.socket")
+	} else {
+		for i := 0; i < len(args); i++ {
+			if args[i] == "--api-sock" && i+1 < len(args) {
+				apiSock = args[i+1]
+			}
+		}
+		if apiSock == "" {
+			os.Exit(2)
+		}
 	}
 
 	tracePath := os.Getenv("BOWL_FAKE_FC_TRACE")
@@ -99,8 +138,12 @@ func TestFakeFirecrackerProcess(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			_ = os.Remove(cfg.UDSPath)
-			vln, err := net.Listen("unix", cfg.UDSPath)
+			listenPath := cfg.UDSPath
+			if chrootDir != "" && strings.HasPrefix(listenPath, "/") {
+				listenPath = filepath.Join(chrootDir, strings.TrimPrefix(listenPath, "/"))
+			}
+			_ = os.Remove(listenPath)
+			vln, err := net.Listen("unix", listenPath)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -188,6 +231,16 @@ func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.r.Read(p)
 }
 
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "bowl-fc-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func writeFakeFirecrackerScript(t *testing.T, dir, tracePath, failPath string) string {
 	t.Helper()
 	exe, err := os.Executable()
@@ -202,8 +255,22 @@ func writeFakeFirecrackerScript(t *testing.T, dir, tracePath, failPath string) s
 	return scriptPath
 }
 
+func writeFakeJailerScript(t *testing.T, dir, tracePath, argsPath string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	scriptPath := filepath.Join(dir, "jailer")
+	script := fmt.Sprintf("#!/bin/sh\nexport BOWL_FAKE_JAILER=1\nexport BOWL_FAKE_FC_TRACE=%q\nexport BOWL_FAKE_JAILER_ARGS=%q\nexec %q -test.run=^TestFakeFirecrackerProcess$ -- \"$@\"\n", tracePath, argsPath, exe)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake jailer script: %v", err)
+	}
+	return scriptPath
+}
+
 func TestFirecrackerDriverLifecycle(t *testing.T) {
-	baseDir := t.TempDir()
+	baseDir := shortTempDir(t)
 	workDir := filepath.Join(baseDir, "sb-1")
 	tracePath := filepath.Join(baseDir, "trace.json")
 	binPath := writeFakeFirecrackerScript(t, baseDir, tracePath, "")
@@ -343,7 +410,7 @@ func TestFirecrackerDriverLifecycle(t *testing.T) {
 }
 
 func TestFirecrackerDriverAPIFailureCleanup(t *testing.T) {
-	baseDir := t.TempDir()
+	baseDir := shortTempDir(t)
 	workDir := filepath.Join(baseDir, "sb-fail")
 	tracePath := filepath.Join(baseDir, "trace.json")
 	binPath := writeFakeFirecrackerScript(t, baseDir, tracePath, "/drives/rootfs")
@@ -379,6 +446,219 @@ func TestFirecrackerDriverValidation(t *testing.T) {
 	}
 	if _, err := drv.Start(context.Background(), StartConfig{}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("empty cfg: got %v, want ErrInvalidConfig", err)
+	}
+
+	baseCfg := StartConfig{
+		SandboxID:         "sb-req",
+		WorkDir:           shortTempDir(t),
+		KernelImagePath:   "/boot/vmlinux",
+		RootfsVhostSocket: "/blk.sock",
+	}
+	for _, opts := range []FirecrackerOptions{
+		{RequireJailer: true},
+		{RequireJailer: true, JailerPath: "/usr/bin/jailer", UID: 0, GID: 1000},
+		{RequireJailer: true, JailerPath: "/usr/bin/jailer", UID: 1000, GID: 0},
+		{JailerPath: "/usr/bin/jailer", UID: 0, GID: 1000},
+	} {
+		d := NewFirecrackerDriver(opts)
+		if _, err := d.Start(context.Background(), baseCfg); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("RequireJailer/jailer validation (%+v): got %v, want ErrInvalidConfig", opts, err)
+		}
+	}
+}
+
+func TestFirecrackerJailerArgsAndBootIPWiring(t *testing.T) {
+	baseDir := shortTempDir(t)
+	chrootBase := filepath.Join(baseDir, "j")
+	workDir := filepath.Join(baseDir, "w")
+	tracePath := filepath.Join(baseDir, "trace.json")
+	argsPath := filepath.Join(baseDir, "jargs.json")
+	kernelPath := filepath.Join(baseDir, "vmlinux")
+	if err := os.WriteFile(kernelPath, []byte("fake-kernel-image"), 0o644); err != nil {
+		t.Fatalf("write fake kernel: %v", err)
+	}
+
+	fakeFCBin := filepath.Join(baseDir, "firecracker")
+	jailerScript := writeFakeJailerScript(t, baseDir, tracePath, argsPath)
+
+	rxLimit := &RateLimiterConfig{
+		Bandwidth: &TokenBucket{Size: 10 << 20, RefillTimeMs: 1000},
+		Ops:       &TokenBucket{Size: 1000, RefillTimeMs: 1000},
+	}
+	txLimit := &RateLimiterConfig{
+		Bandwidth: &TokenBucket{Size: 5 << 20, RefillTimeMs: 1000},
+	}
+
+	drv := NewFirecrackerDriver(FirecrackerOptions{
+		BinaryPath:        fakeFCBin,
+		JailerPath:        jailerScript,
+		ChrootBaseDir:     chrootBase,
+		UID:               1001,
+		GID:               1002,
+		CgroupVersion:     "2",
+		CgroupCPUQuota:    "100000 100000",
+		CgroupMemoryMax:   "536870912",
+		CgroupPidsMax:     64,
+		RequireJailer:     true,
+		DefaultNetRxRate:  rxLimit,
+		DefaultNetTxRate:  txLimit,
+		SocketWaitTimeout: 3 * time.Second,
+		ShutdownTimeout:   2 * time.Second,
+		APITimeout:        3 * time.Second,
+	})
+
+	paths := drv.SandboxRuntimePaths("sbj")
+	if !paths.UseJailer {
+		t.Fatalf("expected UseJailer=true")
+	}
+	wantChroot := filepath.Join(chrootBase, "firecracker", "sbj", "root")
+	if paths.ChrootDir != wantChroot || paths.HostRootfsSock != filepath.Join(wantChroot, "blk.sock") || paths.GuestRootfsSock != "/blk.sock" {
+		t.Fatalf("unexpected runtime paths: %+v", paths)
+	}
+
+	norm := normalizeConfig(StartConfig{
+		TapDeviceName: "btap0",
+		GuestIP:       "10.200.0.2",
+		HostIP:        "10.200.0.1",
+	}, "", "")
+	wantIPArg := "ip=10.200.0.2::10.200.0.1:255.255.255.252::eth0:off"
+	if !strings.Contains(norm.KernelBootArgs, wantIPArg) {
+		t.Fatalf("expected boot args to contain %q, got %q", wantIPArg, norm.KernelBootArgs)
+	}
+	normExisting := normalizeConfig(StartConfig{
+		TapDeviceName:  "btap0",
+		GuestIP:        "10.200.0.2",
+		HostIP:         "10.200.0.1",
+		KernelBootArgs: "console=ttyS0 ip=dhcp",
+	}, "", "")
+	if strings.Count(normExisting.KernelBootArgs, "ip=") != 1 {
+		t.Fatalf("expected existing ip= not to be duplicated, got %q", normExisting.KernelBootArgs)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	vm, err := drv.Start(ctx, StartConfig{
+		SandboxID:         "sbj",
+		WorkDir:           workDir,
+		VCPUCount:         1,
+		MemSizeMiB:        256,
+		KernelImagePath:   kernelPath,
+		RootfsVhostSocket: paths.HostRootfsSock,
+		TapDeviceName:     "btap0",
+		GuestMAC:          "02:42:0a:00:00:01",
+		GuestIP:           "10.200.0.2",
+		HostIP:            "10.200.0.1",
+		VsockCID:          3,
+		AgentPort:         agentproto.DefaultPort,
+	})
+	if err != nil {
+		t.Fatalf("Start jailed VM: %v", err)
+	}
+
+	if fi, err := os.Stat(workDir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("workDir perm = %o (err=%v), want 0700", fi.Mode().Perm(), err)
+	}
+	if fi, err := os.Stat(filepath.Join(workDir, "firecracker.log")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("firecracker.log perm = %o (err=%v), want 0600", fi.Mode().Perm(), err)
+	}
+
+	if _, err := os.Stat(filepath.Join(paths.ChrootDir, "vmlinux")); err != nil {
+		t.Fatalf("expected staged vmlinux in chroot: %v", err)
+	}
+
+	rawArgs, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatalf("read jailer args: %v", err)
+	}
+	var jArgs []string
+	if err := json.Unmarshal(rawArgs, &jArgs); err != nil {
+		t.Fatalf("unmarshal jailer args: %v", err)
+	}
+	joined := strings.Join(jArgs, " ")
+	if strings.Contains(joined, "--daemonize") {
+		t.Fatalf("jailer must NOT be invoked with --daemonize: %v", jArgs)
+	}
+	for _, want := range []string{
+		"--id sbj",
+		"--exec-file " + fakeFCBin,
+		"--uid 1001",
+		"--gid 1002",
+		"--chroot-base-dir " + chrootBase,
+		"--cgroup-version 2",
+		"--cgroup cpu.max=100000 100000",
+		"--cgroup memory.max=536870912",
+		"--cgroup pids.max=64",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("jailer args missing %q: got %q", want, joined)
+		}
+	}
+
+	rawTrace, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	var calls []recordedAPICall
+	if err := json.Unmarshal(rawTrace, &calls); err != nil {
+		t.Fatalf("unmarshal trace: %v", err)
+	}
+	byPath := make(map[string]json.RawMessage)
+	for _, c := range calls {
+		byPath[c.Path] = c.Body
+	}
+
+	var boot fcBootSource
+	if err := json.Unmarshal(byPath["/boot-source"], &boot); err != nil {
+		t.Fatalf("unmarshal boot-source: %v", err)
+	}
+	if boot.KernelImagePath != "/vmlinux" {
+		t.Fatalf("jailed kernel_image_path = %q, want /vmlinux", boot.KernelImagePath)
+	}
+	if !strings.Contains(boot.BootArgs, wantIPArg) {
+		t.Fatalf("jailed boot_args = %q, want %q", boot.BootArgs, wantIPArg)
+	}
+
+	var drvCfg fcDrive
+	if err := json.Unmarshal(byPath["/drives/rootfs"], &drvCfg); err != nil {
+		t.Fatalf("unmarshal drive: %v", err)
+	}
+	if drvCfg.Socket != "/blk.sock" {
+		t.Fatalf("jailed rootfs socket = %q, want /blk.sock", drvCfg.Socket)
+	}
+
+	var nic fcNetworkInterface
+	if err := json.Unmarshal(byPath["/network-interfaces/eth0"], &nic); err != nil {
+		t.Fatalf("unmarshal nic: %v", err)
+	}
+	if nic.RxRateLimiter == nil || nic.RxRateLimiter.Bandwidth == nil || nic.RxRateLimiter.Bandwidth.Size != 10<<20 {
+		t.Fatalf("unexpected rx_rate_limiter: %+v", nic.RxRateLimiter)
+	}
+	if nic.TxRateLimiter == nil || nic.TxRateLimiter.Bandwidth == nil || nic.TxRateLimiter.Bandwidth.Size != 5<<20 {
+		t.Fatalf("unexpected tx_rate_limiter: %+v", nic.TxRateLimiter)
+	}
+
+	var vs fcVsock
+	if err := json.Unmarshal(byPath["/vsock"], &vs); err != nil {
+		t.Fatalf("unmarshal vsock: %v", err)
+	}
+	if vs.UDSPath != "/vsock.sock" {
+		t.Fatalf("jailed vsock uds_path = %q, want /vsock.sock", vs.UDSPath)
+	}
+
+	cli := agentproto.NewDialClient(func(ctx context.Context) (io.ReadWriteCloser, error) {
+		return vm.DialGuest(ctx, agentproto.DefaultPort)
+	})
+	defer cli.Close()
+	if h, err := cli.WaitReady(ctx, 10*time.Millisecond); err != nil || !h.Ready {
+		t.Fatalf("WaitReady jailed VM: resp=%+v err=%v", h, err)
+	}
+
+	if err := vm.Stop(ctx); err != nil {
+		t.Fatalf("Stop jailed VM: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(paths.ChrootDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected chroot dir cleaned up on Stop, stat err=%v", err)
 	}
 }
 

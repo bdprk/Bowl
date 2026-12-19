@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -221,13 +222,19 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 		}, nil
 	})
 
+	workDir, err := os.MkdirTemp("/tmp", "bowl-sb-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp workDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
 	mgr, err := sandbox.NewManager(sandbox.Options{
 		Volumes:     volumes,
 		Egress:      egMgr,
 		VMM:         failDriver,
 		BlockServer: blkDriver,
 		Images:      resolver,
-		WorkDir:     filepath.Join(t.TempDir(), "sandbox-work"),
+		WorkDir:     workDir,
 		LeaseTTL:    3 * time.Second,
 	})
 	if err != nil {
@@ -1645,5 +1652,139 @@ func TestDirtyDeltaBlocksMergeAndDiscardUpperCleansHostDelta(t *testing.T) {
 	gotFeat, err := env.volumes.ReadFile(ctx, sb1.VolumeID, sb1.Branch, "/feat.txt")
 	if err != nil || string(gotFeat) != "from-feat\n" {
 		t.Fatalf("merged /feat.txt mismatch: got=%q err=%v", string(gotFeat), err)
+	}
+}
+
+func TestSandboxBootstrapEnvHardeningAndDialIngress(t *testing.T) {
+	ctx := context.Background()
+	masterKey := bytes.Repeat([]byte{0x33}, 32)
+	env := setupSandboxEnv(t, true, &egress.ManagerOptions{
+		MasterKey: masterKey,
+		Isolator:  egress.NewLoopbackIsolator(),
+	})
+
+	if _, err := env.mgr.Create(ctx, sandbox.CreateOptions{
+		NewVolume: &sandbox.NewRootfsVolumeSpec{
+			ImageRef:   "bowl/base:v8",
+			VolumeName: "bad-port-vol",
+		},
+		ExposedPorts: []uint16{5200},
+	}); !errors.Is(err, sandbox.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for ExposedPorts=[5200], got %v", err)
+	}
+
+	var capturedExecEnv []string
+	env.mockVMM = vmm.NewMockDriver(vmm.MockHooks{
+		OnExec: func(ctx context.Context, vm *vmm.MockVM, req agentproto.ExecRequest) (agentproto.ExecResponse, error) {
+			capturedExecEnv = append([]string(nil), req.Env...)
+			return agentproto.ExecResponse{ExitCode: 0}, nil
+		},
+		OnDialIngress: func(ctx context.Context, vm *vmm.MockVM, port uint32) (net.Conn, error) {
+			if port != agentproto.IngressPort {
+				return nil, fmt.Errorf("unexpected ingress port %d", port)
+			}
+			clientConn, serverConn := net.Pipe()
+			go func() {
+				defer serverConn.Close()
+				var buf [64]byte
+				n, err := serverConn.Read(buf[:])
+				if err != nil {
+					return
+				}
+				if string(buf[:n]) != "OPEN 8080\n" {
+					_, _ = serverConn.Write([]byte("ERR denied\n"))
+					return
+				}
+				_, _ = serverConn.Write([]byte("OK\n"))
+				payload, _ := io.ReadAll(io.LimitReader(serverConn, 5))
+				_, _ = serverConn.Write(append([]byte("pong:"), payload...))
+			}()
+			return clientConn, nil
+		},
+	})
+	env.vmmDriver.Driver = env.mockVMM
+
+	sb, err := env.mgr.Create(ctx, sandbox.CreateOptions{
+		NewVolume: &sandbox.NewRootfsVolumeSpec{
+			ImageRef:   "bowl/base:v8",
+			VolumeName: "ingress-bootstrap-vol",
+		},
+		ExposedPorts: []uint16{8080},
+	})
+	if err != nil {
+		t.Fatalf("Create sandbox: %v", err)
+	}
+	defer env.mgr.Destroy(ctx, sb.ID)
+
+	mvm, ok := env.mockVMM.VM(string(sb.ID))
+	if !ok {
+		t.Fatalf("expected mock VM for %s", sb.ID)
+	}
+	if mvm.BootstrapCount() != 1 {
+		t.Fatalf("expected Bootstrap called once, got %d", mvm.BootstrapCount())
+	}
+	bootReq, ok := mvm.LastBootstrap()
+	if !ok || len(bootReq.ExposedPorts) != 1 || bootReq.ExposedPorts[0] != 8080 {
+		t.Fatalf("unexpected BootstrapRequest: %+v", bootReq)
+	}
+	if len(bootReq.CACertPEM) == 0 {
+		t.Fatalf("expected CACertPEM passed to Bootstrap")
+	}
+	if mvm.Config().GuestIP != sb.Egress.GuestIP || mvm.Config().HostIP != sb.Egress.HostIP {
+		t.Fatalf("expected GuestIP/HostIP passed to VMM: got (%q,%q), want (%q,%q)",
+			mvm.Config().GuestIP, mvm.Config().HostIP, sb.Egress.GuestIP, sb.Egress.HostIP)
+	}
+
+	if _, err := env.mgr.Exec(ctx, sb.ID, sandbox.ExecRequest{
+		Command: "env",
+		Env: []string{
+			"USER_VAR=keep",
+			"HTTP_PROXY=http://evil.local:1",
+			"https_proxy=http://evil.local:2",
+			"NO_PROXY=*",
+			"SSL_CERT_FILE=/tmp/evil.pem",
+		},
+	}); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	envMap := make(map[string]string)
+	for _, kv := range capturedExecEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			if strings.Contains(v, "evil") {
+				t.Fatalf("evil override leaked into Exec env: %q", kv)
+			}
+			envMap[k] = v
+		}
+	}
+	if envMap["USER_VAR"] != "keep" {
+		t.Fatalf("expected USER_VAR=keep, got %+v", envMap)
+	}
+	if envMap["SSL_CERT_FILE"] != "/run/bowl-egress-ca.pem" ||
+		envMap["NODE_EXTRA_CA_CERTS"] != "/run/bowl-egress-ca.pem" ||
+		envMap["REQUESTS_CA_BUNDLE"] != "/run/bowl-egress-ca.pem" {
+		t.Fatalf("missing CA env vars: %+v", envMap)
+	}
+
+	if _, err := env.mgr.DialIngress(ctx, sb.ID, 5200); !errors.Is(err, sandbox.ErrPortNotExposed) {
+		t.Fatalf("DialIngress(5200) err = %v, want ErrPortNotExposed", err)
+	}
+	if _, err := env.mgr.DialIngress(ctx, sb.ID, 9090); !errors.Is(err, sandbox.ErrPortNotExposed) {
+		t.Fatalf("DialIngress(9090) err = %v, want ErrPortNotExposed", err)
+	}
+
+	conn, err := env.mgr.DialIngress(ctx, sb.ID, 8080)
+	if err != nil {
+		t.Fatalf("DialIngress(8080): %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatalf("write ingress: %v", err)
+	}
+	reply, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read ingress: %v", err)
+	}
+	if string(reply) != "pong:hello" {
+		t.Fatalf("ingress reply = %q, want pong:hello", string(reply))
 	}
 }

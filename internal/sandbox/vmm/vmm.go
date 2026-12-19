@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"path/filepath"
+	"strings"
 
 	"github.com/starsrc/bowl/internal/sandbox/agentproto"
 )
@@ -28,6 +29,17 @@ type VM interface {
 	Wait(ctx context.Context) error
 }
 
+type TokenBucket struct {
+	Size         int64 `json:"size"`
+	OneTimeBurst int64 `json:"one_time_burst,omitempty"`
+	RefillTimeMs int64 `json:"refill_time"`
+}
+
+type RateLimiterConfig struct {
+	Bandwidth *TokenBucket `json:"bandwidth,omitempty"`
+	Ops       *TokenBucket `json:"ops,omitempty"`
+}
+
 type StartConfig struct {
 	SandboxID         string
 	WorkDir           string
@@ -39,10 +51,24 @@ type StartConfig struct {
 	RootfsReadOnly    bool
 	TapDeviceName     string
 	GuestMAC          string
+	GuestIP           string
+	HostIP            string
+	NetRxRateLimiter  *RateLimiterConfig
+	NetTxRateLimiter  *RateLimiterConfig
 	VsockCID          uint32
 	VsockUDSPath      string
 	AgentPort         uint32
 	Env               map[string]string
+}
+
+func hasBootArgKey(bootArgs, key string) bool {
+	prefix := key + "="
+	for _, tok := range strings.Fields(bootArgs) {
+		if strings.HasPrefix(tok, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeConfig(cfg StartConfig, defaultKernel, defaultBootArgs string) StartConfig {
@@ -63,6 +89,9 @@ func normalizeConfig(cfg StartConfig, defaultKernel, defaultBootArgs string) Sta
 		} else {
 			cfg.KernelBootArgs = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"
 		}
+	}
+	if cfg.TapDeviceName != "" && cfg.GuestIP != "" && cfg.HostIP != "" && !hasBootArgKey(cfg.KernelBootArgs, "ip") {
+		cfg.KernelBootArgs = strings.TrimSpace(cfg.KernelBootArgs) + " ip=" + cfg.GuestIP + "::" + cfg.HostIP + ":255.255.255.252::eth0:off"
 	}
 	if cfg.VsockCID < 3 {
 		cfg.VsockCID = 3
