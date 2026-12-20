@@ -10,7 +10,7 @@ title: 运维与后台任务
 
 :::info 区分 `task` 与 `sandbox exec`
 
-`bowl task` 查看的是控制面**内部异步作业队列**（存储在 PostgreSQL 中，由 `bowld` 内的 worker 执行），例如卷提交的缓存构建与层回收任务。它**不是**沙箱内的命令执行器，不包含 `stdout`/`stderr`、Shell 退出码或任务级超时参数。
+`bowl task` 查看的是控制面调度器（`control.Scheduler`，内部 `control/task`）管理的**内部异步作业队列**（存储在 PostgreSQL 中，由 `bowld` 内的 worker 执行），例如由控制面注册并执行的卷提交缓存构建（`build_layer_cache`）与层回收（`reclaim_layer`）任务。`volume` 与任务队列保持解耦，仅通过事务 Outbox 发出任务请求。它**不是**沙箱内的命令执行器，不包含 `stdout`/`stderr`、Shell 退出码或任务级超时参数。
 
 :::
 
@@ -24,7 +24,7 @@ pending --> processing --> success
                 +--> failed  (可手动 retry)
 ```
 
-默认最大尝试次数为 `3`（`DefaultMaxAttempts`），重试采用指数退避；部分不可重试错误会直接进入 `failed`。
+默认最大尝试次数为 `3`（`DefaultMaxAttempts`），重试采用指数退避；部分不可重试错误会直接进入 `failed`。调度器的并发数、轮询间隔、租约 TTL、回收周期与退避上下界均可通过 `bowl.yaml` 的 `task.*` 字段（或对应 `BOWL_TASK_*` 环境变量与 CLI flag）调整，详见 [部署与配置](../deployment.md)。
 
 ### 常用运维命令
 
@@ -93,7 +93,7 @@ bowl gc
 Bowl 仅依赖两类存储，没有外部对象存储或缓存中间件：
 
 - **PostgreSQL**：保存镜像目录、卷/分支/提交/标签元数据、活跃挂载租约、沙箱状态、加密后的出站密钥、出站审计事件、后台任务及任务日志。
-- **本地 `--data-dir`**：
+- **本地 `--data-dir`**（可通过 `volume.block_data_dir` 与 `sandbox.work_dir` 单独指定子目录路径）：
   - `objects/`：内容寻址的不可变对象分片（本地文件系统）。
   - `blocks/`：卷块设备缓存与未提交分支 `.delta` 文件（包括 `image-cache/` 与 `branch-deltas/`）。
   - `egress.key`：仅在 `mock` 驱动且未指定 `--egress-master-key` 时自动生成（权限 `0600`）。

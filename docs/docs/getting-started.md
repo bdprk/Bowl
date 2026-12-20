@@ -45,6 +45,12 @@ export BOWL_EGRESS_MASTER_KEY="$(openssl rand -hex 32)"
 
 输出应包含 `driver` 为 `firecracker`、`database` 正常以及 `egress` 启用状态。
 
+:::note
+
+上述参数与环境变量也可以统一写入 `bowl.yaml`（参考仓库根目录 `bowl.example.yaml`），并通过 `--config <path>` 或默认搜索路径（`./bowl.yaml`、`~/.config/bowl/bowl.yaml`、`/etc/bowl/bowl.yaml`）加载；详见[部署与配置](./deployment.md)。
+
+:::
+
 :::tip
 
 **非 Linux 本地开发模式（`mock`）**：在 macOS 等非 Linux 平台上，`--driver auto`（默认值）会自动回退到 `mock` 驱动，且会自动在 `<data-dir>/egress.key` 生成本地开发主密钥。你可以直接运行：

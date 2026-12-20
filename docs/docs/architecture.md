@@ -16,7 +16,7 @@ Bowl 采用**单一控制面守护进程 + 外部 PostgreSQL + 本地对象目�
                                          |                                        |
                                          |  +----------------------------------+  |
                                          |  | control (/v1/ API + Scheduler)   |  |
-                                         |  |   └─ control/task (Store+Runner) |  |
+                                         |  |   `-- control/task (Store+Runner)|  |
                                          |  +----------------------------------+  |
                                          |     |           |           |          |
                                          |     v           v           v          |
@@ -55,7 +55,7 @@ Bowl 采用**单一控制面守护进程 + 外部 PostgreSQL + 本地对象目�
 | `volume` | `layer`、`objectstore` | 逻辑卷（`data`/`rootfs`）、提交 DAG、缓存构建/回收原语、分支与标签、挂载租约、配额、`diff`/`merge` 及块设备挂载；通过事务内 `Outbox` 钩子与调度层解耦（零 `task` 依赖） |
 | `sandbox` | `volume` | 沙箱生命周期管理（`running`/`stopped`）、`vmm`（Firecracker/`mock`）、`vhost-user-blk`、`agentproto`、`egress` 与 `ingress` |
 | `control/task` | 无 | `control` 内部子包：基于 PostgreSQL 的后台异步任务队列（`pending`/`processing`/`failed`/`success`），支持租约围栏、重试、依赖与结构化日志 |
-| `control` | `oci`、`volume`、`sandbox`、`control/task` | 对外暴露 `/v1/` HTTP API，统一错误处理、请求校验，并经由 `control.Scheduler` 统一调度全部后台异步任务（实现 `volume.Outbox` 并驱动缓存构建与层回收） |
+| `control` | `oci`、`volume`、`sandbox`、`layer`、`control/task` | 对外暴露 `/v1/` HTTP API，统一错误处理、请求校验，并经由 `control.Scheduler` 统一调度全部后台异步任务（实现 `volume.Outbox` 并驱动缓存构建与层回收） |
 
 ## 关键数据流
 

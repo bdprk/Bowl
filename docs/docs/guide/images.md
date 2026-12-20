@@ -19,7 +19,7 @@ bowl image pull --platform linux/amd64 --policy always docker.io/library/alpine:
 
 | 参数 | 说明 |
 | --- | --- |
-| `--platform` | 目标平台，如 `linux/amd64`、`linux/arm64`；留空时默认使用 `bowld` 宿主机对应的 `linux/<arch>`。 |
+| `--platform` | 目标平台，如 `linux/amd64`、`linux/arm64`；留空时使用 `bowld` 的 `oci.default_platform`，若也未配置则默认 `linux/<arch>`。 |
 | `--policy` | 拉取策略：支持 `if_not_present`（默认，亦接受 `if-not-present`）和 `always`。 |
 
 :::note
@@ -76,7 +76,7 @@ bowl image prune
 :::warning
 
 - **仅支持匿名拉取**：当前版本拉取远端镜像时固定使用匿名认证，**不支持私有镜像仓库的用户名/密码或 Token 登录**。
-- **不支持 HTTP / 不安全仓库参数**：虽然底层镜像库支持不安全仓库选项，但当前 `bowld` 并未暴露对应的 CLI 启动参数或环境变量（参见[故障排查与 FAQ](../reference/troubleshooting-and-faq.md)），远端拉取默认按 HTTPS 处理。
+- **HTTP / 不安全仓库**：若需从内网 HTTP 仓库拉取，可在启动 `bowld` 时通过 `oci.insecure: true`、`BOWL_OCI_INSECURE=true` 或 `--oci-insecure` 开启（默认关闭，详见[部署与配置](../deployment.md)）。
 
 :::
 

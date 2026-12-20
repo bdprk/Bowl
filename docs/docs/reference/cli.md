@@ -18,7 +18,7 @@ title: 命令参考
 | `--json` | `BOWL_JSON` (`BOWL_CLIENT_JSON`) | `client.json` | `false` | 输出格式化后的 JSON |
 | `-q`, `--quiet` | `BOWL_QUIET` (`BOWL_CLIENT_QUIET`) | `client.quiet` | `false` | 仅输出主 ID 或名称 |
 
-未指定 `--config` / `BOWL_CONFIG` 时，默认按以下顺序查找配置文件：`./bowl.yaml` -> `$HOME/.config/bowl/bowl.yaml` -> `/etc/bowl/bowl.yaml`。
+未指定 `--config` / `BOWL_CONFIG` 时，默认按以下顺序查找配置文件：`./bowl.yaml` -> `$HOME/.config/bowl/bowl.yaml` -> `/etc/bowl/bowl.yaml`。配置文件采用严格校验：若显式指定 `--config` / `BOWL_CONFIG` 但文件不存在，或 YAML 含未知键，命令会以退出码 `2` 报错。若配置文件/环境变量开启了 `client.json`，显式传入 `-q`/`--quiet`（且未传 `--json`）时会自动关闭 JSON 输出。
 
 连接目标按层级优先级选择（命中即止）：
 

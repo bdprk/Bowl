@@ -14,7 +14,7 @@ title: 部署与配置
   - 沙箱工作目录（可通过 `sandbox.work_dir` 单独指定）与 Unix Socket（启用 `--unix-socket` 时默认位于 `/tmp/bowl/bowld.sock`，权限 `0600`）。
 - **Linux 生产运行时**（启用 `firecracker` 驱动时）：
   - `firecracker` 二进制与兼容的 Guest 内核镜像（`--kernel-image`）。
-  - 可选：`jailer` 二进制与非 root `--jailer-uid` / `--jailer-gid`（用于 chroot 与 cgroup v2 资源隔离）。
+  - 可选：`jailer` 二进制与非 root `--jailer-uid` / `--jailer-gid`（用于 chroot 与 cgroup v1/v2 资源隔离，默认 `cgroup_version: "2"`）。
   - 宿主机内核支持 `vhost-user-blk`、`AF_VSOCK`、TAP 设备以及 eBPF TC（启用 Egress 时）。
   - Guest 根文件系统需内置并运行 `bowl-agent`（默认控制端口 `vsock:5200`，入站桥接端口 `vsock:5201`）。
 
@@ -43,7 +43,7 @@ CLI Flags  >  环境变量 (BOWL_*)  >  配置文件 (bowl.yaml)  >  内置默�
 
 :::note
 
-YAML 解析采用严格模式（`UnmarshalExact`），任何未知或拼写错误的配置键都会导致启动失败并返回退出码 `2`。
+YAML 解析采用严格模式（`UnmarshalExact`），任何未知或拼写错误的配置键都会导致启动失败并返回退出码 `2`。当同一配置项列有多个环境变量（括号内为别名）时，按从左到右的顺序取第一个已设置的变量；字符串类环境变量允许空值以显式覆盖 YAML（如 `BOWL_UNIX_SOCKET=""`），非字符串类（`bool`/`int`/`int64`/`duration`）会忽略空白值。
 
 :::
 
@@ -64,9 +64,9 @@ YAML 解析采用严格模式（`UnmarshalExact`），任何未知或拼写错�
 | `--unix-socket` | `BOWL_UNIX_SOCKET` | `unix_socket` | `/tmp/bowl/bowld.sock` | 控制面 Unix Socket 路径；显式设为空字符串可禁用 UDS（并覆盖 YAML） |
 | `--listen-addr` | `BOWL_LISTEN_ADDR` | `listen_addr` | `""` | 可选的控制面 TCP 监听地址（与 `--unix-socket` 至少设置其一） |
 | `--driver` | `BOWL_DRIVER` | `driver` | `auto` | 沙箱驱动：`auto`、`firecracker` 或 `mock` |
-| `--server-shutdown-timeout` | `BOWL_SERVER_SHUTDOWN_TIMEOUT` | `server.shutdown_timeout` | `15s` | 优雅停机最大超时时间 |
-| `--server-read-header-timeout` | `BOWL_SERVER_READ_HEADER_TIMEOUT` | `server.read_header_timeout` | `10s` | 控制面 HTTP 服务读请求头超时 |
-| `--server-idle-timeout` | `BOWL_SERVER_IDLE_TIMEOUT` | `server.idle_timeout` | `60s` | 控制面 HTTP 服务空闲连接超时 |
+| `--server-shutdown-timeout` | `BOWL_SERVER_SHUTDOWN_TIMEOUT` | `server.shutdown_timeout` | `15s` | 优雅停机最大超时时间（`>= 0`；为 `0` 时回退默认值） |
+| `--server-read-header-timeout` | `BOWL_SERVER_READ_HEADER_TIMEOUT` | `server.read_header_timeout` | `10s` | 控制面 HTTP 服务读请求头超时（`>= 0`；为 `0` 时回退默认值） |
+| `--server-idle-timeout` | `BOWL_SERVER_IDLE_TIMEOUT` | `server.idle_timeout` | `60s` | 控制面 HTTP 服务空闲连接超时（`>= 0`；为 `0` 时回退默认值） |
 
 :::warning
 
@@ -78,9 +78,9 @@ YAML 解析采用严格模式（`UnmarshalExact`），任何未知或拼写错�
 
 | Flag | 环境变量 | YAML 键 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `--objectstore-max-object-size` | `BOWL_OBJECTSTORE_MAX_OBJECT_SIZE` | `objectstore.max_object_size` | `67108864` (64 MiB) | 单个不可变对象分块上限（字节，最小值 `65536`） |
-| `--layer-pack-threshold` | `BOWL_LAYER_PACK_THRESHOLD` | `layer.pack_threshold` | `67108864` (64 MiB) | 层打包阈值（字节） |
-| `--oci-default-platform` | `BOWL_OCI_DEFAULT_PLATFORM` | `oci.default_platform` | `""` (`linux/<GOARCH>`) | 默认 OCI 镜像平台（如 `linux/amd64`、`linux/arm64`） |
+| `--objectstore-max-object-size` | `BOWL_OBJECTSTORE_MAX_OBJECT_SIZE` | `objectstore.max_object_size` | `67108864` (64 MiB) | 单个不可变对象分块上限（字节，`0` 表示使用默认值，否则须 `>= 65536`） |
+| `--layer-pack-threshold` | `BOWL_LAYER_PACK_THRESHOLD` | `layer.pack_threshold` | `67108864` (64 MiB) | 层打包阈值（字节，`>= 0`） |
+| `--oci-default-platform` | `BOWL_OCI_DEFAULT_PLATFORM` | `oci.default_platform` | `""` (`linux/<GOARCH>`) | 默认 OCI 镜像平台（格式 `os/arch[/variant]`，如 `linux/amd64`、`linux/arm64`） |
 | `--oci-insecure` | `BOWL_OCI_INSECURE` | `oci.insecure` | `false` | 允许访问明文 HTTP OCI Registry |
 | `--volume-block-data-dir` | `BOWL_VOLUME_BLOCK_DATA_DIR` | `volume.block_data_dir` | `""` (`<data_dir>/blocks`) | 卷块设备缓存与分支增量目录 |
 | `--volume-max-cached-images` | `BOWL_VOLUME_MAX_CACHED_IMAGES` | `volume.max_cached_images` | `16` | 空闲 ext4 块镜像最大缓存数量 |
@@ -91,7 +91,7 @@ YAML 解析采用严格模式（`UnmarshalExact`），任何未知或拼写错�
 | `--task-lease-ttl` | `BOWL_TASK_LEASE_TTL` | `task.lease_ttl` | `30s` | 后台任务租约有效期 |
 | `--task-reclaim-interval` | `BOWL_TASK_RECLAIM_INTERVAL` | `task.reclaim_interval` | `0s` (自动 `lease_ttl/3`) | 过期租约回收扫描间隔 |
 | `--task-base-backoff` | `BOWL_TASK_BASE_BACKOFF` | `task.base_backoff` | `1s` | 失败任务重试初始退避时长 |
-| `--task-max-backoff` | `BOWL_TASK_MAX_BACKOFF` | `task.max_backoff` | `60s` | 失败任务重试最大退避时长 |
+| `--task-max-backoff` | `BOWL_TASK_MAX_BACKOFF` | `task.max_backoff` | `60s` | 失败任务重试最大退避时长（均 `> 0` 时须 `>= base_backoff`） |
 
 ### 沙箱运行时、Firecracker / Jailer 与 `vhost-user-blk`
 
@@ -115,9 +115,9 @@ YAML 解析采用严格模式（`UnmarshalExact`），任何未知或拼写错�
 | `--firecracker-cgroup-memory-max` | `BOWL_FIRECRACKER_CGROUP_MEMORY_MAX` | `firecracker.cgroup_memory_max` | `""` | Jailer cgroup 内存上限 |
 | `--firecracker-cgroup-pids-max` | `BOWL_FIRECRACKER_CGROUP_PIDS_MAX` | `firecracker.cgroup_pids_max` | `0` | Jailer cgroup 进程数上限（`0` 不限制） |
 | `--firecracker-require-jailer` | `BOWL_FIRECRACKER_REQUIRE_JAILER` | `firecracker.require_jailer` | `false` | 强制要求启用 Jailer |
-| *(YAML / Env)* | `BOWL_FIRECRACKER_DEFAULT_NET_{RX,TX}_RATE_*` | `firecracker.default_net_{rx,tx}_rate` | *(全 0 不限速)* | 网卡默认令牌桶限速（见 `bowl.example.yaml`） |
-| `--vhostblk-num-queues` | `BOWL_VHOSTBLK_NUM_QUEUES` | `vhostblk.num_queues` | `1` | `vhost-user-blk` 队列数量 |
-| `--vhostblk-max-queue-size` | `BOWL_VHOSTBLK_MAX_QUEUE_SIZE` | `vhostblk.max_queue_size` | `256` | `vhost-user-blk` 最大队列深度（须为 2 的幂且 `<= 65535`） |
+| *(YAML / Env)* | `BOWL_FIRECRACKER_DEFAULT_NET_{RX,TX}_RATE_{BANDWIDTH,OPS}_{SIZE,ONE_TIME_BURST,REFILL_TIME_MS}` | `firecracker.default_net_{rx,tx}_rate` | *(全 0 不限速)* | 网卡默认令牌桶限速（仅 YAML/环境变量，无 CLI flag，结构见 `bowl.example.yaml`） |
+| `--vhostblk-num-queues` | `BOWL_VHOSTBLK_NUM_QUEUES` | `vhostblk.num_queues` | `1` | `vhost-user-blk` 队列数量（`0` 表示使用默认值） |
+| `--vhostblk-max-queue-size` | `BOWL_VHOSTBLK_MAX_QUEUE_SIZE` | `vhostblk.max_queue_size` | `256` | `vhost-user-blk` 最大队列深度（`0` 表示使用默认值，否则须为 2 的幂且 `<= 65535`） |
 | `--vhostblk-iops-per-sec` | `BOWL_VHOSTBLK_IOPS_PER_SEC` | `vhostblk.iops_per_sec` | `0` | `vhost-user-blk` IOPS 限速（`0` 不限速） |
 | `--vhostblk-bytes-per-sec` | `BOWL_VHOSTBLK_BYTES_PER_SEC` | `vhostblk.bytes_per_sec` | `0` | `vhost-user-blk` 吞吐限速（字节/秒，`0` 不限速） |
 
@@ -160,6 +160,17 @@ TLS 校验规则：
 - 启用 `--ingress-addr` 时必须同时提供 `--sandbox-domain`。
 - 默认强制启用 TLS（最低 TLS 1.2）：必须同时提供 `--ingress-tls-cert` 与 `--ingress-tls-key`，除非显式设置 `--ingress-allow-insecure=true`。
 - DNS 需将 `*.<sandbox-domain>` 泛解析指向入站监听地址。
+
+### 客户端（`bowl` CLI）
+
+`bowl.yaml` 同时支持以下客户端默认项（连接目标与输出优先级规则详见[命令参考](./reference/cli.md)）：
+
+| Flag | 环境变量 | YAML 键 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `--host` | `BOWL_HOST` (`BOWL_CLIENT_HOST`) | `client.host` | `""` | 控制面 HTTP 地址 |
+| `--socket` | `BOWL_SOCKET` (`BOWL_CLIENT_SOCKET`) | `client.socket` | `""` (回退 `unix_socket` / 默认 `/tmp/bowl/bowld.sock`) | 控制面 Unix Socket 路径 |
+| `--json` | `BOWL_JSON` (`BOWL_CLIENT_JSON`) | `client.json` | `false` | 默认以 JSON 格式输出 |
+| `-q` / `--quiet` | `BOWL_QUIET` (`BOWL_CLIENT_QUIET`) | `client.quiet` | `false` | 默认精简输出（仅主 ID/名称） |
 
 ## 生产启动示例
 

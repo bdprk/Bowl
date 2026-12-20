@@ -110,10 +110,10 @@ GET/POST https://8080-web-app.sandbox.example.com/_bowl/auth?token=<token>&next=
 | --- | --- | --- |
 | 最大并发连接数（`--ingress-max-conns`） | `64` | 超出返回 `429 Too Many Requests` |
 | 路由级带宽上限（`--ingress-max-bytes-per-sec`） | `0`（不额外限流） | 读写双向令牌桶限流 |
-| 宿主机拨号默认限速 | `50 MiB/s` | 单沙箱默认上限 |
-| 上游响应头超时 | `15s` | 超时返回 `504 Gateway Timeout` |
-| 空闲连接超时 | `60s` | — |
-| 请求/响应头大小上限 | `64 KiB` | — |
+| 宿主机拨号默认限速 | `50 MiB/s` | 单沙箱默认上限（可通过 `sandbox.ingress_rate_bytes_per_sec` 配置） |
+| 上游响应头超时 | `15s` | 超时返回 `504 Gateway Timeout`（可通过 `ingress.response_header_timeout` 配置） |
+| 空闲连接超时 | `60s` | 可通过 `ingress.idle_conn_timeout` 配置 |
+| 请求 / 上游响应头大小上限 | `64 KiB` | 上游响应头上限可通过 `ingress.max_response_header_bytes` 配置；客户端请求头固定 `64 KiB` |
 
 :::warning
 

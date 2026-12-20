@@ -12,7 +12,7 @@ title: 故障排查与 FAQ
    ```bash
    bowl health
    ```
-2. 确认连接目标是否符合预期（`--host` / `--socket` / `BOWL_HOST` / `BOWL_SOCKET`）。
+2. 确认配置文件与连接目标是否符合预期（`--config` / `BOWL_CONFIG`、`--host` / `--socket`、`BOWL_HOST` / `BOWL_SOCKET` 或 `BOWL_CLIENT_*`、以及 `bowl.yaml`）。
 3. 若涉及后台缓存构建或出站阻断，分别查看：
    ```bash
    bowl task ls --status failed
@@ -23,6 +23,15 @@ title: 故障排查与 FAQ
 ---
 
 ## 常见报错排查
+
+### 配置文件读取或校验失败（退出码 `2`）
+
+- **现象**：启动 `bowld` 或运行 `bowl` 时报 `config: read config file`、`config: decode yaml`、`config: invalid ...` 或参数范围错误。
+- **原因**：
+  - **严格键名校验**：`bowl.yaml` 使用精确解码，未知键或拼写错误会直接失败（不会静默忽略）。
+  - **显式路径必选**：显式传入 `--config <path>` 或设置 `BOWL_CONFIG` 时，目标文件必须存在；仅默认自动搜索（`./bowl.yaml` -> `$HOME/.config/bowl/bowl.yaml` -> `/etc/bowl/bowl.yaml`）会在未找到时跳过。如需禁用自动搜索，可传入 `--config ""`。
+  - **常见约束**：`task.max_backoff` 需 `>= task.base_backoff`；`vhostblk.max_queue_size` 需为 `<= 65535` 的 2 的幂（或 `0`）；`firecracker.cgroup_version` 仅接受 `"1"` 或 `"2"`。
+- **处理**：对照仓库根目录 `bowl.example.yaml` 与 [部署与配置](../deployment.md) 修正键名和取值后重试。
 
 ### `mount_active`（HTTP `409` / 退出码 `4`）
 
@@ -114,7 +123,7 @@ bowl sandbox commit <id> -m "save state" --wait
 
 ### 拉取私有镜像仓库失败怎么办？
 
-当前拉取远端镜像仅使用匿名认证，**不支持** Registry 登录凭据或私有仓库鉴权，且 `bowld` 当前未暴露 HTTP / 不安全仓库的 CLI 标志或环境变量。请使用公开仓库，或在受控内网使用免认证且启用 HTTPS 的仓库。详见 [镜像管理](../guide/images.md)。
+当前拉取远端镜像仅使用匿名认证，**不支持** Registry 登录凭据或私有仓库鉴权。请使用公开仓库，或在受控内网使用免认证仓库；若需访问 HTTP 或自签名仓库，请在 `bowld` 启动时设置 `oci.insecure: true`（或 `BOWL_OCI_INSECURE=true` / `--oci-insecure`）。详见 [镜像管理](../guide/images.md) 与 [部署与配置](../deployment.md)。
 
 ### Bowl 支持 S3/MinIO 对象存储或 SQLite 数据库吗？
 

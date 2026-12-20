@@ -13,7 +13,7 @@ Bowl 支持两种卷类型（`--kind`）：
 
 每个卷都有容量与文件数配额：
 
-- `max_bytes`：默认 `16 GiB`（`17179869184` 字节）。
+- `max_bytes`：默认 `16 GiB`（`17179869184` 字节），可通过 `bowld` 的 `volume.default_max_bytes`（`--volume-default-max-bytes` / `BOWL_VOLUME_DEFAULT_MAX_BYTES`）调整默认值（见[部署与配置](../deployment.md)）。
 - `max_files`：默认 `0`（不限制文件数）。
 
 创建 `rootfs` 卷或向分支写入数据时都会检查配额，超限将返回 `quota_exceeded`。

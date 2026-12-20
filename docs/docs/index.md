@@ -17,8 +17,8 @@ Bowl 是一个面向**版本化卷**与**隔离沙箱**的控制面与命令行�
 
 | 组件 | 入口 | 职责 |
 | --- | --- | --- |
-| `bowl` | `cmd/bowl` | 宿主侧命令行客户端，通过 Unix Socket 或 TCP HTTP 调用控制面 API |
-| `bowld` | `cmd/bowld` | 控制面与运行时守护进程，托管 `/v1/` API、后台任务执行器、沙箱管理与出站/入站代理 |
+| `bowl` | `cmd/bowl` | 宿主侧命令行客户端，通过 Unix Socket 或 TCP HTTP 调用控制面 API（与 `bowld` 共用 `bowl.yaml` 配置） |
+| `bowld` | `cmd/bowld` | 控制面与运行时守护进程，托管 `/v1/` API、统一后台任务调度器（`control.Scheduler`）、沙箱管理与出站/入站代理 |
 | `bowl-agent` | `cmd/bowl-agent` | 运行在 Guest VM 内的轻量代理，通过 `vsock` 提供执行、文件系统冻结/解冻与入站桥接 |
 
 ## 平台与依赖边界

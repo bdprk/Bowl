@@ -158,7 +158,7 @@ bowl sandbox rm <id>
 | 组件 | 要求 | 说明 |
 | --- | --- | --- |
 | 生产 MicroVM 运行时 | Linux + Firecracker | 依赖 `vhost-user-blk`、`AF_VSOCK` 与 guest 内 `FIFREEZE`/`FITHAW`；非 Linux 平台不支持真实驱动 |
-| 可选 Jailer 加固 | `--jailer-bin` + 非 root UID/GID | 在 `bowld` 启动时配置 `--chroot-base-dir`（默认 `/run/bowl/j`）、`--jailer-uid`、`--jailer-gid`（详见 [部署与配置](../deployment.md)）；支持 cgroup v2 资源限制 |
+| 可选 Jailer 加固 | `--jailer-bin` + 非 root UID/GID | 在 `bowld` 启动时或 `bowl.yaml` 中配置 `firecracker.jailer_bin`、`chroot_base_dir`（默认 `/run/bowl/j`）、`jailer_uid`、`jailer_gid`，也可启用 `require_jailer` 及 cgroup v2 限制（`cgroup_cpu_quota` / `cgroup_memory_max` / `cgroup_pids_max`）与默认网卡/块设备限速（`firecracker.default_net_*_rate`、`vhostblk.*`），详见 [部署与配置](../deployment.md) |
 | 开发回退 | `--driver mock` | 非 Linux 或无 Firecracker 环境可用，但**不提供**真实 VM、文件系统冻结或网络隔离 |
 
 :::note

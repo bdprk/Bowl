@@ -79,7 +79,7 @@ bowl egress policy rm py-dev
 
 ## 密钥占位符注入（`egress secret`）
 
-真实密钥使用 `bowld` 的 32 字节主密钥（`--egress-master-key` / `BOWL_EGRESS_MASTER_KEY`）以 AES-256-GCM 加密保存在 PostgreSQL 中。沙箱内只持有无害的占位符字符串，请求经过宿主机代理时由代理在内存中替换为真实值。
+真实密钥使用 `bowld` 的 32 字节主密钥（`egress.master_key` / `--egress-master-key` / `BOWL_EGRESS_MASTER_KEY`）以 AES-256-GCM 加密保存在 PostgreSQL 中。沙箱内只持有无害的占位符字符串，请求经过宿主机代理时由代理在内存中替换为真实值。
 
 子命令组 `bowl egress secret`（别名 `sec`）：
 
@@ -138,7 +138,7 @@ HTTP API 创建或分叉沙箱时还支持单次内联策略和内联密钥（`i
 
 | 项目 | 默认值 |
 | --- | --- |
-| 上游拨号超时 | `15s` |
+| 上游拨号超时 | `15s`（可通过 `egress.dial_timeout` 配置） |
 | TLS 握手超时 | `10s` |
 | CONNECT 探测超时 / 大小 | `5s` / `16 KiB` |
 | 请求头上限 | `64 KiB` |
