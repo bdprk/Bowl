@@ -8,7 +8,7 @@ Bowl 是一个面向**版本化卷**与**隔离沙箱**的控制面与命令行�
 ## 核心能力
 
 - **OCI 镜像管理**：拉取多架构镜像、按 `chain_id` 去重存储层、校验摘要、维护本地标签并清理悬空镜像。详见[镜像管理](./guide/images.md)。
-- **版本化卷（Volume）**：支持 `data` 与 `rootfs` 两类逻辑卷，提供类 Git 的提交 DAG、分支（`branch`）、标签（`tag`）、差异对比（`diff`）、三方合并（`merge`，含子路径合并与冲突策略）、配额与直接文件读写。详见[卷与版本控制](./guide/volumes.md)和[卷挂载与文件操作](./guide/volume-mounts-and-fs.md)。
+- **版本化卷（Volume）**：支持 `data` 与 `rootfs` 两类逻辑卷，提供类 Git 的提交 DAG、分支（`branch`）、标签（`tag`）、差异对比（`diff`）、三方合并（`merge`，含子路径合并与冲突策略）、配额、Linux FUSE 挂载与直接文件读写。详见[卷与版本控制](./guide/volumes.md)和[卷挂载与文件操作](./guide/volume-mounts-and-fs.md)。
 - **隔离沙箱（Sandbox）**：在 Linux 上通过 Firecracker microVM、`vhost-user-blk` 和 `vsock` 运行隔离环境，支持命令执行、热提交（hot-commit）和基于分支的快速派生（`fork`）。详见[沙箱](./guide/sandboxes.md)。
 - **出站隔离与密钥注入（Egress & Secrets）**：默认拒绝（fail-closed）的 TAP/eBPF 网络隔离与七层 HTTP/HTTPS 代理，支持使用 AES-256-GCM 加密存储密钥，在 TLS 代理层按主机白名单将占位符替换为真实凭证，并输出脱敏审计日志。详见[出站网络与密钥注入](./guide/egress-and-secrets.md)。
 - **入站访问（Ingress）**：通过 `<port>-<id>.<domain>` 子域名经 `vsock` 反向代理到沙箱暴露端口，支持公开访问或短期 HMAC/Cookie 鉴权，以及每沙箱连接数与带宽限制。详见[入站访问](./guide/ingress.md)。
@@ -25,11 +25,11 @@ Bowl 是一个面向**版本化卷**与**隔离沙箱**的控制面与命令行�
 
 :::note
 
-Bowl 当前**仅支持 PostgreSQL** 作为元数据数据库、**仅支持本地文件系统目录**（`--data-dir`）作为不可变对象存储；不内置 SQLite、S3/MinIO 或宿主机 FUSE/POSIX 挂载客户端。
+Bowl 当前**仅支持 PostgreSQL** 作为元数据数据库、**仅支持本地文件系统目录**（`--data-dir`）作为不可变对象存储；不内置 SQLite 或 S3/MinIO。
 
 :::
 
-- 生产运行时（Firecracker、Jailer、`vhost-user-blk`、`TAP/eBPF`、`vsock`、`FIFREEZE`）**仅支持 Linux**。
+- 生产运行时（Firecracker、Jailer、`vhost-user-blk`、`TAP/eBPF`、`vsock`、`FIFREEZE`）与 CLI FUSE 挂载（`bowl volume mount`，依赖 `/dev/fuse`）**仅支持 Linux**。
 - 在 macOS 等非 Linux 平台上，`bowld` 会回退到 `mock` 驱动，仅用于控制面开发与接口调试，不提供真实虚拟机或网络隔离。
 
 ## 阅读路径

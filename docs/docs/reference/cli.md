@@ -102,7 +102,8 @@ title: 命令参考
 | `volume inspect <vol-id>` | - | 查看卷详情与配额 | 无 |
 | `volume quota <vol-id>` | - | 更新卷配额 | `--max-bytes`、`--max-files` |
 | `volume rm <vol-id>` | `remove`, `delete` | 删除卷 | 无 |
-| `volume mounts <vol-id>` | - | 列出卷的活跃挂载租约 | 无 |
+| `volume mount <vol-id> <mountpoint>` | - | 以同步零缓存 FUSE 将卷分支（或子路径）挂载到 Linux 本地目录（前台运行） | `--branch`（默认 `main`）、`--subpath`（默认 `/`）、`--ro`、`--wait` |
+| `volume mounts <vol-id>` | - | 列出卷的活跃挂载租约（含 `SUBPATH` 列） | 无 |
 
 ### 分支管理：`volume branch`
 
