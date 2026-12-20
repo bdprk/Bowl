@@ -50,6 +50,7 @@ var bowldFlagKeyMap = map[string]string{
 	"oci-default-platform":               "oci.default_platform",
 	"oci-insecure":                       "oci.insecure",
 	"volume-block-data-dir":              "volume.block_data_dir",
+	"volume-block-direct-io":             "volume.block_direct_io",
 	"volume-max-cached-images":           "volume.max_cached_images",
 	"volume-default-max-bytes":           "volume.default_max_bytes",
 	"task-concurrency":                   "task.concurrency",
@@ -134,6 +135,7 @@ func parseConfigWithOptions(args []string, lookupEnv func(string) (string, bool)
 	fs.BoolVar(&cfg.OCI.Insecure, "oci-insecure", defaults.OCI.Insecure, "Allow insecure HTTP OCI registries")
 
 	fs.StringVar(&cfg.Volume.BlockDataDir, "volume-block-data-dir", defaults.Volume.BlockDataDir, "Directory for volume block cache images (default: <data-dir>/blocks)")
+	fs.BoolVar(&cfg.Volume.BlockDirectIO, "volume-block-direct-io", defaults.Volume.BlockDirectIO, "Open sandbox CoW delta files with O_DIRECT on Linux")
 	fs.IntVar(&cfg.Volume.MaxCachedImages, "volume-max-cached-images", defaults.Volume.MaxCachedImages, "Maximum idle cached ext4 block images")
 	fs.Int64Var(&cfg.Volume.DefaultMaxBytes, "volume-default-max-bytes", defaults.Volume.DefaultMaxBytes, "Default maximum volume size in bytes")
 

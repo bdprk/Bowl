@@ -83,6 +83,7 @@ type Options struct {
 	Objects               objectstore.Store
 	Outbox                Outbox
 	BlockDataDir          string
+	BlockDirectIO         bool
 	MaxCachedImages       int
 	DefaultVolumeMaxBytes int64
 	SkipMigrate           bool
@@ -281,6 +282,7 @@ type pgStore struct {
 	objects               objectstore.Store
 	outbox                Outbox
 	blockDataDir          string
+	blockDirectIO         bool
 	imgCache              *ext4blk.ImageCache
 	queries               *sqlcgen.Queries
 	defaultVolumeMaxBytes int64
@@ -363,6 +365,7 @@ func New(ctx context.Context, opts Options) (Store, error) {
 		objects:               opts.Objects,
 		outbox:                opts.Outbox,
 		blockDataDir:          blockDataDir,
+		blockDirectIO:         opts.BlockDirectIO,
 		imgCache:              imgCache,
 		queries:               sqlcgen.New(opts.DB),
 		defaultVolumeMaxBytes: defaultMaxBytes,

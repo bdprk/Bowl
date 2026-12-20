@@ -432,7 +432,6 @@ func (s *SharedImage) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 		req = p[:s.entry.diskSize-off]
 		eofErr = io.EOF
 	}
-	clear(req)
 
 	bs := int64(s.entry.blockSize)
 	var batch []layer.ExtentReadRequest
@@ -476,8 +475,12 @@ func (s *SharedImage) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 }
 
 func (s *SharedImage) collectDataRunRequests(segStart, segEnd uint64, segDst []byte, batch *[]layer.ExtentReadRequest) {
+	if segStart >= segEnd {
+		return
+	}
 	runs := s.entry.dataRuns
-	if len(runs) == 0 || segStart >= segEnd {
+	if len(runs) == 0 {
+		clear(segDst)
 		return
 	}
 	bs := uint64(s.entry.blockSize)
@@ -485,6 +488,7 @@ func (s *SharedImage) collectDataRunRequests(segStart, segEnd uint64, segDst []b
 	endLBA := (segEnd - 1) / bs
 	idx := findFirstDataRun(runs, startLBA)
 
+	var covered uint64
 	for i := idx; i < len(runs); i++ {
 		r := runs[i]
 		if r.StartLBA > endLBA {
@@ -504,6 +508,12 @@ func (s *SharedImage) collectDataRunRequests(segStart, segEnd uint64, segDst []b
 
 		dstStart := ovStart - segStart
 		dstEnd := ovEnd - segStart
+		if dstStart > covered {
+			clear(segDst[covered:dstStart])
+		}
+		if dstEnd > covered {
+			covered = dstEnd
+		}
 		relOff := int64(ovStart - diskValidStart)
 
 		*batch = append(*batch, layer.ExtentReadRequest{
@@ -511,6 +521,9 @@ func (s *SharedImage) collectDataRunRequests(segStart, segEnd uint64, segDst []b
 			RelOff: relOff,
 			Dst:    segDst[dstStart:dstEnd],
 		})
+	}
+	if covered < uint64(len(segDst)) {
+		clear(segDst[covered:])
 	}
 }
 

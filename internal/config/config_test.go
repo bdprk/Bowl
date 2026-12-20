@@ -42,7 +42,7 @@ func TestDefaultAndEffectivePaths(t *testing.T) {
 	if cfg.ObjectStore.MaxObjectSize != 64<<20 || cfg.Layer.PackThreshold != 64<<20 {
 		t.Fatalf("unexpected storage defaults: obj=%d layer=%d", cfg.ObjectStore.MaxObjectSize, cfg.Layer.PackThreshold)
 	}
-	if cfg.Volume.MaxCachedImages != 16 || cfg.Volume.DefaultMaxBytes != 16<<30 {
+	if cfg.Volume.BlockDirectIO || cfg.Volume.MaxCachedImages != 16 || cfg.Volume.DefaultMaxBytes != 16<<30 {
 		t.Fatalf("unexpected volume defaults: %+v", cfg.Volume)
 	}
 	if cfg.Task.Concurrency != 4 || cfg.Task.PollInterval != time.Second || cfg.Task.LeaseTTL != 30*time.Second || cfg.Task.BaseBackoff != time.Second || cfg.Task.MaxBackoff != 60*time.Second {
@@ -562,5 +562,44 @@ func TestPFlagValuesAdapter(t *testing.T) {
 	}
 	if !res.Config.Client.Quiet {
 		t.Fatalf("unset --quiet should preserve BOWL_QUIET=true")
+	}
+}
+
+func TestVolumeBlockDirectIOPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := writeYAML(t, dir, "bowl.yaml", "volume:\n  block_direct_io: true\n")
+
+	resYAML, err := Load(LoadOptions{
+		ConfigPath:    yamlPath,
+		ConfigPathSet: true,
+		LookupEnv:     emptyLookup,
+	})
+	if err != nil || !resYAML.Config.Volume.BlockDirectIO {
+		t.Fatalf("YAML volume.block_direct_io=true failed: cfg=%+v err=%v", resYAML.Config.Volume, err)
+	}
+
+	resEnv, err := Load(LoadOptions{
+		ConfigPath:    yamlPath,
+		ConfigPathSet: true,
+		LookupEnv:     mapLookup(map[string]string{"BOWL_VOLUME_BLOCK_DIRECT_IO": "false"}),
+	})
+	if err != nil || resEnv.Config.Volume.BlockDirectIO {
+		t.Fatalf("BOWL_VOLUME_BLOCK_DIRECT_IO=false should override YAML: cfg=%+v err=%v", resEnv.Config.Volume, err)
+	}
+
+	fs := flag.NewFlagSet("bowld", flag.ContinueOnError)
+	var directIO bool
+	fs.BoolVar(&directIO, "volume-block-direct-io", false, "")
+	if err := fs.Parse([]string{"--volume-block-direct-io"}); err != nil {
+		t.Fatalf("fs.Parse: %v", err)
+	}
+	resFlag, err := Load(LoadOptions{
+		ConfigPath:    yamlPath,
+		ConfigPathSet: true,
+		LookupEnv:     mapLookup(map[string]string{"BOWL_VOLUME_BLOCK_DIRECT_IO": "false"}),
+		FlagValues:    NewStdlibFlagValues(fs, map[string]string{"volume-block-direct-io": "volume.block_direct_io"}),
+	})
+	if err != nil || !resFlag.Config.Volume.BlockDirectIO {
+		t.Fatalf("--volume-block-direct-io should override env=false: cfg=%+v err=%v", resFlag.Config.Volume, err)
 	}
 }

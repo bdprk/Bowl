@@ -609,3 +609,49 @@ func TestHelpFlagOutputsUsageAndExitsZero(t *testing.T) {
 		t.Fatalf("unexpected invalid flag output: stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 }
+
+func TestParseConfigVolumeBlockDirectIO(t *testing.T) {
+	emptyEnv := func(string) (string, bool) { return "", false }
+
+	cfgDefault, err := parseConfig(nil, emptyEnv)
+	if err != nil {
+		t.Fatalf("parseConfig default: %v", err)
+	}
+	if cfgDefault.Volume.BlockDirectIO {
+		t.Fatalf("expected default volume.block_direct_io=false")
+	}
+
+	cfgEnv, err := parseConfig(nil, func(k string) (string, bool) {
+		if k == "BOWL_VOLUME_BLOCK_DIRECT_IO" {
+			return "true", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("parseConfig env: %v", err)
+	}
+	if !cfgEnv.Volume.BlockDirectIO {
+		t.Fatalf("expected BOWL_VOLUME_BLOCK_DIRECT_IO=true to enable BlockDirectIO")
+	}
+
+	cfgFlagFalse, err := parseConfig([]string{"--volume-block-direct-io=false"}, func(k string) (string, bool) {
+		if k == "BOWL_VOLUME_BLOCK_DIRECT_IO" {
+			return "true", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("parseConfig flag=false: %v", err)
+	}
+	if cfgFlagFalse.Volume.BlockDirectIO {
+		t.Fatalf("expected --volume-block-direct-io=false to override env")
+	}
+
+	cfgFlagTrue, err := parseConfig([]string{"--volume-block-direct-io"}, emptyEnv)
+	if err != nil {
+		t.Fatalf("parseConfig flag=true: %v", err)
+	}
+	if !cfgFlagTrue.Volume.BlockDirectIO {
+		t.Fatalf("expected --volume-block-direct-io to enable BlockDirectIO")
+	}
+}

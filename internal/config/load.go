@@ -67,6 +67,7 @@ var envBindings = []envBinding{
 	{key: "oci.insecure", envNames: []string{"BOWL_OCI_INSECURE"}, kind: kindBool},
 
 	{key: "volume.block_data_dir", envNames: []string{"BOWL_VOLUME_BLOCK_DATA_DIR"}, kind: kindString},
+	{key: "volume.block_direct_io", envNames: []string{"BOWL_VOLUME_BLOCK_DIRECT_IO"}, kind: kindBool},
 	{key: "volume.max_cached_images", envNames: []string{"BOWL_VOLUME_MAX_CACHED_IMAGES"}, kind: kindInt},
 	{key: "volume.default_max_bytes", envNames: []string{"BOWL_VOLUME_DEFAULT_MAX_BYTES"}, kind: kindInt64},
 
@@ -347,6 +348,7 @@ func setDefaults(v *viper.Viper, d Config) {
 	v.SetDefault("oci.insecure", d.OCI.Insecure)
 
 	v.SetDefault("volume.block_data_dir", d.Volume.BlockDataDir)
+	v.SetDefault("volume.block_direct_io", d.Volume.BlockDirectIO)
 	v.SetDefault("volume.max_cached_images", d.Volume.MaxCachedImages)
 	v.SetDefault("volume.default_max_bytes", d.Volume.DefaultMaxBytes)
 

@@ -376,6 +376,7 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 		Objects:               objStore,
 		Outbox:                sched.VolumeOutbox(),
 		BlockDataDir:          cfg.EffectiveVolumeBlockDataDir(),
+		BlockDirectIO:         cfg.Volume.BlockDirectIO,
 		MaxCachedImages:       cfg.Volume.MaxCachedImages,
 		DefaultVolumeMaxBytes: cfg.Volume.DefaultMaxBytes,
 	})

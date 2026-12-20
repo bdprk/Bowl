@@ -111,10 +111,11 @@ func (s *pgStore) OpenBlockMount(ctx context.Context, opts AcquireMountOptions) 
 		return nil, err
 	}
 
+	cowOpts := ext4blk.CoWDeviceOptions{DirectIO: s.blockDirectIO}
 	if reuseDelta {
-		cow, err = ext4blk.OpenCoWDevice(sharedImg, deltaDir, devID, readOnly)
+		cow, err = ext4blk.OpenCoWDeviceWithOptions(sharedImg, deltaDir, devID, readOnly, cowOpts)
 	} else {
-		cow, err = ext4blk.NewCoWDevice(sharedImg, deltaDir, devID, readOnly)
+		cow, err = ext4blk.NewCoWDeviceWithOptions(sharedImg, deltaDir, devID, readOnly, cowOpts)
 	}
 	if err != nil {
 		return nil, mapExt4BlkErr(err)

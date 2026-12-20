@@ -94,6 +94,7 @@ type OCIConfig struct {
 
 type VolumeConfig struct {
 	BlockDataDir    string `mapstructure:"block_data_dir"`
+	BlockDirectIO   bool   `mapstructure:"block_direct_io"`
 	MaxCachedImages int    `mapstructure:"max_cached_images"`
 	DefaultMaxBytes int64  `mapstructure:"default_max_bytes"`
 }

@@ -27,6 +27,7 @@ oci:
 
 volume:
   block_data_dir: ""
+  block_direct_io: false
   max_cached_images: 16
   default_max_bytes: 17179869184
 
