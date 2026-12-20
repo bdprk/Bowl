@@ -407,6 +407,26 @@ func TestFirecrackerDriverLifecycle(t *testing.T) {
 		t.Fatalf("Wait: %v", err)
 	}
 
+	rawTraceAfterStop, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read trace after stop: %v", err)
+	}
+	var callsAfterStop []recordedAPICall
+	if err := json.Unmarshal(rawTraceAfterStop, &callsAfterStop); err != nil {
+		t.Fatalf("unmarshal trace after stop: %v", err)
+	}
+	if len(callsAfterStop) != len(wantPaths) {
+		t.Fatalf("Stop made unexpected extra API calls: got %d (%+v), want %d", len(callsAfterStop), callsAfterStop, len(wantPaths))
+	}
+	for _, c := range callsAfterStop {
+		if c.Path == "/actions" {
+			var a fcAction
+			if err := json.Unmarshal(c.Body, &a); err == nil && a.ActionType == "SendCtrlAltDel" {
+				t.Fatalf("unexpected SendCtrlAltDel API call during Stop: %+v", c)
+			}
+		}
+	}
+
 	if _, err := vm.DialGuest(ctx, agentproto.DefaultPort); !errors.Is(err, ErrVMStopped) {
 		t.Fatalf("DialGuest after Stop: got %v, want ErrVMStopped", err)
 	}
@@ -872,5 +892,16 @@ func TestJailerPermissionsAndKernelStaging(t *testing.T) {
 		if calls[i] != wantCalls[i] {
 			t.Fatalf("chown call[%d] = %+v, want %+v", i, calls[i], wantCalls[i])
 		}
+	}
+}
+
+func TestNormalizeConfigBootArgsFastPanic(t *testing.T) {
+	rw := normalizeConfig(StartConfig{SandboxID: "sb-rw"}, "/boot/vmlinux", "")
+	if !strings.Contains(rw.KernelBootArgs, "panic=-1") {
+		t.Fatalf("default rw boot args = %q, want panic=-1", rw.KernelBootArgs)
+	}
+	ro := normalizeConfig(StartConfig{SandboxID: "sb-ro", RootfsReadOnly: true}, "/boot/vmlinux", "")
+	if !strings.Contains(ro.KernelBootArgs, "panic=-1") {
+		t.Fatalf("default ro boot args = %q, want panic=-1", ro.KernelBootArgs)
 	}
 }

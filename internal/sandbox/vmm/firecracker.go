@@ -541,14 +541,6 @@ func (vm *firecrackerVM) Stop(ctx context.Context) error {
 	default:
 	}
 
-	graceCtx, cancelGrace := context.WithTimeout(ctx, 500*time.Millisecond)
-	_ = vm.putJSON(graceCtx, "/actions", fcAction{ActionType: "SendCtrlAltDel"})
-	cancelGrace()
-
-	if vm.waitExit(minDuration(vm.shutdownTimeout/2, 1*time.Second), ctx) {
-		return nil
-	}
-
 	if vm.cmd.Process != nil {
 		_ = vm.cmd.Process.Signal(syscall.SIGTERM)
 	}
@@ -635,14 +627,4 @@ func (vm *firecrackerVM) putJSON(ctx context.Context, path string, body any) err
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
-}
-
-func minDuration(a, b time.Duration) time.Duration {
-	if a <= 0 {
-		return b
-	}
-	if a < b {
-		return a
-	}
-	return b
 }

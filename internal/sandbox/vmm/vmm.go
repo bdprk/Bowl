@@ -85,9 +85,9 @@ func normalizeConfig(cfg StartConfig, defaultKernel, defaultBootArgs string) Sta
 		if defaultBootArgs != "" {
 			cfg.KernelBootArgs = defaultBootArgs
 		} else if cfg.RootfsReadOnly {
-			cfg.KernelBootArgs = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro"
+			cfg.KernelBootArgs = "console=ttyS0 reboot=k panic=-1 pci=off root=/dev/vda ro"
 		} else {
-			cfg.KernelBootArgs = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"
+			cfg.KernelBootArgs = "console=ttyS0 reboot=k panic=-1 pci=off root=/dev/vda rw"
 		}
 	}
 	if cfg.TapDeviceName != "" && cfg.GuestIP != "" && cfg.HostIP != "" && !hasBootArgKey(cfg.KernelBootArgs, "ip") {
