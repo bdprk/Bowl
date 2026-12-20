@@ -12,7 +12,8 @@ import (
 )
 
 type udsDriver struct {
-	cfg driverConfig
+	cfg   driverConfig
+	ioSem chan struct{}
 }
 
 func (d *udsDriver) Serve(ctx context.Context, socketPath string, backend BlockBackend) (Server, error) {
@@ -63,6 +64,7 @@ func (d *udsDriver) Serve(ctx context.Context, socketPath string, backend BlockB
 		socketPath: socketPath,
 		backend:    backend,
 		cfg:        d.cfg,
+		ioSem:      d.ioSem,
 		ln:         ln,
 		cancel:     cancel,
 		activeConn: make(map[*net.UnixConn]struct{}),
@@ -80,6 +82,7 @@ type udsServer struct {
 	socketPath string
 	backend    BlockBackend
 	cfg        driverConfig
+	ioSem      chan struct{}
 	ln         *net.UnixListener
 	cancel     context.CancelFunc
 
@@ -139,7 +142,7 @@ func (s *udsServer) acceptLoop(ctx context.Context) {
 }
 
 func (s *udsServer) serveConn(ctx context.Context, conn *net.UnixConn) {
-	sess := newVhostSession(conn, s.backend, s.cfg)
+	sess := newVhostSession(conn, s.backend, s.cfg, s.ioSem)
 	defer sess.close()
 	for {
 		if ctx.Err() != nil {
@@ -216,13 +219,14 @@ type vhostSession struct {
 	ownerSet         bool
 }
 
-func newVhostSession(conn *net.UnixConn, backend BlockBackend, cfg driverConfig) *vhostSession {
+func newVhostSession(conn *net.UnixConn, backend BlockBackend, cfg driverConfig, ioSem chan struct{}) *vhostSession {
 	mem := NewMemoryTable()
 	limiter := newIORateLimiter(cfg.iopsPerSec, cfg.bytesPerSec)
 	queues := make([]*virtQueue, cfg.numQueues)
 	for i := uint32(0); i < cfg.numQueues; i++ {
 		q := newVirtQueue(i, backend, mem, cfg.maxQueueSize)
 		q.limiter = limiter
+		q.ioSem = ioSem
 		queues[i] = q
 	}
 	return &vhostSession{

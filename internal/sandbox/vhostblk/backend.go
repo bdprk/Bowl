@@ -110,7 +110,10 @@ func NewDriver(opts ...Option) Driver {
 			opt(&cfg)
 		}
 	}
-	return &udsDriver{cfg: cfg}
+	return &udsDriver{
+		cfg:   cfg,
+		ioSem: make(chan struct{}, maxGlobalIOWorkers),
+	}
 }
 
 func NewMockDriver() Driver {

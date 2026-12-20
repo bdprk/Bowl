@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 type discardRecord struct {
@@ -27,6 +28,7 @@ type memBlockBackend struct {
 	readOnly  bool
 	id        string
 	reads     atomic.Int64
+	writes    atomic.Int64
 	flushes   atomic.Int64
 	discards  []discardRecord
 }
@@ -52,6 +54,7 @@ func (b *memBlockBackend) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (b *memBlockBackend) WriteAt(p []byte, off int64) (int, error) {
+	b.writes.Add(1)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.readOnly {
@@ -110,19 +113,19 @@ type testMemRegion struct {
 }
 
 type testQueue struct {
-	index     uint32
-	size      uint16
-	region    *testMemRegion
-	descOff   uint64
-	availOff  uint64
-	usedOff   uint64
-	kickFD    int
-	callFD    int
-	availIdx  uint16
-	usedIdx   uint16
-	eventIdx  bool
-	nextDesc  uint16
-	mu        sync.Mutex
+	index    uint32
+	size     uint16
+	region   *testMemRegion
+	descOff  uint64
+	availOff uint64
+	usedOff  uint64
+	kickFD   int
+	callFD   int
+	availIdx uint16
+	usedIdx  uint16
+	eventIdx bool
+	nextDesc uint16
+	mu       sync.Mutex
 }
 
 func (q *testQueue) descBytes() []byte {
@@ -1349,5 +1352,428 @@ func TestRateLimiterAndDriverOptions(t *testing.T) {
 	}
 	if time.Since(startCancel) > 500*time.Millisecond {
 		t.Fatalf("rate limiter did not abort promptly on stopCh")
+	}
+}
+
+type inspectBackend struct {
+	*memBlockBackend
+	onRead  func(p []byte, off int64)
+	onWrite func(p []byte, off int64)
+	onFlush func()
+}
+
+func (b *inspectBackend) ReadAt(p []byte, off int64) (int, error) {
+	if b.onRead != nil {
+		b.onRead(p, off)
+	}
+	return b.memBlockBackend.ReadAt(p, off)
+}
+
+func (b *inspectBackend) WriteAt(p []byte, off int64) (int, error) {
+	if b.onWrite != nil {
+		b.onWrite(p, off)
+	}
+	return b.memBlockBackend.WriteAt(p, off)
+}
+
+func (b *inspectBackend) Flush() error {
+	if b.onFlush != nil {
+		b.onFlush()
+	}
+	return b.memBlockBackend.Flush()
+}
+
+func TestScatterGatherCoalescingReadWriteAligned(t *testing.T) {
+	const diskSize = 4 << 20
+
+	t.Run("write_and_read_1MiB_256x4K_single_aligned_call", func(t *testing.T) {
+		var unaligned atomic.Int64
+		base := newMemBlockBackend(diskSize, 512, false, "sg-1m")
+		backend := &inspectBackend{
+			memBlockBackend: base,
+			onRead: func(p []byte, _ int64) {
+				if len(p) > 0 && uintptr(unsafe.Pointer(&p[0]))%coalesceBufAlign != 0 {
+					unaligned.Add(1)
+				}
+			},
+			onWrite: func(p []byte, _ int64) {
+				if len(p) > 0 && uintptr(unsafe.Pointer(&p[0]))%coalesceBufAlign != 0 {
+					unaligned.Add(1)
+				}
+			},
+		}
+		q := newVirtQueue(0, backend, NewMemoryTable(), 64)
+
+		srcChunks := make([][]byte, 256)
+		expected := make([]byte, 0, 1<<20)
+		for i := range srcChunks {
+			c := make([]byte, 4096)
+			for j := range c {
+				c[j] = byte((i*31 + j*7 + 3) & 0xff)
+			}
+			srcChunks[i] = c
+			expected = append(expected, c...)
+		}
+
+		status := []byte{0xff}
+		comp := q.handleWrite(&parsedBlkReq{
+			head:       1,
+			header:     virtioBlkReqHeader{reqType: VirtioBlkTOut, sector: 16},
+			readChunks: srcChunks,
+			statusByte: status,
+		})
+		if status[0] != VirtioBlkSOK || comp.usedLen != 1 {
+			t.Fatalf("handleWrite = (status=%d, usedLen=%d), want (OK, 1)", status[0], comp.usedLen)
+		}
+		if got := backend.writes.Load(); got != 1 {
+			t.Fatalf("backend WriteAt count = %d, want 1 coalesced write", got)
+		}
+
+		dstChunks := make([][]byte, 256)
+		for i := range dstChunks {
+			dstChunks[i] = make([]byte, 4096)
+		}
+		status[0] = 0xff
+		comp = q.handleRead(&parsedBlkReq{
+			head:        2,
+			header:      virtioBlkReqHeader{reqType: VirtioBlkTIn, sector: 16},
+			writeChunks: dstChunks,
+			statusByte:  status,
+		})
+		if status[0] != VirtioBlkSOK || comp.usedLen != (1<<20)+1 {
+			t.Fatalf("handleRead = (status=%d, usedLen=%d), want (OK, %d)", status[0], comp.usedLen, (1<<20)+1)
+		}
+		if got := backend.reads.Load(); got != 1 {
+			t.Fatalf("backend ReadAt count = %d, want 1 coalesced read", got)
+		}
+		if got := unaligned.Load(); got != 0 {
+			t.Fatalf("saw %d unaligned coalesced backend calls, want 0", got)
+		}
+		gotData := make([]byte, 0, 1<<20)
+		for _, c := range dstChunks {
+			gotData = append(gotData, c...)
+		}
+		if !bytes.Equal(gotData, expected) {
+			t.Fatalf("coalesced 1 MiB read/write data mismatch")
+		}
+	})
+
+	t.Run("over_1MiB_straddling_and_multi_window", func(t *testing.T) {
+		var unaligned atomic.Int64
+		base := newMemBlockBackend(diskSize, 512, false, "sg-straddle")
+		backend := &inspectBackend{
+			memBlockBackend: base,
+			onRead: func(p []byte, _ int64) {
+				if len(p) > 0 && uintptr(unsafe.Pointer(&p[0]))%coalesceBufAlign != 0 {
+					unaligned.Add(1)
+				}
+			},
+			onWrite: func(p []byte, _ int64) {
+				if len(p) > 0 && uintptr(unsafe.Pointer(&p[0]))%coalesceBufAlign != 0 {
+					unaligned.Add(1)
+				}
+			},
+		}
+		q := newVirtQueue(0, backend, NewMemoryTable(), 64)
+
+		const chunkSz = 600 * 1024
+		const totalSz = 3 * chunkSz
+		src := [][]byte{nil, make([]byte, chunkSz), {}, make([]byte, chunkSz), make([]byte, chunkSz)}
+		expected := make([]byte, 0, totalSz)
+		for _, c := range src {
+			for j := range c {
+				c[j] = byte((len(expected) + j*11 + 5) & 0xff)
+			}
+			expected = append(expected, c...)
+		}
+
+		status := []byte{0xff}
+		comp := q.handleWrite(&parsedBlkReq{
+			head:       3,
+			header:     virtioBlkReqHeader{reqType: VirtioBlkTOut, sector: 8},
+			readChunks: src,
+			statusByte: status,
+		})
+		if status[0] != VirtioBlkSOK || comp.usedLen != 1 {
+			t.Fatalf("straddle write = (status=%d, usedLen=%d), want (OK, 1)", status[0], comp.usedLen)
+		}
+		if got := backend.writes.Load(); got != 2 {
+			t.Fatalf("straddle WriteAt count = %d, want 2 (1 MiB + 776 KiB)", got)
+		}
+
+		dst := make([][]byte, totalSz/4096)
+		for i := range dst {
+			dst[i] = make([]byte, 4096)
+		}
+		status[0] = 0xff
+		comp = q.handleRead(&parsedBlkReq{
+			head:        4,
+			header:      virtioBlkReqHeader{reqType: VirtioBlkTIn, sector: 8},
+			writeChunks: dst,
+			statusByte:  status,
+		})
+		if status[0] != VirtioBlkSOK || comp.usedLen != uint32(totalSz)+1 {
+			t.Fatalf("straddle read = (status=%d, usedLen=%d), want (OK, %d)", status[0], comp.usedLen, totalSz+1)
+		}
+		if got := backend.reads.Load(); got != 2 {
+			t.Fatalf("straddle ReadAt count = %d, want 2", got)
+		}
+		if got := unaligned.Load(); got != 0 {
+			t.Fatalf("saw %d unaligned straddle backend calls, want 0", got)
+		}
+		gotData := make([]byte, 0, totalSz)
+		for _, c := range dst {
+			gotData = append(gotData, c...)
+		}
+		if !bytes.Equal(gotData, expected) {
+			t.Fatalf("straddle multi-window data mismatch")
+		}
+	})
+
+	t.Run("single_chunk_write_zero_copy_fast_path", func(t *testing.T) {
+		var seenPtr uintptr
+		base := newMemBlockBackend(64*1024, 512, false, "single-w")
+		backend := &inspectBackend{
+			memBlockBackend: base,
+			onWrite: func(p []byte, _ int64) {
+				if len(p) > 0 {
+					seenPtr = uintptr(unsafe.Pointer(&p[0]))
+				}
+			},
+		}
+		q := newVirtQueue(0, backend, NewMemoryTable(), 64)
+		buf := bytes.Repeat([]byte{0xab}, 4096)
+		status := []byte{0xff}
+		comp := q.handleWrite(&parsedBlkReq{
+			head:       5,
+			header:     virtioBlkReqHeader{reqType: VirtioBlkTOut, sector: 0},
+			readChunks: [][]byte{nil, buf, {}},
+			statusByte: status,
+		})
+		if status[0] != VirtioBlkSOK || comp.usedLen != 1 {
+			t.Fatalf("single-chunk write = (status=%d, usedLen=%d), want (OK, 1)", status[0], comp.usedLen)
+		}
+		if seenPtr != uintptr(unsafe.Pointer(&buf[0])) {
+			t.Fatalf("single-chunk write did not use zero-copy fast path")
+		}
+	})
+}
+
+func TestExecuteBatchConcurrencyGlobalCapAndFlushBarrier(t *testing.T) {
+	t.Run("expands_concurrency_above_8_up_to_64", func(t *testing.T) {
+		const numReqs = 64
+		const targetConcurrent = 24
+
+		var inFlight atomic.Int64
+		var peak atomic.Int64
+		reached := make(chan struct{})
+		var once sync.Once
+
+		base := newMemBlockBackend(numReqs*4096, 512, false, "conc-64")
+		backend := &inspectBackend{
+			memBlockBackend: base,
+			onRead: func(_ []byte, _ int64) {
+				cur := inFlight.Add(1)
+				for {
+					prev := peak.Load()
+					if cur <= prev || peak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				if cur >= targetConcurrent {
+					once.Do(func() { close(reached) })
+				}
+				select {
+				case <-reached:
+				case <-time.After(2 * time.Second):
+				}
+				inFlight.Add(-1)
+			},
+		}
+		q := newVirtQueue(0, backend, NewMemoryTable(), 128)
+		q.ioSem = make(chan struct{}, maxGlobalIOWorkers)
+
+		reqs := make([]parsedBlkReq, numReqs)
+		results := make([]completedReq, numReqs)
+		for i := 0; i < numReqs; i++ {
+			reqs[i] = parsedBlkReq{
+				head:        uint16(i),
+				header:      virtioBlkReqHeader{reqType: VirtioBlkTIn, sector: uint64(i * 8)},
+				writeChunks: [][]byte{make([]byte, 4096)},
+				statusByte:  []byte{0xff},
+			}
+		}
+		q.executeBatch(reqs, results)
+		for i := range reqs {
+			if reqs[i].statusByte[0] != VirtioBlkSOK {
+				t.Fatalf("req %d failed: status=%d", i, reqs[i].statusByte[0])
+			}
+		}
+		if got := peak.Load(); got < targetConcurrent {
+			t.Fatalf("peak concurrency = %d, want >= %d (maxBatchConcurrency=%d)", got, targetConcurrent, maxBatchConcurrency)
+		}
+		if len(q.ioSem) != 0 {
+			t.Fatalf("ioSem leaked %d tokens", len(q.ioSem))
+		}
+	})
+
+	t.Run("global_sem_cap_and_zero_deadlock_when_exhausted", func(t *testing.T) {
+		const semCap = 3
+		var inFlight atomic.Int64
+		var peak atomic.Int64
+		base := newMemBlockBackend(64*4096, 512, false, "conc-cap")
+		backend := &inspectBackend{
+			memBlockBackend: base,
+			onRead: func(_ []byte, _ int64) {
+				cur := inFlight.Add(1)
+				for {
+					prev := peak.Load()
+					if cur <= prev || peak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(2 * time.Millisecond)
+				inFlight.Add(-1)
+			},
+		}
+		q := newVirtQueue(0, backend, NewMemoryTable(), 64)
+		q.ioSem = make(chan struct{}, semCap)
+
+		reqs := make([]parsedBlkReq, 16)
+		results := make([]completedReq, 16)
+		for i := range reqs {
+			reqs[i] = parsedBlkReq{
+				head:        uint16(i),
+				header:      virtioBlkReqHeader{reqType: VirtioBlkTIn, sector: uint64(i * 8)},
+				writeChunks: [][]byte{make([]byte, 4096)},
+				statusByte:  []byte{0xff},
+			}
+		}
+		q.executeBatch(reqs, results)
+		if got := peak.Load(); got > semCap+1 {
+			t.Fatalf("peak concurrency = %d, exceeded main+semCap (%d)", got, semCap+1)
+		}
+		if len(q.ioSem) != 0 {
+			t.Fatalf("ioSem leaked %d tokens", len(q.ioSem))
+		}
+
+		for i := 0; i < semCap; i++ {
+			q.ioSem <- struct{}{}
+		}
+		peak.Store(0)
+		q.executeBatch(reqs, results)
+		if got := peak.Load(); got != 1 {
+			t.Fatalf("with exhausted ioSem peak concurrency = %d, want 1", got)
+		}
+		if len(q.ioSem) != semCap {
+			t.Fatalf("exhausted ioSem count mutated: got %d, want %d", len(q.ioSem), semCap)
+		}
+	})
+
+	t.Run("flush_barrier_strict_ordering", func(t *testing.T) {
+		var preWritesDone atomic.Int64
+		var flushSeenPreWrites atomic.Int64
+		var flushDone atomic.Bool
+		var postReadBeforeFlush atomic.Int64
+
+		base := newMemBlockBackend(32*4096, 512, false, "flush-order")
+		backend := &inspectBackend{
+			memBlockBackend: base,
+			onWrite: func(_ []byte, _ int64) {
+				time.Sleep(time.Millisecond)
+				preWritesDone.Add(1)
+			},
+			onFlush: func() {
+				flushSeenPreWrites.Store(preWritesDone.Load())
+				flushDone.Store(true)
+			},
+			onRead: func(_ []byte, _ int64) {
+				if !flushDone.Load() {
+					postReadBeforeFlush.Add(1)
+				}
+			},
+		}
+		q := newVirtQueue(0, backend, NewMemoryTable(), 64)
+		q.ioSem = make(chan struct{}, maxGlobalIOWorkers)
+
+		const preCount = 8
+		const postCount = 8
+		reqs := make([]parsedBlkReq, 0, preCount+1+postCount)
+		for i := 0; i < preCount; i++ {
+			reqs = append(reqs, parsedBlkReq{
+				head:       uint16(i),
+				header:     virtioBlkReqHeader{reqType: VirtioBlkTOut, sector: uint64(i * 8)},
+				readChunks: [][]byte{make([]byte, 4096)},
+				statusByte: []byte{0xff},
+			})
+		}
+		reqs = append(reqs, parsedBlkReq{
+			head:       uint16(preCount),
+			header:     virtioBlkReqHeader{reqType: VirtioBlkTFlush},
+			statusByte: []byte{0xff},
+		})
+		for i := 0; i < postCount; i++ {
+			reqs = append(reqs, parsedBlkReq{
+				head:        uint16(preCount + 1 + i),
+				header:      virtioBlkReqHeader{reqType: VirtioBlkTIn, sector: uint64(i * 8)},
+				writeChunks: [][]byte{make([]byte, 4096)},
+				statusByte:  []byte{0xff},
+			})
+		}
+		results := make([]completedReq, len(reqs))
+		q.executeBatch(reqs, results)
+
+		if got := flushSeenPreWrites.Load(); got != preCount {
+			t.Fatalf("flush observed %d completed pre-writes, want %d", got, preCount)
+		}
+		if got := postReadBeforeFlush.Load(); got != 0 {
+			t.Fatalf("%d post-flush reads executed before flush completed", got)
+		}
+	})
+}
+
+func TestKickWaiterWakeStopAndFDReuse(t *testing.T) {
+	if !platformSupported {
+		t.Skip("kickWaiter requires Linux eventfd")
+	}
+	efd, err := newEventFD()
+	if err != nil {
+		t.Fatalf("newEventFD: %v", err)
+	}
+	defer closeFD(efd)
+
+	for round := 0; round < 2; round++ {
+		w, err := newKickWaiter(efd)
+		if err != nil {
+			t.Fatalf("round %d newKickWaiter: %v", round, err)
+		}
+		if err := signalEventFD(efd); err != nil {
+			w.close()
+			t.Fatalf("round %d signalEventFD: %v", round, err)
+		}
+		kicked, stopped, err := w.wait()
+		if err != nil || stopped || !kicked {
+			w.close()
+			t.Fatalf("round %d wait after kick = (kicked=%v, stopped=%v, err=%v), want (true, false, nil)", round, kicked, stopped, err)
+		}
+
+		done := make(chan struct{})
+		var stopKicked, stopStopped bool
+		var stopErr error
+		go func() {
+			defer close(done)
+			stopKicked, stopStopped, stopErr = w.wait()
+		}()
+		time.Sleep(15 * time.Millisecond)
+		w.stop()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d wait did not return promptly after stop()", round)
+		}
+		w.close()
+		if stopErr != nil || stopKicked || !stopStopped {
+			t.Fatalf("round %d wait after stop = (kicked=%v, stopped=%v, err=%v), want (false, true, nil)", round, stopKicked, stopStopped, stopErr)
+		}
 	}
 }

@@ -14,9 +14,39 @@ import (
 
 const (
 	maxIndirectDescs       = 1024
-	maxBatchConcurrency    = 8
+	maxBatchConcurrency    = 64
+	maxGlobalIOWorkers     = 1024
 	maxDiscardPayloadBytes = 128 * VirtioBlkDiscardSegSize
+	coalesceBufSize        = 1 << 20
+	coalesceBufAlign       = 4096
 )
+
+type alignedIOBuf struct {
+	raw []byte
+	buf []byte
+}
+
+var coalesceBufPool = sync.Pool{
+	New: func() any {
+		raw := make([]byte, coalesceBufSize+coalesceBufAlign)
+		addr := uintptr(unsafe.Pointer(&raw[0]))
+		pad := int((coalesceBufAlign - (addr % coalesceBufAlign)) % coalesceBufAlign)
+		return &alignedIOBuf{
+			raw: raw,
+			buf: raw[pad : pad+coalesceBufSize],
+		}
+	},
+}
+
+func getCoalesceBuf() *alignedIOBuf {
+	return coalesceBufPool.Get().(*alignedIOBuf)
+}
+
+func putCoalesceBuf(b *alignedIOBuf) {
+	if b != nil {
+		coalesceBufPool.Put(b)
+	}
+}
 
 type tokenBucket struct {
 	mu     sync.Mutex
@@ -108,6 +138,7 @@ type virtQueue struct {
 	mem          *MemoryTable
 	maxQueueSize uint16
 	limiter      *ioRateLimiter
+	ioSem        chan struct{}
 
 	mu             sync.Mutex
 	size           uint16
@@ -125,10 +156,13 @@ type virtQueue struct {
 	callFD         int
 	errFD          int
 
-	stopSig    *wakeSignal
+	kickWait   *kickWaiter
 	stopCh     chan struct{}
 	workerDone chan struct{}
 	running    bool
+
+	reqBuf []parsedBlkReq
+	resBuf []completedReq
 }
 
 func newVirtQueue(index uint32, backend BlockBackend, mem *MemoryTable, maxQueueSize uint16) *virtQueue {
@@ -304,44 +338,43 @@ func (q *virtQueue) syncWorkerLocked() {
 	if q.running {
 		return
 	}
-	sig, err := newWakeSignal()
+	waiter, err := newKickWaiter(q.kickFD)
 	if err != nil {
 		return
 	}
 	done := make(chan struct{})
 	stopCh := make(chan struct{})
-	q.stopSig = sig
+	q.kickWait = waiter
 	q.stopCh = stopCh
 	q.workerDone = done
 	q.running = true
-	kickFD := q.kickFD
 	callFD := q.callFD
 	qSize := q.size
 	descAddr := q.descAddr
 	availAddr := q.availAddr
 	usedAddr := q.usedAddr
 	features := q.features
-	go q.runWorker(kickFD, callFD, qSize, descAddr, availAddr, usedAddr, features, sig, done)
+	go q.runWorker(callFD, qSize, descAddr, availAddr, usedAddr, features, waiter, done)
 }
 
 func (q *virtQueue) stopWorkerLocked() {
 	if !q.running {
 		return
 	}
-	sig := q.stopSig
+	waiter := q.kickWait
 	stopCh := q.stopCh
 	done := q.workerDone
 	q.running = false
-	q.stopSig = nil
+	q.kickWait = nil
 	q.stopCh = nil
 	q.workerDone = nil
 	if stopCh != nil {
 		close(stopCh)
 	}
-	sig.trigger()
+	waiter.stop()
 	q.mu.Unlock()
 	<-done
-	sig.close()
+	waiter.close()
 	q.mu.Lock()
 }
 
@@ -356,21 +389,20 @@ func (q *virtQueue) waitRateLimit(ops, bytes int64) bool {
 }
 
 func (q *virtQueue) runWorker(
-	kickFD int,
 	callFD int,
 	qSize uint16,
 	descAddr uint64,
 	availAddr uint64,
 	usedAddr uint64,
 	features uint64,
-	stop *wakeSignal,
+	waiter *kickWaiter,
 	done chan struct{},
 ) {
 	defer close(done)
 	eventIdx := (features & VirtioFRingEventIdx) != 0
 	q.drainLoop(callFD, qSize, descAddr, availAddr, usedAddr, eventIdx)
 	for {
-		kicked, stopped, err := waitKickOrStop(kickFD, stop)
+		kicked, stopped, err := waiter.wait()
 		if stopped || err != nil {
 			return
 		}
@@ -450,26 +482,37 @@ func (q *virtQueue) drainOnce(
 		availCount = qSize
 	}
 
-	reqs := make([]parsedBlkReq, 0, availCount)
+	if cap(q.reqBuf) < int(availCount) {
+		q.reqBuf = make([]parsedBlkReq, 0, availCount)
+	} else {
+		q.reqBuf = q.reqBuf[:0]
+	}
 	for i := uint16(0); i < availCount; i++ {
 		ringSlot := int((q.lastAvailIdx + i) % qSize)
 		head := binary.LittleEndian.Uint16(availSlice[4+ringSlot*2 : 6+ringSlot*2])
-		reqs = append(reqs, q.parseChain(descSlice, qSize, head))
+		q.reqBuf = append(q.reqBuf, q.parseChain(descSlice, qSize, head))
 	}
 	q.lastAvailIdx += availCount
 
-	results := make([]completedReq, len(reqs))
-	q.executeBatch(reqs, results)
+	if cap(q.resBuf) < len(q.reqBuf) {
+		q.resBuf = make([]completedReq, len(q.reqBuf))
+	} else {
+		q.resBuf = q.resBuf[:len(q.reqBuf)]
+	}
+	q.executeBatch(q.reqBuf, q.resBuf)
+	clear(q.reqBuf)
+	q.reqBuf = q.reqBuf[:0]
 
 	oldUsedIdx := readRingIdx(usedSlice)
 	newUsedIdx := oldUsedIdx
-	for _, res := range results {
+	for _, res := range q.resBuf {
 		slot := int(newUsedIdx % qSize)
 		elemOff := 4 + slot*8
 		storeUint32Aligned(usedSlice[elemOff:elemOff+4], uint32(res.head))
 		storeUint32Aligned(usedSlice[elemOff+4:elemOff+8], res.usedLen)
 		newUsedIdx++
 	}
+	q.resBuf = q.resBuf[:0]
 	writeRingIdx(usedSlice, newUsedIdx)
 
 	if eventIdx {
@@ -480,6 +523,31 @@ func (q *virtQueue) drainOnce(
 		_ = signalEventFD(callFD)
 	}
 	return readRingIdx(availSlice) != q.lastAvailIdx
+}
+
+func (q *virtQueue) acquireIOWorkers(want int) int {
+	if want <= 0 {
+		return 0
+	}
+	if q.ioSem == nil {
+		return want
+	}
+	acquired := 0
+	for acquired < want {
+		select {
+		case q.ioSem <- struct{}{}:
+			acquired++
+		default:
+			return acquired
+		}
+	}
+	return acquired
+}
+
+func (q *virtQueue) releaseIOWorker() {
+	if q.ioSem != nil {
+		<-q.ioSem
+	}
 }
 
 func (q *virtQueue) executeBatch(reqs []parsedBlkReq, results []completedReq) {
@@ -498,16 +566,19 @@ func (q *virtQueue) executeBatch(reqs []parsedBlkReq, results []completedReq) {
 		if count == 1 {
 			results[start] = q.executeRequest(&reqs[start])
 		} else {
-			workers := count
-			if workers > maxBatchConcurrency {
-				workers = maxBatchConcurrency
+			maxHelpers := count - 1
+			if maxHelpers > maxBatchConcurrency-1 {
+				maxHelpers = maxBatchConcurrency - 1
 			}
-			var next atomic.Int64
-			var wg sync.WaitGroup
-			wg.Add(workers)
-			for w := 0; w < workers; w++ {
-				go func() {
-					defer wg.Done()
+			helpers := q.acquireIOWorkers(maxHelpers)
+			if helpers == 0 {
+				for i := start; i < end; i++ {
+					results[i] = q.executeRequest(&reqs[i])
+				}
+			} else {
+				var next atomic.Int64
+				var wg sync.WaitGroup
+				run := func() {
 					for {
 						idx := int(next.Add(1) - 1)
 						if idx >= count {
@@ -516,9 +587,18 @@ func (q *virtQueue) executeBatch(reqs []parsedBlkReq, results []completedReq) {
 						pos := start + idx
 						results[pos] = q.executeRequest(&reqs[pos])
 					}
-				}()
+				}
+				wg.Add(helpers)
+				for w := 0; w < helpers; w++ {
+					go func() {
+						defer wg.Done()
+						defer q.releaseIOWorker()
+						run()
+					}()
+				}
+				run()
+				wg.Wait()
 			}
-			wg.Wait()
 		}
 		start = end
 	}
@@ -711,8 +791,6 @@ func totalChunkBytes(chunks [][]byte) int64 {
 	return total
 }
 
-const maxCoalesceReadBytes = 16 << 20
-
 func (q *virtQueue) handleRead(req *parsedBlkReq) completedReq {
 	if req.header.sector > math.MaxInt64/VirtioBlkSectorSize {
 		req.statusByte[0] = VirtioBlkSIOErr
@@ -752,37 +830,37 @@ func (q *virtQueue) handleRead(req *parsedBlkReq) completedReq {
 		return completedReq{head: req.head, usedLen: uint32(n) + 1}
 	}
 
-	if total <= maxCoalesceReadBytes {
-		buf := make([]byte, int(total))
-		n, err := q.backend.ReadAt(buf, off)
-		if (err != nil && !(errors.Is(err, io.EOF) && n == len(buf))) || n != len(buf) {
+	ioBuf := getCoalesceBuf()
+	defer putCoalesceBuf(ioBuf)
+	buf := ioBuf.buf
+
+	var written uint32
+	ci := 0
+	chunkOff := 0
+	remaining := total
+	for remaining > 0 {
+		winLen := len(buf)
+		if remaining < int64(winLen) {
+			winLen = int(remaining)
+		}
+		n, err := q.backend.ReadAt(buf[:winLen], off)
+		if (err != nil && !(errors.Is(err, io.EOF) && n == winLen)) || n != winLen {
 			req.statusByte[0] = VirtioBlkSIOErr
 			return completedReq{head: req.head, usedLen: 1}
 		}
 		pos := 0
-		for _, chunk := range req.writeChunks {
-			if len(chunk) == 0 {
-				continue
+		for pos < winLen {
+			for len(req.writeChunks[ci]) == 0 || chunkOff == len(req.writeChunks[ci]) {
+				ci++
+				chunkOff = 0
 			}
-			copy(chunk, buf[pos:pos+len(chunk)])
-			pos += len(chunk)
+			copied := copy(req.writeChunks[ci][chunkOff:], buf[pos:winLen])
+			chunkOff += copied
+			pos += copied
 		}
-		req.statusByte[0] = VirtioBlkSOK
-		return completedReq{head: req.head, usedLen: uint32(pos) + 1}
-	}
-
-	var written uint32
-	for _, chunk := range req.writeChunks {
-		if len(chunk) == 0 {
-			continue
-		}
-		n, err := q.backend.ReadAt(chunk, off)
-		if (err != nil && !(errors.Is(err, io.EOF) && n == len(chunk))) || n != len(chunk) {
-			req.statusByte[0] = VirtioBlkSIOErr
-			return completedReq{head: req.head, usedLen: 1}
-		}
-		off += int64(n)
-		written += uint32(n)
+		off += int64(winLen)
+		remaining -= int64(winLen)
+		written += uint32(winLen)
 	}
 	req.statusByte[0] = VirtioBlkSOK
 	return completedReq{head: req.head, usedLen: written + 1}
@@ -804,20 +882,62 @@ func (q *virtQueue) handleWrite(req *parsedBlkReq) completedReq {
 		req.statusByte[0] = VirtioBlkSIOErr
 		return completedReq{head: req.head, usedLen: 1}
 	}
+
+	nonEmpty := 0
+	var singleChunk []byte
+	for _, chunk := range req.readChunks {
+		if len(chunk) > 0 {
+			nonEmpty++
+			singleChunk = chunk
+		}
+	}
+	if nonEmpty == 0 {
+		req.statusByte[0] = VirtioBlkSOK
+		return completedReq{head: req.head, usedLen: 1}
+	}
 	if !q.waitRateLimit(1, total) {
 		req.statusByte[0] = VirtioBlkSIOErr
 		return completedReq{head: req.head, usedLen: 1}
 	}
-	for _, chunk := range req.readChunks {
-		if len(chunk) == 0 {
-			continue
-		}
-		n, err := q.backend.WriteAt(chunk, off)
-		if err != nil || n != len(chunk) {
+	if nonEmpty == 1 {
+		n, err := q.backend.WriteAt(singleChunk, off)
+		if err != nil || n != len(singleChunk) {
 			req.statusByte[0] = VirtioBlkSIOErr
 			return completedReq{head: req.head, usedLen: 1}
 		}
-		off += int64(n)
+		req.statusByte[0] = VirtioBlkSOK
+		return completedReq{head: req.head, usedLen: 1}
+	}
+
+	ioBuf := getCoalesceBuf()
+	defer putCoalesceBuf(ioBuf)
+	buf := ioBuf.buf
+
+	ci := 0
+	chunkOff := 0
+	remaining := total
+	for remaining > 0 {
+		winLen := len(buf)
+		if remaining < int64(winLen) {
+			winLen = int(remaining)
+		}
+		pos := 0
+		for pos < winLen {
+			for len(req.readChunks[ci]) == 0 || chunkOff == len(req.readChunks[ci]) {
+				ci++
+				chunkOff = 0
+			}
+			copied := copy(buf[pos:winLen], req.readChunks[ci][chunkOff:])
+			chunkOff += copied
+			pos += copied
+		}
+		n, err := q.backend.WriteAt(buf[:winLen], off)
+		if err != nil || n != winLen {
+			req.statusByte[0] = VirtioBlkSIOErr
+			return completedReq{head: req.head, usedLen: 1}
+		}
+		off += int64(winLen)
+		remaining -= int64(winLen)
 	}
 	req.statusByte[0] = VirtioBlkSOK
 	return completedReq{head: req.head, usedLen: 1}

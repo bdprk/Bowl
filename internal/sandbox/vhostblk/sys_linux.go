@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -137,37 +139,97 @@ func signalEventFD(fd int) error {
 	}
 }
 
-type wakeSignal struct {
-	fd int
+type kickWaiter struct {
+	kickFile *os.File
+	stopped  atomic.Bool
+
+	kickFD int
+	stopFD int
 }
 
-func newWakeSignal() (*wakeSignal, error) {
-	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+func newKickWaiter(kickFD int) (*kickWaiter, error) {
+	if kickFD < 0 {
+		return nil, ErrInvalidArgument
+	}
+	if dupFD, err := unix.FcntlInt(uintptr(kickFD), unix.F_DUPFD_CLOEXEC, 0); err == nil {
+		if err := unix.SetNonblock(dupFD, true); err == nil {
+			if f := os.NewFile(uintptr(dupFD), "vhost-kick"); f != nil {
+				if err := f.SetReadDeadline(time.Time{}); err == nil {
+					return &kickWaiter{
+						kickFile: f,
+						kickFD:   -1,
+						stopFD:   -1,
+					}, nil
+				}
+				_ = f.Close()
+			} else {
+				closeFD(dupFD)
+			}
+		} else {
+			closeFD(dupFD)
+		}
+	}
+
+	stopFD, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
 		return nil, err
 	}
-	return &wakeSignal{fd: fd}, nil
+	return &kickWaiter{
+		kickFD: kickFD,
+		stopFD: stopFD,
+	}, nil
 }
 
-func (w *wakeSignal) trigger() {
-	if w == nil || w.fd < 0 {
+func (w *kickWaiter) stop() {
+	if w == nil {
 		return
 	}
-	_ = signalEventFD(w.fd)
-}
-
-func (w *wakeSignal) close() {
-	if w == nil || w.fd < 0 {
+	w.stopped.Store(true)
+	if w.kickFile != nil {
+		_ = w.kickFile.SetReadDeadline(time.Unix(1, 0))
 		return
 	}
-	closeFD(w.fd)
-	w.fd = -1
+	if w.stopFD >= 0 {
+		_ = signalEventFD(w.stopFD)
+	}
 }
 
-func waitKickOrStop(kickFD int, stop *wakeSignal) (bool, bool, error) {
+func (w *kickWaiter) close() {
+	if w == nil {
+		return
+	}
+	if w.kickFile != nil {
+		_ = w.kickFile.Close()
+		w.kickFile = nil
+	}
+	if w.stopFD >= 0 {
+		closeFD(w.stopFD)
+		w.stopFD = -1
+	}
+}
+
+func (w *kickWaiter) wait() (bool, bool, error) {
+	if w == nil || w.stopped.Load() {
+		return false, true, nil
+	}
+	if w.kickFile != nil {
+		var buf [8]byte
+		_, err := w.kickFile.Read(buf[:])
+		if err != nil {
+			if w.stopped.Load() || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, os.ErrClosed) {
+				return false, true, nil
+			}
+			return false, true, err
+		}
+		if w.stopped.Load() {
+			return false, true, nil
+		}
+		return true, false, nil
+	}
+
 	fds := []unix.PollFd{
-		{Fd: int32(kickFD), Events: unix.POLLIN},
-		{Fd: int32(stop.fd), Events: unix.POLLIN},
+		{Fd: int32(w.kickFD), Events: unix.POLLIN},
+		{Fd: int32(w.stopFD), Events: unix.POLLIN},
 	}
 	for {
 		n, err := unix.Poll(fds, -1)
@@ -189,7 +251,7 @@ func waitKickOrStop(kickFD int, stop *wakeSignal) (bool, bool, error) {
 		if fds[0].Revents&unix.POLLIN != 0 {
 			var buf [8]byte
 			for {
-				_, rerr := unix.Read(kickFD, buf[:])
+				_, rerr := unix.Read(w.kickFD, buf[:])
 				if errors.Is(rerr, unix.EINTR) {
 					continue
 				}

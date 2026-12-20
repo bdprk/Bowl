@@ -30,17 +30,17 @@ func signalEventFD(fd int) error {
 	return ErrUnsupported
 }
 
-type wakeSignal struct{}
+type kickWaiter struct{}
 
-func newWakeSignal() (*wakeSignal, error) {
+func newKickWaiter(kickFD int) (*kickWaiter, error) {
 	return nil, ErrUnsupported
 }
 
-func (w *wakeSignal) trigger() {}
+func (w *kickWaiter) stop() {}
 
-func (w *wakeSignal) close() {}
+func (w *kickWaiter) close() {}
 
-func waitKickOrStop(kickFD int, stop *wakeSignal) (bool, bool, error) {
+func (w *kickWaiter) wait() (bool, bool, error) {
 	return false, true, ErrUnsupported
 }
 
