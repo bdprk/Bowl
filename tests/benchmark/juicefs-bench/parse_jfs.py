@@ -44,7 +44,9 @@ def parse_jfs_file(path: Path) -> dict[str, dict]:
     return results
 
 
-def build_report(raw_dir: Path, sb_dir: Path, threads: list[int]) -> tuple[dict, str]:
+def build_report(
+    raw_dir: Path, sb_dir: Path, threads: list[int], small_file_count: int = 1000
+) -> tuple[dict, str]:
     runs = []
     for p in threads:
         raw_res = parse_jfs_file(raw_dir / f"p{p}.txt")
@@ -72,14 +74,14 @@ def build_report(raw_dir: Path, sb_dir: Path, threads: list[int]) -> tuple[dict,
     md = [
         "## 4. Comprehensive FS Benchmark (`juicefs bench`)",
         "",
-        "> **Intra-Run Cache Note**: `juicefs bench` internally runs `echo 3 > /proc/sys/vm/drop_caches` between its Write and Read phases. On Raw Disk this drops the Host page cache (cold ESSD reads), whereas inside Bowl Sandbox it drops the **Guest** page cache while `bowld`'s Host `active.delta` stays warm in Host RAM. For strict cold-ESSD read parity, refer to the `fio` suite above.",
+        "> **Symmetric Warm-VFS Benchmark Note**: Both Raw Disk and Bowl Sandbox run with `SKIP_DROP_CACHES=true` (and Bowl's production default buffered `active.delta`, `BOWL_VOLUME_BLOCK_DIRECT_IO=false`) as a symmetric warm-VFS application-level throughput reference. `juicefs bench` writes without `fsync()` and its built-in `drop_caches` omits a preceding `sync` and cannot drop Host caches from inside a Guest VM, which otherwise causes asymmetric dirty-page retention. For strict cold physical-disk I/O and durable small-file `fsync` (`-y`) comparisons, refer to the `fio` and `mdtest` suites.",
         "",
     ]
 
     for run in runs:
         md.extend(
             [
-                f"### Concurrency `-p {run['threads']}` (`--block-size 1M --big-file-size 1G --small-file-size 128K --small-file-count 100`)",
+                f"### Concurrency `-p {run['threads']}` (`--block-size 1M --big-file-size 1G --small-file-size 128K --small-file-count {small_file_count}`, `SKIP_DROP_CACHES=true`)",
                 "",
                 "| Item | Raw Value | Raw Cost | Sandbox Value | Sandbox Cost | Sandbox / Raw |",
                 "| :--- | ---: | ---: | ---: | ---: | ---: |",
@@ -104,12 +106,13 @@ def main() -> None:
     parser.add_argument("--raw-dir", required=True, type=Path)
     parser.add_argument("--sandbox-dir", required=True, type=Path)
     parser.add_argument("--threads", required=True, help="Space-separated thread counts")
+    parser.add_argument("--small-file-count", type=int, default=1000)
     parser.add_argument("--out-json", required=True, type=Path)
     parser.add_argument("--out-md", required=True, type=Path)
     args = parser.parse_args()
 
     threads = [int(t) for t in args.threads.split()]
-    summary, md = build_report(args.raw_dir, args.sandbox_dir, threads)
+    summary, md = build_report(args.raw_dir, args.sandbox_dir, threads, args.small_file_count)
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     args.out_md.write_text(md, encoding="utf-8")

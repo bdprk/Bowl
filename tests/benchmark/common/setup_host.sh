@@ -108,7 +108,7 @@ install_apt_packages() {
   apt-get install -y -qq \
     build-essential autoconf automake libtool pkg-config git curl wget jq file ca-certificates \
     python3 perl libtest-harness-perl acl attr iproute2 util-linux procps \
-    openmpi-bin libopenmpi-dev libaio-dev liburing-dev libnuma-dev zlib1g-dev \
+    openmpi-bin libopenmpi-dev libaio-dev liburing-dev libnuma-dev numactl zlib1g-dev \
     postgresql postgresql-client
 }
 

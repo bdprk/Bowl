@@ -8,20 +8,22 @@ import json
 from pathlib import Path
 
 JOB_SPECS = [
-    ("seq_write_1m", "Seq Write 1M (O_DIRECT, QD32x8, end_fsync)", "bw", "write"),
-    ("seq_read_1m", "Seq Read 1M (O_DIRECT, QD32x8, cold)", "bw", "read"),
-    ("seq_write_128k", "Seq Write 128K (O_DIRECT, QD32x8, end_fsync)", "bw", "write"),
-    ("seq_read_128k", "Seq Read 128K (O_DIRECT, QD32x8, cold)", "bw", "read"),
+    ("seq_write_1m", "Seq Write 1M (O_DIRECT, QD32x8, 32GiB 1-pass, end_fsync)", "bw", "write"),
+    ("seq_read_1m", "Seq Read 1M (O_DIRECT, QD32x8, 32GiB 1-pass, cold)", "bw", "read"),
+    ("seq_write_128k", "Seq Write 128K (O_DIRECT, QD32x8, 32GiB 1-pass, end_fsync)", "bw", "write"),
+    ("seq_read_128k", "Seq Read 128K (O_DIRECT, QD32x8, 32GiB 1-pass, cold)", "bw", "read"),
     ("rand_write_4k_peak", "Rand Write 4K Peak (O_DIRECT, QD64x8, end_fsync)", "iops", "write"),
     ("rand_read_4k_peak", "Rand Read 4K Peak (O_DIRECT, QD64x8, cold)", "iops", "read"),
     ("rand_rw_4k_70_30", "Rand RW 4K 70/30 (O_DIRECT, QD64x8, end_fsync)", "iops", "mixed"),
     ("rand_read_4k_peak_uring", "Rand Read 4K Peak io_uring (O_DIRECT, QD64x8)", "iops", "read"),
     ("rand_read_4k_lat", "Rand Read 4K Latency (O_DIRECT, QD1x1, cold)", "lat", "read"),
     ("rand_read_4k_lat_uring", "Rand Read 4K Latency io_uring (O_DIRECT, QD1x1)", "lat", "read"),
-    ("rand_write_4k_lat", "Rand Write 4K Latency (O_DIRECT, QD1x1, end_fsync)", "lat", "write"),
-    ("rand_write_4k_fdatasync_lat", "Rand Write 4K Durable (O_DIRECT, QD1x1, fdatasync=1)", "lat_sync", "write"),
-    ("seq_write_1m_buf", "Seq Write 1M Buffered 32GiB (psync, 8j, end_fsync)", "bw", "write"),
-    ("seq_read_1m_buf", "Seq Read 1M Buffered 32GiB (psync, 8j, cold)", "bw", "read"),
+    ("rand_write_4k_lat", "Rand Write 4K Latency (O_DIRECT, QD1x1, prealloc, end_fsync)", "lat", "write"),
+    ("rand_write_4k_fdatasync_lat", "Rand Write 4K Durable (O_DIRECT, QD1x1, prealloc, fdatasync=1)", "lat_sync", "write"),
+    ("seq_write_1m_buf", "Seq Write 1M Buffered 32GiB (psync, 8j, 1-pass, end_fsync)", "bw", "write"),
+    ("seq_read_1m_buf", "Seq Read 1M Buffered 32GiB (psync, 8j, 1-pass, cold)", "bw", "read"),
+    ("committed_seq_read_1m", "Committed Layer Seq Read 1M (O_DIRECT, QD32x8, 8GiB 1-pass, cold)", "bw", "read"),
+    ("committed_rand_read_4k_peak", "Committed Layer Rand Read 4K Peak (O_DIRECT, QD64x8, cold)", "iops", "read"),
 ]
 
 
@@ -107,7 +109,7 @@ def build_report(raw_dir: Path, sb_dir: Path) -> tuple[dict, str]:
     md = [
         "## 2. Filesystem Performance Ceiling (`fio`)",
         "",
-        "> **Cache & Durability Note**: Raw Disk `O_DIRECT` hits physical ESSD directly; Bowl Sandbox `O_DIRECT` bypasses Guest page cache via `vhost-user-blk` while `bowld` opens `active.delta` with `os.O_RDWR` and flushes on `VIRTIO_BLK_T_FLUSH` (`end_fsync=1` / `fdatasync=1`). All read/mixed jobs drop **both** Guest and Host page caches prior to execution.",
+        "> **Cache & Durability Note**: Raw Disk `O_DIRECT` hits physical ESSD directly. For fair physical-disk parity, the `fio` suite starts `bowld` with `--volume-block-direct-io` (`BOWL_VOLUME_BLOCK_DIRECT_IO=true`, production default `false`) so `CoWDevice` `active.delta` bypasses the Host page cache via `O_DIRECT` and flushes on `VIRTIO_BLK_T_FLUSH` (`end_fsync=1` / `fdatasync=1`). Sequential throughput jobs run single-pass without `--time_based=1` to eliminate wrap-around cache hits and in-RAM overwrite coalescing; QD1 write jobs overwrite pre-written 1 GiB files (`--overwrite=1`) to isolate pure block overwrite + `fdatasync` latency from ext4 unwritten-extent journaling. Committed Layer read jobs run on a freshly booted `--ro` sandbox directly against `SharedImage` (`image-cache/*.meta` + `objectstore/*.data`). All read/mixed jobs drop **both** Guest and Host page caches prior to execution.",
         "",
         "### Throughput & Peak IOPS",
         "",

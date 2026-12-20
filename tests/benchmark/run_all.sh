@@ -5,7 +5,18 @@ BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common/lib.sh
 source "${BENCH_DIR}/common/lib.sh"
 
-SUITES="${SUITES:-pjdfstest fio mdtest juicefs-bench lifecycle storage}"
+ALL_SUITES="pjdfstest fio mdtest juicefs-bench lifecycle storage"
+SUITES="${SUITES:-${ALL_SUITES}}"
+
+record_suite_run() {
+  local suite="$1" rc="$2" dur="$3"
+  local tsv="${BENCH_RESULTS_DIR}/suite_runs.tsv"
+  local tmp="${tsv}.tmp"
+  touch "${tsv}"
+  awk -F'\t' -v s="${suite}" 'NF > 0 && $1 != s' "${tsv}" > "${tmp}"
+  printf '%s\t%d\t%d\n' "${suite}" "${rc}" "${dur}" >> "${tmp}"
+  mv "${tmp}" "${tsv}"
+}
 
 run_suite() {
   local suite="$1"
@@ -18,6 +29,7 @@ run_suite() {
       "${BENCH_DIR}/${suite}/run.sh" || rc=$?
       ;;
     lifecycle|storage)
+      ensure_bowld_running
       python3 "${BENCH_DIR}/${suite}/run.py" || rc=$?
       ;;
     *)
@@ -33,7 +45,7 @@ run_suite() {
   else
     log_err "=== FAILED suite: ${suite} (exit=${rc}, ${dur}s) ==="
   fi
-  printf '%s\t%d\t%d\n' "${suite}" "${rc}" "${dur}" >> "${BENCH_RESULTS_DIR}/suite_runs.tsv"
+  record_suite_run "${suite}" "${rc}" "${dur}"
   return "${rc}"
 }
 
@@ -60,8 +72,14 @@ build_summary() {
     done < "${BENCH_RESULTS_DIR}/suite_runs.tsv"
     printf '\n'
 
-    local suite
-    for suite in ${SUITES}; do
+    local suite summary_suites=""
+    for suite in ${ALL_SUITES} ${SUITES}; do
+      case " ${summary_suites} " in
+        *" ${suite} "*) ;;
+        *) summary_suites="${summary_suites:+${summary_suites} }${suite}" ;;
+      esac
+    done
+    for suite in ${summary_suites}; do
       if [[ -f "${BENCH_RESULTS_DIR}/${suite}.md" ]]; then
         cat "${BENCH_RESULTS_DIR}/${suite}.md"
         printf '\n'
@@ -92,7 +110,7 @@ PY
 
 main() {
   mkdir -p "${BENCH_RESULTS_DIR}"
-  : > "${BENCH_RESULTS_DIR}/suite_runs.tsv"
+  touch "${BENCH_RESULTS_DIR}/suite_runs.tsv"
 
   load_volumes_env
   ensure_bowld_running

@@ -25,11 +25,14 @@ export BOWL_KERNEL_IMAGE="${BOWL_KERNEL_IMAGE:-/var/lib/bowl-bench/vmlinux}"
 export BOWL_KERNEL_BOOT_ARGS="${BOWL_KERNEL_BOOT_ARGS:-console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/usr/local/bin/bowl-init}"
 export BOWLD_LOG_FILE="${BOWLD_LOG_FILE:-/tmp/bowl/bowld.log}"
 export BOWLD_PID_FILE="${BOWLD_PID_FILE:-/tmp/bowl/bowld.pid}"
+export BOWLD_MODE_FILE="${BOWLD_MODE_FILE:-/tmp/bowl/bowld.mode}"
 export BOWL_VHOSTBLK_NUM_QUEUES="${BOWL_VHOSTBLK_NUM_QUEUES:-1}"
 export BOWL_VHOSTBLK_MAX_QUEUE_SIZE="${BOWL_VHOSTBLK_MAX_QUEUE_SIZE:-256}"
 export BOWL_TASK_CONCURRENCY="${BOWL_TASK_CONCURRENCY:-8}"
 export BOWL_TASK_POLL_INTERVAL="${BOWL_TASK_POLL_INTERVAL:-10ms}"
 export BOWL_VOLUME_MAX_BYTES="${BOWL_VOLUME_MAX_BYTES:-68719476736}"
+export BOWL_VOLUME_BLOCK_DIRECT_IO="${BOWL_VOLUME_BLOCK_DIRECT_IO:-false}"
+export BENCH_BOWLD_NUMA_NODE="${BENCH_BOWLD_NUMA_NODE:-0}"
 
 log_info() {
   printf '[%s] [INFO] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
@@ -72,9 +75,26 @@ verify_bowld_firecracker() {
   return 0
 }
 
+normalize_bool() {
+  case "${1:-}" in
+    1|true|TRUE|True|yes|YES|on|ON) printf 'true\n' ;;
+    *) printf 'false\n' ;;
+  esac
+}
+
 ensure_bowld_running() {
+  local want_direct desired_mode current_mode=""
+  want_direct="$(normalize_bool "${BOWL_VOLUME_BLOCK_DIRECT_IO}")"
+  desired_mode="block_direct_io=${want_direct}"
+  if [[ -f "${BOWLD_MODE_FILE}" ]]; then
+    current_mode="$(tr -d '[:space:]' < "${BOWLD_MODE_FILE}" 2>/dev/null || true)"
+  fi
+
   if [[ -S "${BOWL_SOCK}" ]] && verify_bowld_firecracker >/dev/null 2>&1; then
-    return 0
+    if [[ "${current_mode}" == "${desired_mode}" ]]; then
+      return 0
+    fi
+    log_info "restarting bowld to switch mode (${current_mode:-unknown} -> ${desired_mode})"
   fi
 
   if [[ ! -x "${BOWLD_BIN}" ]]; then
@@ -97,35 +117,58 @@ ensure_bowld_running() {
   mkdir -p "$(dirname "${BOWL_SOCK}")" "$(dirname "${BOWLD_LOG_FILE}")" "${BOWL_DATA_DIR}"
   stop_bowld >/dev/null 2>&1 || true
 
-  log_info "starting bowld (driver=firecracker, data_dir=${BOWL_DATA_DIR}, socket=${BOWL_SOCK})"
-  nohup "${BOWLD_BIN}" \
-    --config "" \
-    --database-url "${BOWL_DATABASE_URL}" \
-    --data-dir "${BOWL_DATA_DIR}" \
-    --unix-socket "${BOWL_SOCK}" \
-    --driver firecracker \
-    --firecracker-bin "${FIRECRACKER_BIN}" \
-    --kernel-image "${BOWL_KERNEL_IMAGE}" \
-    --kernel-boot-args "${BOWL_KERNEL_BOOT_ARGS}" \
-    --disable-egress \
-    --volume-default-max-bytes "${BOWL_VOLUME_MAX_BYTES}" \
-    --vhostblk-num-queues "${BOWL_VHOSTBLK_NUM_QUEUES}" \
-    --vhostblk-max-queue-size "${BOWL_VHOSTBLK_MAX_QUEUE_SIZE}" \
-    --task-concurrency "${BOWL_TASK_CONCURRENCY}" \
-    --task-poll-interval "${BOWL_TASK_POLL_INTERVAL}" \
+  local bowld_args=(
+    --config ""
+    --database-url "${BOWL_DATABASE_URL}"
+    --data-dir "${BOWL_DATA_DIR}"
+    --unix-socket "${BOWL_SOCK}"
+    --driver firecracker
+    --firecracker-bin "${FIRECRACKER_BIN}"
+    --kernel-image "${BOWL_KERNEL_IMAGE}"
+    --kernel-boot-args "${BOWL_KERNEL_BOOT_ARGS}"
+    --disable-egress
+    --volume-default-max-bytes "${BOWL_VOLUME_MAX_BYTES}"
+    --vhostblk-num-queues "${BOWL_VHOSTBLK_NUM_QUEUES}"
+    --vhostblk-max-queue-size "${BOWL_VHOSTBLK_MAX_QUEUE_SIZE}"
+    --task-concurrency "${BOWL_TASK_CONCURRENCY}"
+    --task-poll-interval "${BOWL_TASK_POLL_INTERVAL}"
+  )
+  if [[ "${want_direct}" == "true" ]]; then
+    bowld_args+=(--volume-block-direct-io)
+  fi
+
+  local numa_prefix=()
+  local numa_desc="unbound"
+  if [[ -n "${BENCH_BOWLD_NUMA_NODE}" && "${BENCH_BOWLD_NUMA_NODE}" != "none" ]] && command -v numactl >/dev/null 2>&1; then
+    local numa_nodes
+    numa_nodes="$(lscpu 2>/dev/null | awk -F: '/NUMA node\(s\)/ {gsub(/[^0-9]/,"",$2); print $2; exit}' || true)"
+    if [[ -z "${numa_nodes}" ]]; then
+      numa_nodes="$(find /sys/devices/system/node -maxdepth 1 -type d -name 'node[0-9]*' 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
+    fi
+    if [[ -n "${numa_nodes}" && "${numa_nodes}" -gt 1 && -d "/sys/devices/system/node/node${BENCH_BOWLD_NUMA_NODE}" ]]; then
+      numa_prefix=(numactl "--cpunodebind=${BENCH_BOWLD_NUMA_NODE}" "--membind=${BENCH_BOWLD_NUMA_NODE}")
+      numa_desc="node=${BENCH_BOWLD_NUMA_NODE}"
+    fi
+  fi
+
+  log_info "starting bowld (driver=firecracker, data_dir=${BOWL_DATA_DIR}, socket=${BOWL_SOCK}, ${desired_mode}, numa=${numa_desc})"
+  BOWL_VOLUME_BLOCK_DIRECT_IO="${want_direct}" \
+    nohup ${numa_prefix[@]+"${numa_prefix[@]}"} "${BOWLD_BIN}" "${bowld_args[@]}" \
     >>"${BOWLD_LOG_FILE}" 2>&1 < /dev/null &
   local pid=$!
   printf '%s\n' "${pid}" > "${BOWLD_PID_FILE}"
+  printf '%s\n' "${desired_mode}" > "${BOWLD_MODE_FILE}"
 
   local i
   for i in $(seq 1 100); do
     if ! kill -0 "${pid}" 2>/dev/null; then
       log_err "bowld exited unexpectedly during startup; tail of ${BOWLD_LOG_FILE}:"
       tail -n 40 "${BOWLD_LOG_FILE}" >&2 || true
+      rm -f "${BOWLD_MODE_FILE}"
       return 1
     fi
     if [[ -S "${BOWL_SOCK}" ]] && verify_bowld_firecracker; then
-      log_info "bowld ready (pid=${pid}, driver=firecracker)"
+      log_info "bowld ready (pid=${pid}, driver=firecracker, ${desired_mode}, numa=${numa_desc})"
       return 0
     fi
     sleep 0.2
@@ -133,6 +176,7 @@ ensure_bowld_running() {
 
   log_err "timed out waiting for bowld to become healthy; tail of ${BOWLD_LOG_FILE}:"
   tail -n 40 "${BOWLD_LOG_FILE}" >&2 || true
+  rm -f "${BOWLD_MODE_FILE}"
   return 1
 }
 
@@ -155,7 +199,7 @@ stop_bowld() {
       kill -KILL "${pid}" 2>/dev/null || true
     fi
   fi
-  rm -f "${BOWLD_PID_FILE}" "${BOWL_SOCK}"
+  rm -f "${BOWLD_PID_FILE}" "${BOWLD_MODE_FILE}" "${BOWL_SOCK}"
 }
 
 drop_caches_raw() {
