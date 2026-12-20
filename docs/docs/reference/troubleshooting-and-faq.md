@@ -35,14 +35,15 @@ title: 故障排查与 FAQ
 
 ### `mount_active`（HTTP `409` / 退出码 `4`）
 
-- **现象**：执行 `volume commit`、`volume merge`、`volume fs write`、`volume fs rm`、`volume branch reset`、`volume branch discard`、`volume branch rm` 或 `volume rm` 时报错 `mount_active`。
-- **原因**：目标分支存在活跃的读写挂载租约（每分支同时仅允许一个 `rw` 挂载）。
+- **现象**：执行 `volume mount`、`sandbox create`、`volume commit`、`volume merge`、`volume fs write`、`volume fs rm`、`volume branch reset`、`volume branch discard`、`volume branch rm` 或 `volume rm` 时报错 `mount_active`。
+- **原因**：目标分支存在冲突的活跃挂载租约（同一分支最多允许一个活跃 `rw` 挂载，且沙箱与 FUSE 挂载在同一分支上互斥）。
 - **处理**：
   1. 查看占用挂载的持有者：
      ```bash
      bowl volume mounts <vol-id>
      ```
-  2. 若持有者是运行中的沙箱，使用 `bowl sandbox commit <id>` 进行热提交，或先 `bowl sandbox rm <id>` 释放挂载后再操作卷。
+  2. 若 `HOLDER_KIND` 为 `sandbox`，使用 `bowl sandbox commit <id>` 进行热提交，或先 `bowl sandbox rm <id>` 释放挂载后再操作卷。
+  3. 若 `HOLDER_KIND` 为 `fuse`，终止对应前台 `bowl volume mount` 进程（`Ctrl+C` / `SIGINT` / `SIGTERM`）或执行 `umount <mountpoint>` 释放租约后再重试。
 
 ### `commit_not_ready`（HTTP `409` / 退出码 `4`）
 
@@ -89,9 +90,9 @@ title: 故障排查与 FAQ
 
 - **现象**：启动 `bowld --driver=firecracker` 或调用部分功能时返回 `unsupported`。
 - **原因**：
-  - 真实 Firecracker、`vhost-user-blk`、TAP/eBPF 出站隔离与 `FIFREEZE`/`FITHAW` **仅支持 Linux**。
+  - 真实 Firecracker、`vhost-user-blk`、TAP/eBPF 出站隔离、`FIFREEZE`/`FITHAW` 与 CLI FUSE 挂载（`bowl volume mount`，依赖 `/dev/fuse`）**仅支持 Linux**。
   - 或在启动 `bowld` 时禁用了对应组件（如 `--disable-egress` 后调用 `bowl egress ...`）。
-- **处理**：在具备 KVM/TAP/eBPF 的 Linux 宿主机运行 `firecracker` 驱动；本地开发或非 Linux 环境仅可使用 `mock` 驱动。
+- **处理**：在具备 KVM/TAP/eBPF 的 Linux 宿主机运行 `firecracker` 驱动，在具备 `/dev/fuse` 的 Linux 客户端执行 `bowl volume mount`；本地开发或非 Linux 环境仅可使用 `mock` 驱动或 `bowl volume fs` 直接文件操作。
 
 ### `driver=auto` 静默回退到 `mock`
 
@@ -134,7 +135,17 @@ bowl sandbox commit <id> -m "save state" --wait
 
 ### Bowl 支持把卷直接 FUSE 挂载到宿主机目录吗？
 
-不支持。虽然内部架构图文档中曾提及 `mount` 模块，但当前仓库并未实现宿主机 FUSE/POSIX 挂载进程或对应 CLI 命令。宿主机读写卷内文件请使用 `bowl volume fs ls|stat|cat|write|rm`。
+支持（**仅限 Linux 客户端**，依赖 `/dev/fuse`）。可使用以下命令将 `data` 或 `rootfs` 卷的分支（或 `--subpath` 指定的子目录）挂载到本地目录：
+
+```bash
+bowl volume mount <vol-id> <mountpoint> [--branch main] [--subpath /] [--ro] [--wait]
+```
+
+关键说明：
+- 进程在前台运行，按 `Ctrl+C`（`SIGINT`）/ `SIGTERM` 或执行 `umount <mountpoint>` 会卸载并释放 `fuse` 租约；`rw` 模式下未提交的改动会留在分支持久化的 `Upper` 层中，直到执行 `bowl volume commit` 或 `bowl volume branch discard`。
+- 采用 100% 同步、零本地缓存 I/O（`0s` 元数据 TTL + `FOPEN_DIRECT_IO`；Linux FUSE 在 `FOPEN_DIRECT_IO` 下会拒绝 `mmap(MAP_SHARED)`）。
+- 同一分支上沙箱与 FUSE 互斥，且最多允许一个活跃 `rw` FUSE 挂载（冲突返回 `409 mount_active`）。
+- 在 macOS 等非 Linux 客户端上，或需要非挂载式单文件读写时，请使用 `bowl volume fs ls|stat|cat|write|rm`。详见[卷挂载与文件操作](../guide/volume-mounts-and-fs.md)。
 
 ### `bowl egress` 拦截了 UDP/ICMP 或 IPv6 流量吗？
 
