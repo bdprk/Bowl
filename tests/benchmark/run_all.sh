@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=common/lib.sh
+source "${BENCH_DIR}/common/lib.sh"
+
+SUITES="${SUITES:-pjdfstest fio mdtest juicefs-bench lifecycle storage}"
+
+run_suite() {
+  local suite="$1"
+  local start_ts end_ts rc=0
+  start_ts="$(date +%s)"
+  log_info "=== starting suite: ${suite} ==="
+
+  case "${suite}" in
+    pjdfstest|fio|mdtest|juicefs-bench)
+      "${BENCH_DIR}/${suite}/run.sh" || rc=$?
+      ;;
+    lifecycle|storage)
+      python3 "${BENCH_DIR}/${suite}/run.py" || rc=$?
+      ;;
+    *)
+      log_err "unknown benchmark suite: ${suite}"
+      rc=2
+      ;;
+  esac
+
+  end_ts="$(date +%s)"
+  local dur=$((end_ts - start_ts))
+  if [[ "${rc}" -eq 0 ]]; then
+    log_info "=== completed suite: ${suite} (${dur}s) ==="
+  else
+    log_err "=== FAILED suite: ${suite} (exit=${rc}, ${dur}s) ==="
+  fi
+  printf '%s\t%d\t%d\n' "${suite}" "${rc}" "${dur}" >> "${BENCH_RESULTS_DIR}/suite_runs.tsv"
+  return "${rc}"
+}
+
+build_summary() {
+  local summary_md="${BENCH_RESULTS_DIR}/SUMMARY.md"
+  local status_json="${BENCH_RESULTS_DIR}/summary_status.json"
+
+  {
+    printf '# Bowl Filesystem Benchmark Summary\n\n'
+    printf 'Generated at (UTC): `%s`\n\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [[ -f "${BENCH_RESULTS_DIR}/machine_spec.md" ]]; then
+      cat "${BENCH_RESULTS_DIR}/machine_spec.md"
+      printf '\n'
+    fi
+
+    printf '## Suite Execution Overview\n\n'
+    printf '| Suite | Status | Duration (s) |\n'
+    printf '| --- | --- | ---: |\n'
+    while IFS=$'\t' read -r s rc dur; do
+      [[ -z "${s}" ]] && continue
+      local st="PASS"
+      [[ "${rc}" -ne 0 ]] && st="FAIL (exit ${rc})"
+      printf '| `%s` | %s | %s |\n' "${s}" "${st}" "${dur}"
+    done < "${BENCH_RESULTS_DIR}/suite_runs.tsv"
+    printf '\n'
+
+    local suite
+    for suite in ${SUITES}; do
+      if [[ -f "${BENCH_RESULTS_DIR}/${suite}.md" ]]; then
+        cat "${BENCH_RESULTS_DIR}/${suite}.md"
+        printf '\n'
+      fi
+    done
+  } > "${summary_md}"
+
+  python3 - "${BENCH_RESULTS_DIR}/suite_runs.tsv" "${status_json}" <<'PY'
+import json
+import sys
+
+tsv_path, out_path = sys.argv[1], sys.argv[2]
+rows = []
+with open(tsv_path, encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        suite, rc, dur = line.split("\t")
+        rows.append({"suite": suite, "exit_code": int(rc), "duration_s": int(dur)})
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump({"suites": rows, "all_passed": all(r["exit_code"] == 0 for r in rows)}, f, indent=2)
+    f.write("\n")
+PY
+
+  log_info "combined benchmark summary written to ${summary_md}"
+}
+
+main() {
+  mkdir -p "${BENCH_RESULTS_DIR}"
+  : > "${BENCH_RESULTS_DIR}/suite_runs.tsv"
+
+  load_volumes_env
+  ensure_bowld_running
+  collect_machine_spec "${BENCH_RESULTS_DIR}"
+
+  local overall_rc=0 suite
+  for suite in ${SUITES}; do
+    if ! run_suite "${suite}"; then
+      overall_rc=1
+    fi
+  done
+
+  build_summary
+  exit "${overall_rc}"
+}
+
+main "$@"

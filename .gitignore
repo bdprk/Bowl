@@ -31,6 +31,9 @@ deploy/prod/prometheus/bowl-metrics.token
 .DS_Store
 .tdd_list.md
 test/benchmark/runs/
+tests/benchmark/runs/
+tests/benchmark/infra/.run_state.json
+tests/benchmark/infra/*.pem
 .worktrees/
 .archify/
 
