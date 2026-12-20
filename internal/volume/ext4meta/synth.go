@@ -736,7 +736,7 @@ func SynthesizeBundle(inodes []layer.ExportedInode, requestedDiskSize int64) (*B
 		copy(sc.getMetaBlock(g.inodeBitmapLBA), g.inodeBitmap)
 	}
 
-	var featureCompat uint32
+	featureCompat := FeatureCompatDirIndex
 	if hasAnyXattr {
 		featureCompat |= FeatureCompatExtAttr
 	}

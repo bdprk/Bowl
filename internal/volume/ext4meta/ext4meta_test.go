@@ -2,6 +2,7 @@ package ext4meta_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -447,5 +448,67 @@ func TestCodecRoundTripAndCorruption(t *testing.T) {
 	}
 	if _, err := ext4meta.DecodeExt4Bundle(bytes.NewReader(rawCompressed)); err == nil {
 		t.Fatalf("expected magic mismatch decoding raw tree as ext4 bundle")
+	}
+}
+
+func TestFeatureCompatDirIndexAndHTreeParseDirBlock(t *testing.T) {
+	inodes, _ := buildRichInodes()
+	bundle, err := ext4meta.SynthesizeBundle(inodes, 128<<20)
+	if err != nil {
+		t.Fatalf("SynthesizeBundle: %v", err)
+	}
+
+	var blk0 []byte
+	for _, mb := range bundle.MetaBlocks {
+		if mb.LBA == 0 {
+			blk0 = mb.Data
+			break
+		}
+	}
+	if len(blk0) < ext4meta.SuperblockOffset+ext4meta.SuperblockSize {
+		t.Fatalf("missing superblock LBA 0")
+	}
+	sb, err := ext4meta.DecodeSuperblock(blk0[ext4meta.SuperblockOffset : ext4meta.SuperblockOffset+ext4meta.SuperblockSize])
+	if err != nil {
+		t.Fatalf("DecodeSuperblock: %v", err)
+	}
+	if sb.FeatureCompat&ext4meta.FeatureCompatDirIndex == 0 {
+		t.Fatalf("FeatureCompatDirIndex (0x%x) not set in superblock FeatureCompat=0x%x", ext4meta.FeatureCompatDirIndex, sb.FeatureCompat)
+	}
+
+	dxRoot := make([]byte, ext4meta.BlockSize)
+	binary.LittleEndian.PutUint32(dxRoot[0:4], 12)
+	binary.LittleEndian.PutUint16(dxRoot[4:6], 12)
+	dxRoot[6] = 1
+	dxRoot[7] = ext4meta.FTDir
+	dxRoot[8] = '.'
+	binary.LittleEndian.PutUint32(dxRoot[12:16], ext4meta.RootIno)
+	binary.LittleEndian.PutUint16(dxRoot[16:18], ext4meta.BlockSize-12)
+	dxRoot[18] = 2
+	dxRoot[19] = ext4meta.FTDir
+	copy(dxRoot[20:22], "..")
+	for i := 24; i < 128; i++ {
+		dxRoot[i] = byte(i)
+	}
+	rootEntries, err := ext4meta.ParseDirBlock(dxRoot)
+	if err != nil {
+		t.Fatalf("ParseDirBlock(dx_root): %v", err)
+	}
+	if len(rootEntries) != 2 || rootEntries[0].Name != "." || rootEntries[1].Name != ".." {
+		t.Fatalf("unexpected dx_root entries: %+v", rootEntries)
+	}
+
+	dxNode := make([]byte, ext4meta.BlockSize)
+	binary.LittleEndian.PutUint32(dxNode[0:4], 0)
+	binary.LittleEndian.PutUint16(dxNode[4:6], ext4meta.BlockSize)
+	for i := 8; i < 256; i++ {
+		dxNode[i] = byte(0xA5 ^ i)
+	}
+	nodeEntries, err := ext4meta.ParseDirBlock(dxNode)
+	if err != nil {
+		t.Fatalf("ParseDirBlock(dx_node): %v", err)
+	}
+	if len(nodeEntries) != 0 {
+		t.Fatalf("expected 0 entries from dx_node, got %+v", nodeEntries)
 	}
 }

@@ -57,6 +57,7 @@ const (
 	InodeFlagExtents uint32 = 0x00080000
 
 	FeatureCompatExtAttr       uint32 = 0x0008
+	FeatureCompatDirIndex      uint32 = 0x0020
 	FeatureIncompatFiletype    uint32 = 0x0002
 	FeatureIncompatExtents     uint32 = 0x0040
 	FeatureROCompatSparseSuper uint32 = 0x0001
