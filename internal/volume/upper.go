@@ -670,6 +670,10 @@ func (u *Upper) SetAttr(ctx context.Context, ino layer.Ino, in layer.SetAttrInpu
 }
 
 func (u *Upper) SetXattr(ctx context.Context, ino layer.Ino, name string, value []byte) error {
+	return u.SetXattrWithFlags(ctx, ino, name, value, 0)
+}
+
+func (u *Upper) SetXattrWithFlags(ctx context.Context, ino layer.Ino, name string, value []byte, flags int) error {
 	if ctx == nil {
 		return ErrNilContext
 	}
@@ -678,7 +682,7 @@ func (u *Upper) SetXattr(ctx context.Context, ino layer.Ino, name string, value 
 	if u.closed {
 		return ErrUpperClosed
 	}
-	if err := u.layers.SetXattr(ctx, u.layerID, ino, name, value); err != nil {
+	if err := u.layers.SetXattrWithFlags(ctx, u.layerID, ino, name, value, flags); err != nil {
 		return err
 	}
 	return u.markMutatedLocked(ctx)

@@ -526,8 +526,8 @@ func TestMountGatingLeasesAndActiveMountProtection(t *testing.T) {
 		VolumeID:   vol.ID,
 		Branch:     "main",
 		Mode:       MountModeRW,
-		HolderKind: MountHolderSandbox,
-		HolderID:   "sb-1",
+		HolderKind: MountHolderFUSE,
+		HolderID:   "fuse-rw-1",
 		TTL:        30 * time.Second,
 	})
 	if err != nil {
@@ -537,7 +537,7 @@ func TestMountGatingLeasesAndActiveMountProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetBranch(main): %v", err)
 	}
-	if mRW.CommitID != c0.ID || mRW.LayerID != c0.LayerID || mRW.UpperLayerID != mainBranch.UpperLayerID || mRW.UpperDirty != mainBranch.UpperDirty || mRW.Mode != MountModeRW || mRW.HolderKind != MountHolderSandbox || mRW.HolderID != "sb-1" {
+	if mRW.CommitID != c0.ID || mRW.LayerID != c0.LayerID || mRW.UpperLayerID != mainBranch.UpperLayerID || mRW.UpperDirty != mainBranch.UpperDirty || mRW.Mode != MountModeRW || mRW.HolderKind != MountHolderFUSE || mRW.HolderID != "fuse-rw-1" || mRW.Subpath != "/" || mRW.RootIno != layer.RootIno {
 		t.Fatalf("unexpected mRW: %+v", mRW)
 	}
 
@@ -545,11 +545,22 @@ func TestMountGatingLeasesAndActiveMountProtection(t *testing.T) {
 		VolumeID:   vol.ID,
 		Branch:     "main",
 		Mode:       MountModeRW,
-		HolderKind: MountHolderSandbox,
-		HolderID:   "sb-2",
+		HolderKind: MountHolderFUSE,
+		HolderID:   "fuse-rw-2",
 		TTL:        30 * time.Second,
 	}); !errors.Is(err, ErrMountActive) {
 		t.Fatalf("second rw AcquireMount = %v, want ErrMountActive", err)
+	}
+
+	if _, err := env.store.AcquireMount(ctx, AcquireMountOptions{
+		VolumeID:   vol.ID,
+		Branch:     "main",
+		Mode:       MountModeRO,
+		HolderKind: MountHolderSandbox,
+		HolderID:   "sb-blocked",
+		TTL:        30 * time.Second,
+	}); !errors.Is(err, ErrMountActive) {
+		t.Fatalf("sandbox AcquireMount with active fuse = %v, want ErrMountActive", err)
 	}
 
 	mRO1, err := env.store.AcquireMount(ctx, AcquireMountOptions{
@@ -617,6 +628,16 @@ func TestMountGatingLeasesAndActiveMountProtection(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("AcquireMount(feat): %v", err)
+	}
+	if _, err := env.store.AcquireMount(ctx, AcquireMountOptions{
+		VolumeID:   vol.ID,
+		Branch:     "feat",
+		Mode:       MountModeRO,
+		HolderKind: MountHolderFUSE,
+		HolderID:   "fuse-blocked-on-feat",
+		TTL:        20 * time.Second,
+	}); !errors.Is(err, ErrMountActive) {
+		t.Fatalf("fuse AcquireMount with active sandbox = %v, want ErrMountActive", err)
 	}
 	if err := env.store.DeleteBranch(ctx, vol.ID, "feat"); !errors.Is(err, ErrMountActive) {
 		t.Fatalf("DeleteBranch(feat) with active mount = %v, want ErrMountActive", err)

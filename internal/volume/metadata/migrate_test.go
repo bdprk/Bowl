@@ -58,8 +58,8 @@ func TestMigrateIdempotentAndConcurrent(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM volume.schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("schema_migrations count = %d, want 4", count)
+	if count != 5 {
+		t.Fatalf("schema_migrations count = %d, want 5", count)
 	}
 }
 
@@ -262,11 +262,12 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 		Mode:          "rw",
 		HolderKind:    "sandbox",
 		HolderID:      "sb-1",
+		Subpath:       "/",
 		CreatedAtNs:   100,
 		HeartbeatAtNs: 100,
 		ExpiresAtNs:   500,
 	})
-	if err != nil || mRW.ID != "mnt-rw-1" {
+	if err != nil || mRW.ID != "mnt-rw-1" || mRW.Subpath != "/" {
 		t.Fatalf("InsertMount rw = (%+v, %v)", mRW, err)
 	}
 	if _, err := q.InsertMount(ctx, sqlcgen.InsertMountParams{
@@ -276,6 +277,7 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 		Mode:          "rw",
 		HolderKind:    "sandbox",
 		HolderID:      "sb-2",
+		Subpath:       "/",
 		CreatedAtNs:   101,
 		HeartbeatAtNs: 101,
 		ExpiresAtNs:   500,
@@ -294,6 +296,7 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 		Mode:          "ro",
 		HolderKind:    "fuse",
 		HolderID:      "fuse-1",
+		Subpath:       "/app",
 		CreatedAtNs:   102,
 		HeartbeatAtNs: 102,
 		ExpiresAtNs:   200,
@@ -302,8 +305,30 @@ func TestQueriesAndDeleteUnreachableCommits(t *testing.T) {
 	}
 
 	gotMount, err := q.GetMount(ctx, "mnt-rw-1")
-	if err != nil || gotMount.HolderID != "sb-1" {
+	if err != nil || gotMount.HolderID != "sb-1" || gotMount.Subpath != "/" {
 		t.Fatalf("GetMount = (%+v, %v)", gotMount, err)
+	}
+	gotRO, err := q.GetMount(ctx, "mnt-ro-1")
+	if err != nil || gotRO.Subpath != "/app" {
+		t.Fatalf("GetMount ro = (%+v, %v)", gotRO, err)
+	}
+	otherKindCount, err := q.CountActiveBranchMountsOtherKind(ctx, sqlcgen.CountActiveBranchMountsOtherKindParams{
+		VolumeID:    "vol-1",
+		Branch:      "main",
+		HolderKind:  "fuse",
+		ExpiresAtNs: 150,
+	})
+	if err != nil || otherKindCount != 1 {
+		t.Fatalf("CountActiveBranchMountsOtherKind(fuse) = (%d, %v), want (1, nil)", otherKindCount, err)
+	}
+	otherKindCountAfterExp, err := q.CountActiveBranchMountsOtherKind(ctx, sqlcgen.CountActiveBranchMountsOtherKindParams{
+		VolumeID:    "vol-1",
+		Branch:      "main",
+		HolderKind:  "sandbox",
+		ExpiresAtNs: 250,
+	})
+	if err != nil || otherKindCountAfterExp != 0 {
+		t.Fatalf("CountActiveBranchMountsOtherKind(sandbox after ro exp) = (%d, %v), want (0, nil)", otherKindCountAfterExp, err)
 	}
 	hbMount, err := q.HeartbeatMount(ctx, sqlcgen.HeartbeatMountParams{
 		ID:            "mnt-rw-1",

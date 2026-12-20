@@ -89,7 +89,7 @@ func (s *pgStore) ResolvePath(ctx context.Context, id LayerID, p string, followL
 				continue
 			}
 			if len(comp) > MaxEntryNameLength {
-				return fmt.Errorf("%w: path component length %d exceeds max %d", ErrInvalidInput, len(comp), MaxEntryNameLength)
+				return fmt.Errorf("%w: %w: path component length %d exceeds max %d", ErrNameTooLong, ErrInvalidInput, len(comp), MaxEntryNameLength)
 			}
 
 			childIno, ok, err := dirLookup(ctx, q, curInode.DirRootID.Int64, comp)

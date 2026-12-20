@@ -160,6 +160,8 @@ type Mount struct {
 	Mode         MountMode
 	HolderKind   MountHolderKind
 	HolderID     string
+	Subpath      string
+	RootIno      layer.Ino
 	CreatedAt    time.Time
 	HeartbeatAt  time.Time
 	ExpiresAt    time.Time
@@ -171,6 +173,7 @@ type AcquireMountOptions struct {
 	Mode       MountMode
 	HolderKind MountHolderKind
 	HolderID   string
+	Subpath    string
 	TTL        time.Duration
 }
 
@@ -255,6 +258,7 @@ type Store interface {
 	ReleaseMount(ctx context.Context, id MountID) error
 	ListMounts(ctx context.Context, volID VolumeID) ([]Mount, error)
 	OpenBlockMount(ctx context.Context, opts AcquireMountOptions) (*BlockMount, error)
+	FuseMount(ctx context.Context, volID VolumeID, id MountID) (FuseMount, error)
 
 	Upper(ctx context.Context, volID VolumeID, branch string) (*Upper, error)
 	DiscardUpper(ctx context.Context, volID VolumeID, branch string) (Branch, error)
@@ -284,6 +288,9 @@ type pgStore struct {
 
 	buildMu    sync.Mutex
 	buildLocks map[layer.LayerID]*buildLockEntry
+
+	fuseMu     sync.RWMutex
+	fuseMounts map[MountID]*fuseSession
 }
 
 func Migrate(ctx context.Context, db *pgxpool.Pool) error {
@@ -360,14 +367,36 @@ func New(ctx context.Context, opts Options) (Store, error) {
 		defaultVolumeMaxBytes: defaultMaxBytes,
 		now:                   time.Now,
 		buildLocks:            make(map[layer.LayerID]*buildLockEntry),
+		fuseMounts:            make(map[MountID]*fuseSession),
 	}, nil
 }
 
 func (s *pgStore) Close() error {
-	if s.imgCache != nil {
-		return s.imgCache.Close()
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+
+	s.fuseMu.Lock()
+	sessions := make([]*fuseSession, 0, len(s.fuseMounts))
+	for id, sess := range s.fuseMounts {
+		sessions = append(sessions, sess)
+		delete(s.fuseMounts, id)
+	}
+	s.fuseMu.Unlock()
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), blockCleanupTimeout)
+	defer cancel()
+	for _, sess := range sessions {
+		recordErr(sess.close(closeCtx))
+	}
+
+	if s.imgCache != nil {
+		recordErr(s.imgCache.Close())
+	}
+	return firstErr
 }
 
 func (s *pgStore) nowNS() int64 {
@@ -576,7 +605,7 @@ func tagRowToTag(row sqlcgen.VolumeTag) Tag {
 	}
 }
 
-func mountRowToMount(row sqlcgen.VolumeMount, commitID CommitID, layerID, upperLayerID layer.LayerID, upperDirty bool) Mount {
+func mountRowToMount(row sqlcgen.VolumeMount, commitID CommitID, layerID, upperLayerID layer.LayerID, upperDirty bool, rootIno layer.Ino) Mount {
 	return Mount{
 		ID:           MountID(row.ID),
 		VolumeID:     VolumeID(row.VolumeID),
@@ -588,6 +617,8 @@ func mountRowToMount(row sqlcgen.VolumeMount, commitID CommitID, layerID, upperL
 		Mode:         MountMode(row.Mode),
 		HolderKind:   MountHolderKind(row.HolderKind),
 		HolderID:     row.HolderID,
+		Subpath:      row.Subpath,
+		RootIno:      rootIno,
 		CreatedAt:    time.Unix(0, row.CreatedAtNs).UTC(),
 		HeartbeatAt:  time.Unix(0, row.HeartbeatAtNs).UTC(),
 		ExpiresAt:    time.Unix(0, row.ExpiresAtNs).UTC(),

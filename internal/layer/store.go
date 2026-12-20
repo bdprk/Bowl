@@ -30,6 +30,12 @@ var (
 	ErrNotEmpty      = errors.New("layer: directory not empty")
 	ErrLoop          = errors.New("layer: too many levels of symbolic links")
 	ErrXattrNotFound = errors.New("layer: xattr not found")
+	ErrNameTooLong   = errors.New("layer: entry name too long")
+)
+
+const (
+	XattrCreate  = 1
+	XattrReplace = 2
 )
 
 type LayerState string
@@ -205,6 +211,7 @@ type Store interface {
 
 	GetXattr(ctx context.Context, id LayerID, ino Ino, name string) ([]byte, error)
 	SetXattr(ctx context.Context, id LayerID, ino Ino, name string, value []byte) error
+	SetXattrWithFlags(ctx context.Context, id LayerID, ino Ino, name string, value []byte, flags int) error
 	RemoveXattr(ctx context.Context, id LayerID, ino Ino, name string) error
 	ListXattr(ctx context.Context, id LayerID, ino Ino) ([]string, error)
 

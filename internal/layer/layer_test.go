@@ -1395,6 +1395,64 @@ func TestPOSIXSemantics(t *testing.T) {
 		}
 		env.assertAllEmpty(t)
 	})
+
+	t.Run("xattr_with_flags_and_name_too_long", func(t *testing.T) {
+		env := newTestEnv(t, 0, 0)
+		ctx := context.Background()
+		s := env.store
+
+		meta, err := s.Create(ctx)
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		f, err := s.CreateFile(ctx, meta.ID, layer.RootIno, "flags.txt", layer.CreateMeta{Mode: 0o644})
+		if err != nil {
+			t.Fatalf("CreateFile() error = %v", err)
+		}
+
+		longName := strings.Repeat("n", layer.MaxEntryNameLength+1)
+		if _, err := s.CreateFile(ctx, meta.ID, layer.RootIno, longName, layer.CreateMeta{Mode: 0o644}); !errors.Is(err, layer.ErrNameTooLong) || !errors.Is(err, layer.ErrInvalidInput) {
+			t.Fatalf("CreateFile(longName) = %v, want ErrNameTooLong and ErrInvalidInput", err)
+		}
+		if _, err := s.ResolvePath(ctx, meta.ID, "/"+longName, true); !errors.Is(err, layer.ErrNameTooLong) || !errors.Is(err, layer.ErrInvalidInput) {
+			t.Fatalf("ResolvePath(longName) = %v, want ErrNameTooLong and ErrInvalidInput", err)
+		}
+
+		if err := s.SetXattrWithFlags(ctx, meta.ID, f.Ino, "user.k", []byte("v"), 3); !errors.Is(err, layer.ErrInvalidInput) {
+			t.Fatalf("SetXattrWithFlags(flags=3) = %v, want ErrInvalidInput", err)
+		}
+		if err := s.SetXattrWithFlags(ctx, meta.ID, f.Ino, "user.k", []byte("v"), -1); !errors.Is(err, layer.ErrInvalidInput) {
+			t.Fatalf("SetXattrWithFlags(flags=-1) = %v, want ErrInvalidInput", err)
+		}
+		if err := s.SetXattrWithFlags(ctx, meta.ID, f.Ino, "user.k", []byte("v"), layer.XattrReplace); !errors.Is(err, layer.ErrXattrNotFound) {
+			t.Fatalf("SetXattrWithFlags(replace missing) = %v, want ErrXattrNotFound", err)
+		}
+		if err := s.SetXattrWithFlags(ctx, meta.ID, f.Ino, "user.k", []byte("v1"), layer.XattrCreate); err != nil {
+			t.Fatalf("SetXattrWithFlags(create new) error = %v", err)
+		}
+		if err := s.SetXattrWithFlags(ctx, meta.ID, f.Ino, "user.k", []byte("v2"), layer.XattrCreate); !errors.Is(err, layer.ErrAlreadyExists) {
+			t.Fatalf("SetXattrWithFlags(create existing) = %v, want ErrAlreadyExists", err)
+		}
+		if err := s.SetXattrWithFlags(ctx, meta.ID, f.Ino, "user.k", []byte("v2"), layer.XattrReplace); err != nil {
+			t.Fatalf("SetXattrWithFlags(replace existing) error = %v", err)
+		}
+		got, err := s.GetXattr(ctx, meta.ID, f.Ino, "user.k")
+		if err != nil || string(got) != "v2" {
+			t.Fatalf("GetXattr(user.k) = (%q, %v), want v2", string(got), err)
+		}
+		if err := s.SetXattrWithFlags(ctx, meta.ID, f.Ino, "user.k", []byte("v3"), 0); err != nil {
+			t.Fatalf("SetXattrWithFlags(upsert existing) error = %v", err)
+		}
+		got, err = s.GetXattr(ctx, meta.ID, f.Ino, "user.k")
+		if err != nil || string(got) != "v3" {
+			t.Fatalf("GetXattr(user.k after upsert) = (%q, %v), want v3", string(got), err)
+		}
+
+		if err := s.Delete(ctx, meta.ID); err != nil {
+			t.Fatalf("Delete() error = %v", err)
+		}
+		env.assertAllEmpty(t)
+	})
 }
 
 func TestRandomIOAndSparseFiles(t *testing.T) {

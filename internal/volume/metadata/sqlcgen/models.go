@@ -62,6 +62,7 @@ type VolumeMount struct {
 	CreatedAtNs   int64
 	HeartbeatAtNs int64
 	ExpiresAtNs   int64
+	Subpath       string
 }
 
 type VolumeTag struct {

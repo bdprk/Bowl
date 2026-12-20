@@ -163,6 +163,13 @@ func TestValidateEntryName(t *testing.T) {
 			if !errors.Is(err, layer.ErrInvalidInput) {
 				t.Fatalf("ValidateEntryName(%q) error = %v, want errors.Is(_, ErrInvalidInput)", tc.entry, err)
 			}
+			if len(tc.entry) > layer.MaxEntryNameLength {
+				if !errors.Is(err, layer.ErrNameTooLong) {
+					t.Fatalf("ValidateEntryName(%q) error = %v, want errors.Is(_, ErrNameTooLong)", tc.entry, err)
+				}
+			} else if errors.Is(err, layer.ErrNameTooLong) {
+				t.Fatalf("ValidateEntryName(%q) error = %v, unexpected ErrNameTooLong", tc.entry, err)
+			}
 		})
 	}
 }

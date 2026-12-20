@@ -64,7 +64,7 @@ func ValidateEntryName(name string) error {
 		return fmt.Errorf("%w: entry name must not be empty", ErrInvalidInput)
 	}
 	if len(name) > MaxEntryNameLength {
-		return fmt.Errorf("%w: entry name length %d exceeds max %d", ErrInvalidInput, len(name), MaxEntryNameLength)
+		return fmt.Errorf("%w: %w: entry name length %d exceeds max %d", ErrNameTooLong, ErrInvalidInput, len(name), MaxEntryNameLength)
 	}
 	if !utf8.ValidString(name) {
 		return fmt.Errorf("%w: entry name is not valid UTF-8", ErrInvalidInput)

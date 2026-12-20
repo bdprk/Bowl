@@ -91,6 +91,10 @@ func (s *pgStore) GetXattr(ctx context.Context, id LayerID, ino Ino, name string
 }
 
 func (s *pgStore) SetXattr(ctx context.Context, id LayerID, ino Ino, name string, value []byte) error {
+	return s.SetXattrWithFlags(ctx, id, ino, name, value, 0)
+}
+
+func (s *pgStore) SetXattrWithFlags(ctx context.Context, id LayerID, ino Ino, name string, value []byte, flags int) error {
 	if ctx == nil {
 		return ErrNilContext
 	}
@@ -102,6 +106,9 @@ func (s *pgStore) SetXattr(ctx context.Context, id LayerID, ino Ino, name string
 	}
 	if err := ValidateXattrName(name); err != nil {
 		return err
+	}
+	if flags != 0 && flags != XattrCreate && flags != XattrReplace {
+		return fmt.Errorf("%w: invalid xattr flags %d", ErrInvalidInput, flags)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -115,8 +122,22 @@ func (s *pgStore) SetXattr(ctx context.Context, id LayerID, ino Ino, name string
 		if err != nil {
 			return err
 		}
-		if _, err := lookupInodeRead(ctx, q, layerRow.InodeTreeRoot, ino); err != nil {
+		readInode, err := lookupInodeRead(ctx, q, layerRow.InodeTreeRoot, ino)
+		if err != nil {
 			return err
+		}
+		if flags != 0 {
+			xattrsCheck, err := unmarshalXattrs(readInode.Xattrs)
+			if err != nil {
+				return err
+			}
+			_, exists := xattrsCheck[name]
+			if flags == XattrCreate && exists {
+				return ErrAlreadyExists
+			}
+			if flags == XattrReplace && !exists {
+				return ErrXattrNotFound
+			}
 		}
 
 		prepared, err := ensureInodeTreePaths(ctx, q, &layerRow, []Ino{ino})
@@ -136,6 +157,13 @@ func (s *pgStore) SetXattr(ctx context.Context, id LayerID, ino Ino, name string
 		xattrs, err := unmarshalXattrs(row.Xattrs)
 		if err != nil {
 			return err
+		}
+		_, exists := xattrs[name]
+		if flags == XattrCreate && exists {
+			return ErrAlreadyExists
+		}
+		if flags == XattrReplace && !exists {
+			return ErrXattrNotFound
 		}
 		xattrs[name] = encoded
 		raw, err := marshalXattrs(xattrs)
