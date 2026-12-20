@@ -10,6 +10,7 @@ import (
 
 	"github.com/starsrc/bowl/internal/control/api"
 	"github.com/starsrc/bowl/internal/control/client"
+	"github.com/starsrc/bowl/internal/mount"
 )
 
 func (a *app) newVolumeCmd() *cobra.Command {
@@ -35,6 +36,7 @@ func (a *app) newVolumeCmd() *cobra.Command {
 		a.newVolumeDiffCmd(),
 		a.newVolumeMergeCmd(),
 		a.newVolumeFSCmd(),
+		a.newVolumeMountCmd(),
 		a.newVolumeMountsCmd(),
 	)
 
@@ -853,6 +855,59 @@ func (a *app) newVolumeFSRmCmd() *cobra.Command {
 	return cmd
 }
 
+func (a *app) newVolumeMountCmd() *cobra.Command {
+	var branch string
+	var subpath string
+	var readOnly bool
+	var wait bool
+
+	cmd := &cobra.Command{
+		Use:   "mount <vol-id> <mountpoint>",
+		Short: "Mount a volume branch locally via FUSE",
+		Args:  cobra.ExactArgs(2),
+		RunE: a.run(func(cmd *cobra.Command, args []string, c *client.Client) error {
+			fi, err := os.Stat(args[1])
+			if err != nil {
+				return usageError("invalid mountpoint %q: %v", args[1], err)
+			}
+			if !fi.IsDir() {
+				return usageError("mountpoint %q is not a directory", args[1])
+			}
+			return a.deps.MountVolume(cmd.Context(), c, mount.Options{
+				VolumeID:   args[0],
+				Branch:     branch,
+				Subpath:    subpath,
+				Mountpoint: args[1],
+				ReadOnly:   readOnly,
+				WaitReady:  wait,
+				OnMounted: func(info api.MountInfo) {
+					if a.jsonOut {
+						_ = writeJSON(a.deps.Stdout, info)
+						return
+					}
+					if a.quiet {
+						_ = writeQuiet(a.deps.Stdout, info.ID)
+						return
+					}
+					_ = writeKV(a.deps.Stdout, [][2]string{
+						{"MOUNT_ID", info.ID},
+						{"VOLUME_ID", dash(info.VolumeID)},
+						{"BRANCH", dash(info.Branch)},
+						{"SUBPATH", dash(info.Subpath)},
+						{"MODE", dash(info.Mode)},
+						{"MOUNTPOINT", args[1]},
+					})
+				},
+			})
+		}),
+	}
+	cmd.Flags().StringVar(&branch, "branch", "main", "Branch to mount")
+	cmd.Flags().StringVar(&subpath, "subpath", "/", "Subpath within branch to mount")
+	cmd.Flags().BoolVar(&readOnly, "ro", false, "Mount read-only")
+	cmd.Flags().BoolVar(&wait, "wait", false, "Wait until branch commit cache is ready")
+	return cmd
+}
+
 func (a *app) newVolumeMountsCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "mounts <vol-id>",
@@ -881,6 +936,7 @@ func (a *app) newVolumeMountsCmd() *cobra.Command {
 				rows[i] = []string{
 					m.ID,
 					dash(m.Branch),
+					dash(m.Subpath),
 					dash(m.Mode),
 					dash(m.HolderKind),
 					dash(m.HolderID),
@@ -888,7 +944,7 @@ func (a *app) newVolumeMountsCmd() *cobra.Command {
 					formatTime(m.ExpiresAt),
 				}
 			}
-			return writeTable(a.deps.Stdout, []string{"ID", "BRANCH", "MODE", "HOLDER_KIND", "HOLDER_ID", "UPPER_DIRTY", "EXPIRES_AT"}, rows)
+			return writeTable(a.deps.Stdout, []string{"ID", "BRANCH", "SUBPATH", "MODE", "HOLDER_KIND", "HOLDER_ID", "UPPER_DIRTY", "EXPIRES_AT"}, rows)
 		}),
 	}
 }

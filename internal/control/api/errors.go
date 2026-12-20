@@ -24,5 +24,6 @@ type ErrorResponse struct {
 type ErrorBody struct {
 	Code      string          `json:"code"`
 	Message   string          `json:"message"`
+	Errno     string          `json:"errno,omitempty"`
 	Conflicts []MergeConflict `json:"conflicts,omitempty"`
 }
