@@ -846,3 +846,148 @@ func TestSandboxExposeSetsPrivateIngressDefault(t *testing.T) {
 		t.Fatalf("unexpected img pull --help policy text: %q", stdout)
 	}
 }
+
+func TestConfigYAMLSearchPathsAndPrecedence(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "bowl-cfg-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "bowld.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	udsSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSONResp(w, http.StatusOK, api.HealthResponse{
+				Status: "ok-uds",
+				Driver: "mock",
+			})
+		}),
+	}
+	go func() {
+		_ = udsSrv.Serve(ln)
+	}()
+	defer udsSrv.Close()
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResp(w, http.StatusOK, api.HealthResponse{
+			Status: "ok-http",
+			Driver: "mock",
+		})
+	}))
+	defer httpSrv.Close()
+
+	cfgDir1 := t.TempDir()
+	cfgDir2 := t.TempDir()
+	sharedYAML := filepath.Join(cfgDir2, "bowl.yaml")
+	if err := os.WriteFile(sharedYAML, []byte("unix_socket: "+sockPath+"\nclient:\n  quiet: true\n"), 0o600); err != nil {
+		t.Fatalf("write shared bowl.yaml: %v", err)
+	}
+	hostYAML := filepath.Join(cfgDir1, "bowl.yaml")
+	if err := os.WriteFile(hostYAML, []byte("client:\n  host: "+httpSrv.URL+"\n  json: true\n"), 0o600); err != nil {
+		t.Fatalf("write host bowl.yaml: %v", err)
+	}
+
+	code, stdout, stderr := runCLIWithDeps(t, []string{"health"}, Deps{
+		SearchPaths: []string{cfgDir1, cfgDir2},
+	})
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("search path dir1 failed: code=%d stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, `"status": "ok-http"`) {
+		t.Fatalf("expected JSON from dir1 host YAML, got %q", stdout)
+	}
+
+	code, stdout, stderr = runCLIWithDeps(t, []string{"health"}, Deps{
+		SearchPaths: []string{cfgDir2},
+	})
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("search path dir2 shared unix_socket failed: code=%d stderr=%q", code, stderr)
+	}
+	if stdout != "ok-uds\n" {
+		t.Fatalf("expected quiet status ok-uds from shared unix_socket, got %q", stdout)
+	}
+
+	code, stdout, stderr = runCLIWithDeps(t, []string{"health"}, Deps{
+		SearchPaths: []string{cfgDir1},
+		Getenv: func(k string) string {
+			if k == "BOWL_SOCKET" {
+				return sockPath
+			}
+			if k == "BOWL_JSON" {
+				return "false"
+			}
+			if k == "BOWL_QUIET" {
+				return "true"
+			}
+			return ""
+		},
+	})
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("BOWL_SOCKET overriding YAML client.host failed: code=%d stderr=%q", code, stderr)
+	}
+	if stdout != "ok-uds\n" {
+		t.Fatalf("expected BOWL_SOCKET + BOWL_JSON=false + BOWL_QUIET=true to win over YAML, got %q", stdout)
+	}
+
+	code, stdout, stderr = runCLIWithDeps(t, []string{"-c", sharedYAML, "--json=true", "--quiet=false", "health"}, Deps{
+		Getenv: func(k string) string {
+			if k == "BOWL_CONFIG" {
+				return hostYAML
+			}
+			if k == "BOWL_QUIET" {
+				return "true"
+			}
+			return ""
+		},
+	})
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("-c and explicit flags failed: code=%d stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, `"status": "ok-uds"`) {
+		t.Fatalf("expected explicit -c + --json=true to override BOWL_CONFIG/BOWL_QUIET, got %q", stdout)
+	}
+
+	code, stdout, stderr = runCLIWithDeps(t, []string{"--socket", sockPath, "-q", "health"}, Deps{
+		SearchPaths: []string{cfgDir1},
+		Getenv: func(k string) string {
+			if k == "BOWL_CLIENT_HOST" {
+				return "http://127.0.0.1:1"
+			}
+			return ""
+		},
+	})
+	if code != ExitOK || stderr != "" || stdout != "ok-uds\n" {
+		t.Fatalf("explicit --socket should override BOWL_CLIENT_HOST and YAML client.host: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCLIWithDeps(t, []string{"-q", "health"}, Deps{
+		Getenv: func(k string) string {
+			if k == "BOWL_CLIENT_HOST" {
+				return httpSrv.URL
+			}
+			return ""
+		},
+	})
+	if code != ExitOK || stderr != "" || stdout != "ok-http\n" {
+		t.Fatalf("BOWL_CLIENT_HOST failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	badYAML := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(badYAML, []byte("unknown_key: true\n"), 0o600); err != nil {
+		t.Fatalf("write bad.yaml: %v", err)
+	}
+	code, _, stderr = runCLI(t, []string{"--config", badYAML, "health"}, nil, nil)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage (%d) for unknown YAML key, got %d (stderr=%q)", ExitUsage, code, stderr)
+	}
+
+	code, _, stderr = runCLI(t, []string{"--config", filepath.Join(t.TempDir(), "missing.yaml"), "health"}, nil, nil)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage (%d) for missing explicit --config, got %d (stderr=%q)", ExitUsage, code, stderr)
+	}
+}

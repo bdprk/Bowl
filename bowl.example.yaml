@@ -1,0 +1,109 @@
+# Unified Bowl configuration (shared by bowld and bowl CLI)
+# Precedence: CLI flags > BOWL_* environment variables > bowl.yaml > built-in defaults
+# Default search order: ./bowl.yaml -> $HOME/.config/bowl/bowl.yaml -> /etc/bowl/bowl.yaml
+
+data_dir: "./data"
+unix_socket: "/tmp/bowl/bowld.sock"
+listen_addr: ""
+driver: "auto"
+
+server:
+  shutdown_timeout: "15s"
+  read_header_timeout: "10s"
+  idle_timeout: "60s"
+
+database:
+  url: ""
+
+objectstore:
+  max_object_size: 67108864
+
+layer:
+  pack_threshold: 67108864
+
+oci:
+  default_platform: ""
+  insecure: false
+
+volume:
+  block_data_dir: ""
+  max_cached_images: 16
+  default_max_bytes: 17179869184
+
+task:
+  concurrency: 4
+  worker_id: ""
+  poll_interval: "1s"
+  lease_ttl: "30s"
+  reclaim_interval: "0s"
+  base_backoff: "1s"
+  max_backoff: "60s"
+
+sandbox:
+  work_dir: ""
+  lease_ttl: "60s"
+  ingress_rate_bytes_per_sec: 52428800
+
+firecracker:
+  bin: ""
+  jailer_bin: ""
+  kernel_image: ""
+  kernel_boot_args: ""
+  chroot_base_dir: ""
+  jailer_uid: 0
+  jailer_gid: 0
+  socket_wait_timeout: "5s"
+  shutdown_timeout: "5s"
+  api_timeout: "10s"
+  cgroup_version: "2"
+  cgroup_cpu_quota: ""
+  cgroup_memory_max: ""
+  cgroup_pids_max: 0
+  require_jailer: false
+  default_net_rx_rate:
+    bandwidth:
+      size: 0
+      one_time_burst: 0
+      refill_time_ms: 0
+    ops:
+      size: 0
+      one_time_burst: 0
+      refill_time_ms: 0
+  default_net_tx_rate:
+    bandwidth:
+      size: 0
+      one_time_burst: 0
+      refill_time_ms: 0
+    ops:
+      size: 0
+      one_time_burst: 0
+      refill_time_ms: 0
+
+vhostblk:
+  num_queues: 1
+  max_queue_size: 256
+  iops_per_sec: 0
+  bytes_per_sec: 0
+
+egress:
+  disabled: false
+  master_key: ""
+  tap_cidr: ""
+  tap_prefix: ""
+  dial_timeout: "15s"
+
+ingress:
+  addr: ""
+  sandbox_domain: ""
+  tls_cert: ""
+  tls_key: ""
+  allow_insecure: false
+  response_header_timeout: "15s"
+  idle_conn_timeout: "60s"
+  max_response_header_bytes: 65536
+
+client:
+  host: ""
+  socket: ""
+  json: false
+  quiet: false
