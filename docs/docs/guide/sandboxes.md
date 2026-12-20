@@ -60,6 +60,12 @@ bowl sandbox create \
 
 添加 `--ro` 可将卷以只读方式挂载。
 
+:::note 挂载互斥规则
+
+同一 `(volume_id, branch)` 上的**沙箱挂载与 FUSE 挂载（`bowl volume mount`）跨类型互斥**（无论 `ro` 或 `rw`），且同一分支最多只允许一个活跃的 `rw` 挂载。如果目标分支已被 FUSE 挂载或已被其他可写沙箱占用，`bowl sandbox create` 会返回 `409 mount_active`（反之亦然）。请先通过 `bowl volume mounts <vol-id>` 查看持有者并卸载/清理冲突挂载，或基于已有提交创建新分支。详见[卷挂载与文件操作](./volume-mounts-and-fs.md)。
+
+:::
+
 :::warning
 
 如果打算为沙箱开启入站访问（`--expose`），自定义 `--id` 必须符合 DNS 标签规范（仅小写字母、数字和 `-`，且不能以 `-` 开头或结尾，详见 [入站访问](./ingress.md#sandbox-id-与子域名约束)）。

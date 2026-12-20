@@ -8,8 +8,8 @@ Bowl 支持两种卷类型（`--kind`）：
 
 | 类型 | 用途 | 初始内容 |
 | --- | --- | --- |
-| `data` | 通用持久化数据卷（默认） | 空文件系统 |
-| `rootfs` | 沙箱根文件系统卷 | 从指定的 OCI 镜像克隆（必须同时传入 `--image`） |
+| `data` | 通用持久化数据卷（默认），支持 `volume fs` 与 Linux FUSE 挂载 | 空文件系统 |
+| `rootfs` | 沙箱根文件系统卷，同时支持 `volume fs` 与 Linux FUSE 挂载 | 从指定的 OCI 镜像克隆（必须同时传入 `--image`） |
 
 每个卷都有容量与文件数配额：
 
@@ -29,12 +29,12 @@ Bowl 支持两种卷类型（`--kind`）：
 ```
 
 - **提交异步就绪**：创建卷、执行 `commit` 或产生新的合并提交后，提交状态会先进入 `processing`，后台任务负责构建对应的块设备缓存；就绪后变为 `success`，失败则变为 `failed`。
-- **脏上层（`upper_dirty`）**：分支上存在未提交修改时（例如通过 `volume fs` 写入或从[沙箱](./sandboxes.md)释放带未提交改动的块设备），`upper_dirty` 会标记为 `true`。执行 `merge` 前必须先提交或丢弃脏改动。
+- **脏上层（`upper_dirty`）**：分支上存在未提交修改时（例如通过 `volume fs` 写入、通过 `bowl volume mount` 以 `rw` 模式 FUSE 挂载修改，或从[沙箱](./sandboxes.md)释放带未提交改动的块设备），`upper_dirty` 会标记为 `true`。其中 FUSE `rw` 挂载卸载后，未提交改动会保留在分支持久化的 `Upper` 层中，需显式执行 `bowl volume commit` 固化为提交或 `bowl volume branch discard` 丢弃；执行 `merge` 前同样必须先提交或丢弃脏改动。
 - **引用命名规则**：分支名与标签名最长 `128` 字符，不能是 `HEAD`，不能以 `/` 开头或结尾，不能包含 `//`、`..`、`.` 路径段、空白或控制字符。
 
 :::note
 
-向已挂载为读写（`rw`）模式的分支执行 `commit`、`merge`、`fs write` 或 `fs rm` 会返回 `409 mount_active`。挂载租约规则与排障方式请见[卷挂载与文件操作](./volume-mounts-and-fs.md)。
+`data` 与 `rootfs` 卷均可在 Linux 上通过 `bowl volume mount`（含 `--subpath` 子目录挂载）直接挂载到宿主机。向已挂载为读写（`rw`）模式的分支执行 `commit`、`merge`、`fs write` 或 `fs rm`，或在已有跨类型挂载（沙箱与 FUSE 互斥）的分支上申请新挂载，均会返回 `409 mount_active`。挂载租约规则与排障方式请见[卷挂载与文件操作](./volume-mounts-and-fs.md)。
 
 :::
 

@@ -43,7 +43,7 @@ title: 故障排查与 FAQ
      bowl volume mounts <vol-id>
      ```
   2. 若 `HOLDER_KIND` 为 `sandbox`，使用 `bowl sandbox commit <id>` 进行热提交，或先 `bowl sandbox rm <id>` 释放挂载后再操作卷。
-  3. 若 `HOLDER_KIND` 为 `fuse`，终止对应前台 `bowl volume mount` 进程（`Ctrl+C` / `SIGINT` / `SIGTERM`）或执行 `umount <mountpoint>` 释放租约后再重试。
+  3. 若 `HOLDER_KIND` 为 `fuse`，终止对应前台 `bowl volume mount` 进程（`Ctrl+C` / `SIGINT` / `SIGTERM`）或执行 `fusermount3 -u <mountpoint>`（或 `umount <mountpoint>`）释放租约后再重试。
 
 ### `commit_not_ready`（HTTP `409` / 退出码 `4`）
 
@@ -142,7 +142,7 @@ bowl volume mount <vol-id> <mountpoint> [--branch main] [--subpath /] [--ro] [--
 ```
 
 关键说明：
-- 进程在前台运行，按 `Ctrl+C`（`SIGINT`）/ `SIGTERM` 或执行 `umount <mountpoint>` 会卸载并释放 `fuse` 租约；`rw` 模式下未提交的改动会留在分支持久化的 `Upper` 层中，直到执行 `bowl volume commit` 或 `bowl volume branch discard`。
+- 进程在前台运行，按 `Ctrl+C`（`SIGINT`）/ `SIGTERM` 或执行 `fusermount3 -u <mountpoint>`（或 `umount <mountpoint>`）会卸载并释放 `fuse` 租约；`rw` 模式下未提交的改动会留在分支持久化的 `Upper` 层中，直到执行 `bowl volume commit` 或 `bowl volume branch discard`。
 - 采用 100% 同步、零本地缓存 I/O（`0s` 元数据 TTL + `FOPEN_DIRECT_IO`；Linux FUSE 在 `FOPEN_DIRECT_IO` 下会拒绝 `mmap(MAP_SHARED)`）。
 - 同一分支上沙箱与 FUSE 互斥，且最多允许一个活跃 `rw` FUSE 挂载（冲突返回 `409 mount_active`）。
 - 在 macOS 等非 Linux 客户端上，或需要非挂载式单文件读写时，请使用 `bowl volume fs ls|stat|cat|write|rm`。详见[卷挂载与文件操作](../guide/volume-mounts-and-fs.md)。
@@ -151,6 +151,6 @@ bowl volume mount <vol-id> <mountpoint> [--branch main] [--subpath /] [--ro] [--
 
 是的。Linux 下 `btap` 上的 eBPF TC 守卫仅放行 ARP 与指向宿主机代理端口的非分片 IPv4 TCP 流量，其余 UDP、ICMP、IPv6 与直连流量一律丢弃。详见 [出站网络与密钥注入](../guide/egress-and-secrets.md)。
 
-### `bowld` 重启后，正在运行的沙箱和入站链接还能用吗？
+### `bowld` 重启后，正在运行的沙箱、入站链接和 FUSE 挂载还能用吗？
 
-不能。`bowld` 启动时会将遗留的 `running` 沙箱标记为 `stopped`，且当前入站路由表仅保存在内存中。请先提交重要状态再重启 `bowld`。详见 [运维与后台任务](./operations-and-tasks.md)。
+沙箱和入站链接不能，未过期的 FUSE 挂载租约可以按需恢复：`bowld` 启动时会将遗留的 `running` 沙箱标记为 `stopped`，且当前入站路由表仅保存在内存中（请先提交重要状态再重启 `bowld`）；但 PostgreSQL 中仍在 TTL 内的 `fuse` 挂载租约会在后续请求到达时自动重建会话（若租约已过期或挂载的 `--subpath` 已被删除则会失效或返回 `ESTALE`）。详见 [运维与后台任务](./operations-and-tasks.md)。

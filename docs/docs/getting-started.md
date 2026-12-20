@@ -112,7 +112,29 @@ export BOWL_EGRESS_MASTER_KEY="$(openssl rand -hex 32)"
 
 查看提交历史或分支信息可参考[卷与版本控制](./guide/volumes.md)。
 
-## 6. 清理沙箱
+## 6. 在宿主机直接读写卷（可选）
+
+不启动沙箱时，也可以直接从宿主机访问卷分支中的文件：
+
+- **跨平台单文件读写（`bowl volume fs`）**：适合在 Linux 或 macOS 上读写单个文件或查看目录。
+
+```bash
+./bin/bowl volume fs ls <vol-id> /etc --ref main
+echo "hello" | ./bin/bowl volume fs write <vol-id> /tmp/hello.txt --branch main
+./bin/bowl volume commit <vol-id> --branch main -m "add hello.txt" --wait
+```
+
+- **Linux 本地目录 FUSE 挂载（`bowl volume mount`）**：在具备 `/dev/fuse` 的 Linux 客户端上，可将任意未挂给沙箱的 `data` 或 `rootfs` 卷分支挂载到本地目录直接编辑（支持 `--subpath` 与 `--ro`）：
+
+```bash
+mkdir -p /tmp/mnt-vol
+./bin/bowl volume mount <vol-id> /tmp/mnt-vol --branch main
+# 在另一终端读写 /tmp/mnt-vol 后，按 Ctrl+C 卸载释放租约，再执行 bowl volume commit 固化提交
+```
+
+更多挂载租约与同步零缓存说明见[卷挂载与文件操作](./guide/volume-mounts-and-fs.md)。
+
+## 7. 清理沙箱
 
 ```bash
 ./bin/bowl sandbox rm demo
@@ -129,5 +151,6 @@ export BOWL_EGRESS_MASTER_KEY="$(openssl rand -hex 32)"
 
 - 配置生产参数、Jailer 隔离与 Ingress TLS：[部署与配置](./deployment.md)
 - 了解分支、标签、合并与冲突策略：[卷与版本控制](./guide/volumes.md)
+- 在宿主机 FUSE 挂载或直接读写卷文件：[卷挂载与文件操作](./guide/volume-mounts-and-fs.md)
 - 为沙箱绑定出站白名单与密钥注入：[出站网络与密钥注入](./guide/egress-and-secrets.md)
 - 通过子域名访问沙箱内服务：[入站访问](./guide/ingress.md)

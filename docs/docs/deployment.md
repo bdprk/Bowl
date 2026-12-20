@@ -17,6 +17,10 @@ title: 部署与配置
   - 可选：`jailer` 二进制与非 root `--jailer-uid` / `--jailer-gid`（用于 chroot 与 cgroup v1/v2 资源隔离，默认 `cgroup_version: "2"`）。
   - 宿主机内核支持 `vhost-user-blk`、`AF_VSOCK`、TAP 设备以及 eBPF TC（启用 Egress 时）。
   - Guest 根文件系统需内置并运行 `bowl-agent`（默认控制端口 `vsock:5200`，入站桥接端口 `vsock:5201`）。
+- **Linux FUSE 卷挂载客户端**（运行 `bowl volume mount` 的机器）：
+  - Linux 内核启用 FUSE 支持且当前用户具备 `/dev/fuse` 访问权限。
+  - 安装 `fusermount3`（或 `fusermount`）用于用户态挂载与卸载。
+  - 在 macOS 等非 Linux 客户端上不支持 `bowl volume mount`，请改用 `bowl volume fs` 直接文件读写接口。
 
 :::note
 
@@ -71,6 +75,18 @@ YAML 解析采用严格模式（`UnmarshalExact`），任何未知或拼写错�
 :::warning
 
 控制面 HTTP API（`/v1/`）**没有内置鉴权中间件**。生产环境建议仅通过本地 Unix Socket（文件权限 `0600`）暴露；如启用 `--listen-addr`，请限制在受控内网或置于鉴权网关之后。
+
+:::
+
+:::tip 内网远程 FUSE 挂载
+
+如需在另一台 Linux 机器上通过 `bowl volume mount` 挂载 `bowld` 托管的卷，只需在受控内网为 `bowld` 开启 `--listen-addr`（例如 `--listen-addr 10.0.0.10:8080`），客户端无需访问本地 `--data-dir` 或 PostgreSQL，直接指定 `--host` 即可：
+
+```bash
+bowl --host http://10.0.0.10:8080 volume mount <vol-id> /mnt/work --branch main
+```
+
+由于 `bowl volume mount` 采用同步零缓存 I/O，建议客户端与 `bowld` 处于低延迟内网中，并确保网络路径受访问控制保护。
 
 :::
 

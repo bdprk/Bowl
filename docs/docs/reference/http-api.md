@@ -144,9 +144,9 @@ title: HTTP API 参考
 
 | 方法与路径 | 成功状态 | 查询参数 / 说明 |
 | --- | --- | --- |
-| `GET /v1/volumes/{id}/mounts` | `200` | 列出活跃挂载租约（每条记录包含 `subpath`、`root_ino`） |
-| `POST /v1/volumes/{id}/mounts` | `201` | 申请挂载租约；请求体：`branch`、`subpath`（默认 `/`）、`mode`（`ro`/`rw`）、`holder_kind`（默认 `fuse`）、`holder_id`、`ttl_seconds`（默认 `60`）；返回含 `subpath` 与 `root_ino` 的 `MountInfo` |
-| `POST /v1/volumes/{id}/mounts/{mount_id}/heartbeat` | `200` | 续租（同时刷新 `rw` FUSE 会话上层）；请求体（可选）：`ttl_seconds` |
+| `GET /v1/volumes/{id}/mounts` | `200` | 列出活跃挂载租约（每条记录包含 `subpath` 及有效时的 `root_ino`） |
+| `POST /v1/volumes/{id}/mounts` | `201` | 申请挂载租约；请求体：`branch`（可选，默认卷默认分支 / `main`）、`subpath`（默认 `/`）、`mode`（`ro`/`rw`）、`holder_kind`（默认 `fuse`）、`holder_id`、`ttl_seconds`（默认 `60`）；返回含 `subpath` 与 `root_ino` 的 `MountInfo` |
+| `POST /v1/volumes/{id}/mounts/{mount_id}/heartbeat` | `200` | 续租（同时刷新 `rw` FUSE 会话上层）；请求体（可选）：`ttl_seconds`（默认 `60`） |
 | `DELETE /v1/volumes/{id}/mounts/{mount_id}` | `204` | 释放挂载租约（`rw` FUSE 会话会先关闭共享 `Upper` 再删除租约） |
 
 #### 挂载同步文件系统操作（21）
@@ -169,11 +169,11 @@ title: HTTP API 参考
 | `POST /v1/volumes/{id}/mounts/{mount_id}/fs/unlink` | `204` | 删除非目录项；请求体：`dir_ino`、`name` |
 | `POST /v1/volumes/{id}/mounts/{mount_id}/fs/rmdir` | `204` | 删除空目录；请求体：`dir_ino`、`name` |
 | `POST /v1/volumes/{id}/mounts/{mount_id}/fs/rename` | `204` | 重命名或移动项；请求体：`old_dir_ino`、`old_name`、`new_dir_ino`、`new_name` |
-| `GET /v1/volumes/{id}/mounts/{mount_id}/fs/data` | `200` | 查询参数：`ino`、`offset`、`size`；响应为 `application/octet-stream` 原始字节流 |
-| `PUT /v1/volumes/{id}/mounts/{mount_id}/fs/data` | `200` | 查询参数：`ino`、`offset`；请求体为 `application/octet-stream`，返回 `{ "written": <n> }` |
+| `GET /v1/volumes/{id}/mounts/{mount_id}/fs/data` | `200` | 查询参数：`ino`、`offset`（默认 `0`）、`size`（单次上限 `32 MiB`）；响应为 `application/octet-stream` 原始字节流 |
+| `PUT /v1/volumes/{id}/mounts/{mount_id}/fs/data` | `200` | 查询参数：`ino`、`offset`（默认 `0`）；请求体为 `application/octet-stream`，返回 `{ "written": <n> }` |
 | `POST /v1/volumes/{id}/mounts/{mount_id}/fs/sync` | `204` | 同步刷盘 `rw` 挂载的 `Upper` 层 |
 | `GET /v1/volumes/{id}/mounts/{mount_id}/fs/xattr` | `200` | 查询参数：`ino`、`name`；响应为 `application/octet-stream` 扩展属性原始值 |
-| `PUT /v1/volumes/{id}/mounts/{mount_id}/fs/xattr` | `204` | 查询参数：`ino`、`name`、`flags`（`0` 写入/覆盖、`1` 仅创建、`2` 仅替换）；请求体为 `application/octet-stream` |
+| `PUT /v1/volumes/{id}/mounts/{mount_id}/fs/xattr` | `204` | 查询参数：`ino`、`name`、`flags`（默认 `0` 写入/覆盖、`1` 仅创建、`2` 仅替换）；请求体为 `application/octet-stream`（上限 `1 MiB`） |
 | `DELETE /v1/volumes/{id}/mounts/{mount_id}/fs/xattr` | `204` | 查询参数：`ino`、`name`；删除扩展属性 |
 | `GET /v1/volumes/{id}/mounts/{mount_id}/fs/xattrs` | `200` | 查询参数：`ino`；返回 `{ "names": [...] }` |
 

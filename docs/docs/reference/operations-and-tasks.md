@@ -77,14 +77,16 @@ bowl gc
 
 ---
 
-## 进程重启行为
+## 进程重启与挂载租约行为
 
-重启 `bowld` 时需要了解以下持久化边界：
+重启 `bowld` 或运维活跃挂载时需要了解以下持久化与并发边界：
 
 1. **运行中沙箱不跨重启存活**：`bowld` 启动时会将数据库中所有遗留的 `running` 沙箱记录标记为 `stopped`，不会重新接管已有 microVM。
-2. **入站路由表仅驻留内存**：当前 `bowld` 使用内存路由存储（`MemoryRouteStore`），重启后原有入站路由不会从数据库恢复。
-3. **后台任务可续跑**：PostgreSQL 中的 `pending` 任务与到期租约会在 `bowld` 启动后由任务执行器继续认领处理。
-4. **未提交的沙箱写入不会在 `rm` 时自动提交**：销毁沙箱前若需保留状态，请先执行 `bowl sandbox commit <id>`。
+2. **未过期的 FUSE 挂载租约支持按需恢复**：与沙箱不同，PostgreSQL 中仍处于 TTL 有效期内的 `holder_kind = fuse` 挂载租约不会在 `bowld` 重启时被强行清空；后续 FUSE 文件操作到达时，`bowld` 会自动从 PostgreSQL 重建 `FuseMount` 会话（重新解析 `--subpath`、为 `rw` 挂载重开共享 `*Upper` 并恢复子树边界允许表）。已过期的租约则会被自动驱逐并关闭。
+3. **挂载租约与提交/缓存任务交互**：活跃的 `rw` 挂载（`sandbox` 或 `fuse`）会阻止在线 `bowl volume commit`、`merge`、`fs write`/`rm`（返回 `409 mount_active`）。FUSE `rw` 挂载释放租约后，未提交写入保留在分支 `Upper` 层中；显式执行 `bowl volume commit` 后才会生成新提交并投递异步 `volume/build_layer_cache` 后台任务。
+4. **入站路由表仅驻留内存**：当前 `bowld` 使用内存路由存储（`MemoryRouteStore`），重启后原有入站路由不会从数据库恢复。
+5. **后台任务可续跑**：PostgreSQL 中的 `pending` 任务与到期租约会在 `bowld` 启动后由任务执行器继续认领处理。
+6. **未提交的沙箱写入不会在 `rm` 时自动提交**：销毁沙箱前若需保留状态，请先执行 `bowl sandbox commit <id>`。
 
 ---
 
@@ -92,7 +94,7 @@ bowl gc
 
 Bowl 仅依赖两类存储，没有外部对象存储或缓存中间件：
 
-- **PostgreSQL**：保存镜像目录、卷/分支/提交/标签元数据、活跃挂载租约、沙箱状态、加密后的出站密钥、出站审计事件、后台任务及任务日志。
+- **PostgreSQL**：保存镜像目录、卷/分支/提交/标签元数据、活跃挂载租约（含 `holder_kind` 与 `subpath`）、沙箱状态、加密后的出站密钥、出站审计事件、后台任务及任务日志。
 - **本地 `--data-dir`**（可通过 `volume.block_data_dir` 与 `sandbox.work_dir` 单独指定子目录路径）：
   - `objects/`：内容寻址的不可变对象分片（本地文件系统）。
   - `blocks/`：卷块设备缓存与未提交分支 `.delta` 文件（包括 `image-cache/` 与 `branch-deltas/`）。

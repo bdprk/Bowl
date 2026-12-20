@@ -40,7 +40,7 @@ bowl volume mounts <vol-id>
 
 遇到 `mount_active` 时，先用 `bowl volume mounts <vol-id>` 找到对应的 `HOLDER_KIND` 与 `HOLDER_ID`：
 - 若持有者为 `sandbox`，请先热提交或销毁沙箱（如 `bowl sandbox commit` 或 `bowl sandbox rm`）。
-- 若持有者为 `fuse`，请在前台终止对应的 `bowl volume mount` 进程（`Ctrl+C` / `SIGINT` / `SIGTERM`）或在客户端执行 `umount <mountpoint>` 释放租约。
+- 若持有者为 `fuse`，请在前台终止对应的 `bowl volume mount` 进程（`Ctrl+C` / `SIGINT` / `SIGTERM`）或在客户端执行 `fusermount3 -u <mountpoint>`（或 `umount <mountpoint>`）释放租约。
 
 如果需要在不停止旧持有者的情况下继续修改，可以基于已提交版本创建新分支。
 
@@ -71,8 +71,8 @@ bowl volume mount <vol-id> /mnt/app-cfg \
 
 ### 运行模型与行为说明
 
-- **平台与前置校验**：仅支持 Linux 客户端（`/dev/fuse`）；在非 Linux 平台调用会在申请远端租约前直接失败，不会泄漏租约。挂载前会校验本地 `<mountpoint>` 必须存在且为目录（否则以退出码 `2` 报错）。
-- **前台生命周期与持久化**：`bowl volume mount` 在前台运行，挂载成功后输出 `MOUNT_ID`、`VOLUME_ID`、`BRANCH`、`SUBPATH`、`MODE` 与 `MOUNTPOINT`（支持 `--json` 和 `-q`）。按下 `Ctrl+C`（`SIGINT`）、发送 `SIGTERM` 或外部执行 `umount <mountpoint>` 都会优雅卸载并释放 `fuse` 租约。释放后，`rw` 模式下尚未提交的修改会保留在分支持久化的 `Upper` 层中（`upper_dirty = true`），需显式执行 `bowl volume commit` 固化为新提交，或 `bowl volume branch discard` 丢弃。
+- **平台与前置校验**：仅支持 Linux 客户端（需 `/dev/fuse` 与 `fusermount3`/`fusermount`）。挂载前会先校验本地 `<mountpoint>` 必须存在且为目录（否则以退出码 `2` 报错）；在非 Linux 平台调用会在申请远端租约前直接以退出码 `1` 失败，不会泄漏租约。
+- **前台生命周期与持久化**：`bowl volume mount` 在前台运行，挂载成功后输出 `MOUNT_ID`、`VOLUME_ID`、`BRANCH`、`SUBPATH`、`MODE` 与 `MOUNTPOINT`（支持 `--json` 和 `-q`）。按下 `Ctrl+C`（`SIGINT`）、发送 `SIGTERM` 或外部执行 `fusermount3 -u <mountpoint>` / `umount <mountpoint>` 都会优雅卸载并释放 `fuse` 租约。释放后，`rw` 模式下尚未提交的修改会保留在分支持久化的 `Upper` 层中（`upper_dirty = true`），需显式执行 `bowl volume commit` 固化为新提交，或 `bowl volume branch discard` 丢弃。
 - **子路径挂载（`--subpath`）与子树边界**：
   - 服务端会先解析 `--subpath`（不存在返回退出码 `3`，非目录返回退出码 `2`），并对该挂载会话强制实施服务端子树 containment 校验，防止越界访问或删除挂载根之外的 inode，也阻止删除或重命名挂载根自身。
   - **符号链接语义**：符号链接目标**不会被改写**，而是由客户端内核 VFS 按原样解析（与 NFS 子目录导出及 `mount --bind` 一致）。指向挂载点之外的相对符号链接或绝对符号链接将在客户端宿主文件系统上解析，不会逃逸到卷内未授权的上级目录。
@@ -91,7 +91,7 @@ bowl volume mount <vol-id> /mnt/work --branch main
 # 终端 2：像本地目录一样编辑文件
 cp -r ./src /mnt/work/app
 
-# 回到终端 1 按 Ctrl+C（或执行 umount /mnt/work）释放 fuse 租约，然后提交：
+# 回到终端 1 按 Ctrl+C（或执行 fusermount3 -u /mnt/work）释放 fuse 租约，然后提交：
 bowl volume commit <vol-id> --branch main -m "sync app source" --wait
 ```
 
