@@ -593,6 +593,113 @@ func TestApplyTruncateExtents(t *testing.T) {
 	})
 }
 
+func TestExtentPunchHole(t *testing.T) {
+	t.Run("middle_split", func(t *testing.T) {
+		existing := []FileExtent{{FileOffset: 10, Length: 100, Key: "k1", ObjectOffset: 50}}
+		got, err := applyPunchHoleExtents(existing, 40, 20)
+		if err != nil {
+			t.Fatalf("applyPunchHoleExtents() error = %v", err)
+		}
+		want := []FileExtent{
+			{FileOffset: 10, Length: 30, Key: "k1", ObjectOffset: 50},
+			{FileOffset: 60, Length: 50, Key: "k1", ObjectOffset: 100},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("full_cover", func(t *testing.T) {
+		existing := []FileExtent{
+			{FileOffset: 0, Length: 20, Key: "k1", ObjectOffset: 0},
+			{FileOffset: 30, Length: 20, Key: "k2", ObjectOffset: 10},
+		}
+		got, err := applyPunchHoleExtents(existing, 0, 50)
+		if err != nil {
+			t.Fatalf("applyPunchHoleExtents() error = %v", err)
+		}
+		if got == nil || len(got) != 0 {
+			t.Fatalf("got = %#v, want empty non-nil slice", got)
+		}
+	})
+
+	t.Run("partial_overlap_multiple_extents", func(t *testing.T) {
+		existing := []FileExtent{
+			{FileOffset: 0, Length: 10, Key: "k1", ObjectOffset: 0},
+			{FileOffset: 10, Length: 20, Key: "k2", ObjectOffset: 5},
+			{FileOffset: 40, Length: 15, Key: "k3", ObjectOffset: 2},
+			{FileOffset: 60, Length: 30, Key: "k4", ObjectOffset: 10},
+			{FileOffset: 100, Length: 10, Key: "k5", ObjectOffset: 0},
+		}
+		got, err := applyPunchHoleExtents(existing, 15, 60)
+		if err != nil {
+			t.Fatalf("applyPunchHoleExtents() error = %v", err)
+		}
+		want := []FileExtent{
+			{FileOffset: 0, Length: 10, Key: "k1", ObjectOffset: 0},
+			{FileOffset: 10, Length: 5, Key: "k2", ObjectOffset: 5},
+			{FileOffset: 75, Length: 15, Key: "k4", ObjectOffset: 25},
+			{FileOffset: 100, Length: 10, Key: "k5", ObjectOffset: 0},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("adjacent_holes", func(t *testing.T) {
+		existing := []FileExtent{{FileOffset: 0, Length: 100, Key: "k1", ObjectOffset: 0}}
+		afterFirst, err := applyPunchHoleExtents(existing, 20, 20)
+		if err != nil {
+			t.Fatalf("first punch error = %v", err)
+		}
+		afterSecond, err := applyPunchHoleExtents(afterFirst, 40, 20)
+		if err != nil {
+			t.Fatalf("second punch error = %v", err)
+		}
+		want := []FileExtent{
+			{FileOffset: 0, Length: 20, Key: "k1", ObjectOffset: 0},
+			{FileOffset: 60, Length: 40, Key: "k1", ObjectOffset: 60},
+		}
+		if !reflect.DeepEqual(afterSecond, want) {
+			t.Fatalf("got = %+v, want %+v", afterSecond, want)
+		}
+	})
+
+	t.Run("zero_length_and_no_overlap", func(t *testing.T) {
+		existing := []FileExtent{{FileOffset: 10, Length: 20, Key: "k1", ObjectOffset: 0}}
+		gotZero, err := applyPunchHoleExtents(existing, 15, 0)
+		if err != nil {
+			t.Fatalf("zero-len punch error = %v", err)
+		}
+		if !reflect.DeepEqual(gotZero, existing) {
+			t.Fatalf("gotZero = %+v, want %+v", gotZero, existing)
+		}
+		gotOutside, err := applyPunchHoleExtents(existing, 30, 50)
+		if err != nil {
+			t.Fatalf("outside punch error = %v", err)
+		}
+		if !reflect.DeepEqual(gotOutside, existing) {
+			t.Fatalf("gotOutside = %+v, want %+v", gotOutside, existing)
+		}
+	})
+
+	t.Run("invalid_inputs", func(t *testing.T) {
+		if _, err := applyPunchHoleExtents(nil, -1, 10); !errors.Is(err, ErrOutOfRange) {
+			t.Fatalf("negative holeOff error = %v, want ErrOutOfRange", err)
+		}
+		if _, err := applyPunchHoleExtents(nil, 0, -1); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("negative holeLen error = %v, want ErrInvalidInput", err)
+		}
+		if _, err := applyPunchHoleExtents(nil, math.MaxInt64-5, 10); !errors.Is(err, ErrOutOfRange) {
+			t.Fatalf("overflow holeEnd error = %v, want ErrOutOfRange", err)
+		}
+		badExisting := []FileExtent{{FileOffset: 0, Length: 0, Key: "k1", ObjectOffset: 0}}
+		if _, err := applyPunchHoleExtents(badExisting, 0, 5); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("invalid existing error = %v, want ErrInvalidInput", err)
+		}
+	})
+}
+
 func TestReadFileExtents(t *testing.T) {
 	ctx := context.Background()
 	store := newMemObjectStore()

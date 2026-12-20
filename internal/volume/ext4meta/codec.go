@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -125,6 +126,7 @@ func EncodeExt4Bundle(bundle *Bundle) ([]byte, int64, error) {
 		writeString(&buf, e.SymlinkTarget)
 		writeXattrs(&buf, e.Xattrs)
 		writeFileExtents(&buf, e.Extents)
+		writeExtentLeaves(&buf, e.Ext4Leaves)
 		writeDirEntries(&buf, e.Entries)
 		writeUvarint(&buf, uint64(len(e.Paths)))
 		for _, p := range e.Paths {
@@ -250,6 +252,10 @@ func DecodeExt4Bundle(r io.Reader) (*Bundle, error) {
 		if err != nil {
 			return nil, err
 		}
+		ext4Leaves, err := readExtentLeaves(br)
+		if err != nil {
+			return nil, err
+		}
 		entries, err := readDirEntries(br, attr.Kind == layer.KindDir)
 		if err != nil {
 			return nil, err
@@ -277,6 +283,7 @@ func DecodeExt4Bundle(r io.Reader) (*Bundle, error) {
 			SymlinkTarget: symlinkTarget,
 			Xattrs:        xattrs,
 			Extents:       extents,
+			Ext4Leaves:    ext4Leaves,
 			Entries:       entries,
 			Paths:         paths,
 		}
@@ -356,6 +363,20 @@ func writeFileExtents(buf *bytes.Buffer, extents []layer.FileExtent) {
 	writeUvarint(buf, uint64(len(extents)))
 	for _, ext := range extents {
 		writeFileExtent(buf, ext)
+	}
+}
+
+func writeExtentLeaves(buf *bytes.Buffer, leaves []ExtentLeaf) {
+	writeUvarint(buf, uint64(len(leaves)))
+	for _, lf := range leaves {
+		writeUvarint(buf, uint64(lf.LogicalBlock))
+		writeUvarint(buf, uint64(lf.Length))
+		if lf.Unwritten {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
+		writeUvarint(buf, lf.PhysicalBlock)
 	}
 }
 
@@ -563,6 +584,51 @@ func readFileExtents(br *bufio.Reader, nonNilEmpty bool) ([]layer.FileExtent, er
 			return nil, err
 		}
 		out[i] = ext
+	}
+	return out, nil
+}
+
+func readExtentLeaves(br *bufio.Reader) ([]ExtentLeaf, error) {
+	n, err := readCount(br)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := make([]ExtentLeaf, n)
+	for i := range n {
+		logicalBlk, err := binary.ReadUvarint(br)
+		if err != nil {
+			return nil, fmt.Errorf("%w: read extent leaf logical_block: %w", ErrInvalidFormat, err)
+		}
+		if logicalBlk > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: extent leaf logical_block %d overflows uint32", ErrInvalidFormat, logicalBlk)
+		}
+		length, err := binary.ReadUvarint(br)
+		if err != nil {
+			return nil, fmt.Errorf("%w: read extent leaf length: %w", ErrInvalidFormat, err)
+		}
+		if length > math.MaxUint16 {
+			return nil, fmt.Errorf("%w: extent leaf length %d overflows uint16", ErrInvalidFormat, length)
+		}
+		unwrittenByte, err := br.ReadByte()
+		if err != nil {
+			return nil, fmt.Errorf("%w: read extent leaf unwritten: %w", ErrInvalidFormat, err)
+		}
+		if unwrittenByte > 1 {
+			return nil, fmt.Errorf("%w: invalid extent leaf unwritten flag %d", ErrInvalidFormat, unwrittenByte)
+		}
+		physBlk, err := binary.ReadUvarint(br)
+		if err != nil {
+			return nil, fmt.Errorf("%w: read extent leaf physical_block: %w", ErrInvalidFormat, err)
+		}
+		out[i] = ExtentLeaf{
+			LogicalBlock:  uint32(logicalBlk),
+			Length:        uint16(length),
+			Unwritten:     unwrittenByte == 1,
+			PhysicalBlock: physBlk,
+		}
 	}
 	return out, nil
 }

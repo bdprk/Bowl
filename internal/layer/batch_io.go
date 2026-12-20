@@ -160,7 +160,27 @@ func (s *pgStore) WriteFilesBatch(ctx context.Context, id LayerID, writes []File
 		if w.Offset > math.MaxInt64-w.Size {
 			return fmt.Errorf("%w: write %d range overflows int64", ErrOutOfRange, i)
 		}
-		if w.Size > 0 {
+		if w.PunchHole {
+			if w.Replace || w.Truncate {
+				return fmt.Errorf("%w: write %d PunchHole cannot be combined with Replace or Truncate", ErrInvalidInput, i)
+			}
+			if w.Size <= 0 {
+				return fmt.Errorf("%w: write %d PunchHole requires positive size %d", ErrInvalidInput, i, w.Size)
+			}
+			if w.Reader != nil {
+				return fmt.Errorf("%w: write %d PunchHole requires nil reader", ErrInvalidInput, i)
+			}
+		} else if w.Truncate {
+			if w.Replace {
+				return fmt.Errorf("%w: write %d Truncate cannot be combined with Replace", ErrInvalidInput, i)
+			}
+			if w.Size != 0 {
+				return fmt.Errorf("%w: write %d Truncate requires zero size %d", ErrInvalidInput, i, w.Size)
+			}
+			if w.Reader != nil {
+				return fmt.Errorf("%w: write %d Truncate requires nil reader", ErrInvalidInput, i)
+			}
+		} else if w.Size > 0 {
 			if w.Reader == nil {
 				return fmt.Errorf("%w: write %d reader must not be nil", ErrInvalidInput, i)
 			}
@@ -257,6 +277,25 @@ func (s *pgStore) WriteFilesBatch(ctx context.Context, id LayerID, writes []File
 
 		for i, w := range writes {
 			st := states[w.Ino]
+			if w.PunchHole {
+				newExts, err := applyPunchHoleExtents(st.curExtents, w.Offset, w.Size)
+				if err != nil {
+					return err
+				}
+				st.curExtents = newExts
+				st.modified = true
+				continue
+			}
+			if w.Truncate {
+				newExts, err := applyTruncateExtents(st.curExtents, w.Offset)
+				if err != nil {
+					return err
+				}
+				st.curExtents = newExts
+				st.curSize = w.Offset
+				st.modified = true
+				continue
+			}
 			if w.Replace {
 				st.modified = true
 				if w.Size == 0 {

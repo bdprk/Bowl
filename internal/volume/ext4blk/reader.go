@@ -163,10 +163,49 @@ func ReadFS(r io.ReaderAt) (*ParsedFS, error) {
 }
 
 func (fs *ParsedFS) OpenFile(ino *ParsedInode) io.Reader {
+	var end int64
+	if ino != nil && ino.Size > 0 {
+		end = ino.Size
+	}
 	return &inodeReader{
 		r:         fs.reader,
 		blockSize: fs.blockSize,
 		ino:       ino,
+		off:       0,
+		end:       end,
+	}
+}
+
+func (fs *ParsedFS) OpenFileRange(ino *ParsedInode, off, size int64) io.Reader {
+	if ino == nil || ino.Size <= 0 || size <= 0 {
+		return &inodeReader{
+			r:         fs.reader,
+			blockSize: fs.blockSize,
+			ino:       ino,
+		}
+	}
+	if off < 0 {
+		off = 0
+	}
+	if off >= ino.Size {
+		return &inodeReader{
+			r:         fs.reader,
+			blockSize: fs.blockSize,
+			ino:       ino,
+			off:       ino.Size,
+			end:       ino.Size,
+		}
+	}
+	end := ino.Size
+	if size < ino.Size-off {
+		end = off + size
+	}
+	return &inodeReader{
+		r:         fs.reader,
+		blockSize: fs.blockSize,
+		ino:       ino,
+		off:       off,
+		end:       end,
 	}
 }
 
@@ -527,6 +566,7 @@ func (er *ext4Reader) readSymlinkTarget(raw ext4meta.RawInode) (string, error) {
 		r:         er.r,
 		blockSize: er.blockSize,
 		ino:       ino,
+		end:       ino.Size,
 	}
 	if _, err := io.ReadFull(ir, buf); err != nil {
 		return "", fmt.Errorf("%w: read symlink target: %v", ErrInvalidFormat, err)
@@ -567,16 +607,17 @@ type inodeReader struct {
 	blockSize uint64
 	ino       *ParsedInode
 	off       int64
+	end       int64
 }
 
 func (ir *inodeReader) Read(p []byte) (int, error) {
-	if ir.off >= ir.ino.Size {
+	if ir.off >= ir.end {
 		return 0, io.EOF
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	rem := ir.ino.Size - ir.off
+	rem := ir.end - ir.off
 	if int64(len(p)) > rem {
 		p = p[:rem]
 	}
@@ -604,7 +645,7 @@ func (ir *inodeReader) Read(p []byte) (int, error) {
 		done += int(take)
 	}
 	ir.off += int64(done)
-	if ir.off >= ir.ino.Size {
+	if ir.off >= ir.end {
 		return done, io.EOF
 	}
 	return done, nil

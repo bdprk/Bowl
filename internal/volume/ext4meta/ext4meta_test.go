@@ -3,6 +3,7 @@ package ext4meta_test
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -510,5 +511,95 @@ func TestFeatureCompatDirIndexAndHTreeParseDirBlock(t *testing.T) {
 	}
 	if len(nodeEntries) != 0 {
 		t.Fatalf("expected 0 entries from dx_node, got %+v", nodeEntries)
+	}
+}
+
+func TestManifestExt4LeavesAndCodecRoundTrip(t *testing.T) {
+	inodes, _ := buildRichInodes()
+	bundle, err := ext4meta.SynthesizeBundle(inodes, 128<<20)
+	if err != nil {
+		t.Fatalf("SynthesizeBundle: %v", err)
+	}
+
+	byPath := bundle.BaseManifest.ByPath()
+
+	small := byPath["/small.txt"]
+	if small == nil || len(small.Ext4Leaves) == 0 {
+		t.Fatalf("expected non-empty Ext4Leaves for /small.txt, got %+v", small)
+	}
+	var smallBlocks uint32
+	for _, lf := range small.Ext4Leaves {
+		if lf.PhysicalBlock == 0 || lf.Length == 0 || lf.Unwritten {
+			t.Fatalf("unexpected leaf in /small.txt: %+v", lf)
+		}
+		smallBlocks += uint32(lf.Length)
+	}
+	if smallBlocks != 4 || small.Ext4Leaves[0].LogicalBlock != 0 {
+		t.Fatalf("/small.txt Ext4Leaves = %+v, want 4 blocks starting at logical 0", small.Ext4Leaves)
+	}
+
+	sparse := byPath["/sparse_multi.bin"]
+	if sparse == nil || len(sparse.Ext4Leaves) != 10 {
+		t.Fatalf("expected 10 Ext4Leaves for /sparse_multi.bin, got %+v", sparse)
+	}
+	for i, lf := range sparse.Ext4Leaves {
+		if lf.LogicalBlock != uint32(i*2) || lf.Length != 1 || lf.PhysicalBlock == 0 || lf.Unwritten {
+			t.Fatalf("/sparse_multi.bin leaf[%d] = %+v, want logical=%d len=1 phys>0 unwritten=false", i, lf, i*2)
+		}
+	}
+
+	subblock := byPath["/subblock.bin"]
+	if subblock == nil || len(subblock.Ext4Leaves) != 1 {
+		t.Fatalf("expected 1 Ext4Leaf for /subblock.bin, got %+v", subblock)
+	}
+	if subblock.Ext4Leaves[0].LogicalBlock != 0 || subblock.Ext4Leaves[0].Length != 1 || subblock.Ext4Leaves[0].PhysicalBlock == 0 {
+		t.Fatalf("unexpected /subblock.bin leaf: %+v", subblock.Ext4Leaves[0])
+	}
+
+	for _, p := range []string{"/", "/bigdir", "/empty.txt", "/fast.lnk", "/slow.lnk", "/null.chr", "/disk.blk", "/pipe.fifo", "/ipc.sock"} {
+		e := byPath[p]
+		if e == nil {
+			t.Fatalf("missing manifest entry for %s", p)
+		}
+		if len(e.Ext4Leaves) != 0 {
+			t.Fatalf("expected empty Ext4Leaves for %s, got %+v", p, e.Ext4Leaves)
+		}
+	}
+
+	emptyJSON, err := json.Marshal(byPath["/empty.txt"])
+	if err != nil {
+		t.Fatalf("json.Marshal(/empty.txt): %v", err)
+	}
+	if strings.Contains(string(emptyJSON), `"Ext4Leaves"`) {
+		t.Fatalf("expected Ext4Leaves omitted in JSON for empty file, got %s", string(emptyJSON))
+	}
+	smallJSON, err := json.Marshal(small)
+	if err != nil {
+		t.Fatalf("json.Marshal(/small.txt): %v", err)
+	}
+	if !strings.Contains(string(smallJSON), `"Ext4Leaves"`) {
+		t.Fatalf("expected Ext4Leaves present in JSON for /small.txt, got %s", string(smallJSON))
+	}
+
+	sparse.Ext4Leaves = append(sparse.Ext4Leaves, ext4meta.ExtentLeaf{
+		LogicalBlock:  42,
+		Length:        7,
+		Unwritten:     true,
+		PhysicalBlock: 1<<33 + 99,
+	})
+	compressed, _, err := ext4meta.EncodeExt4Bundle(bundle)
+	if err != nil {
+		t.Fatalf("EncodeExt4Bundle: %v", err)
+	}
+	decoded, err := ext4meta.DecodeExt4Bundle(bytes.NewReader(compressed))
+	if err != nil {
+		t.Fatalf("DecodeExt4Bundle: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, bundle) {
+		t.Fatalf("DecodeExt4Bundle round-trip mismatch")
+	}
+	decodedSparse := decoded.BaseManifest.ByPath()["/sparse_multi.bin"]
+	if !reflect.DeepEqual(decodedSparse.Ext4Leaves, sparse.Ext4Leaves) {
+		t.Fatalf("decoded /sparse_multi.bin Ext4Leaves = %+v, want %+v", decodedSparse.Ext4Leaves, sparse.Ext4Leaves)
 	}
 }

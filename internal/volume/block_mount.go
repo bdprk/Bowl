@@ -289,7 +289,7 @@ func (b *BlockMount) Close(ctx context.Context) error {
 	branch := b.mount.Branch
 	readOnly := b.readOnly
 	deltaDir := b.branchDeltaDir
-	hasDelta := !readOnly && b.cow.HasUncommittedDelta()
+	hasDelta := !readOnly && b.cow.HasMeaningfulUncommittedDelta()
 	state := branchDeltaState{
 		ImageLayerID: b.imageLayerID,
 		BaseCommitID: b.baseCommitID,

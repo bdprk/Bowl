@@ -202,6 +202,62 @@ func applyWriteExtents(existing []FileExtent, writeOff int64, newExtents []objec
 	return mergeAdjacentExtents(combined), writeEnd, nil
 }
 
+func applyPunchHoleExtents(existing []FileExtent, holeOff, holeLen int64) ([]FileExtent, error) {
+	if holeOff < 0 {
+		return nil, fmt.Errorf("%w: negative hole offset %d", ErrOutOfRange, holeOff)
+	}
+	if holeLen < 0 {
+		return nil, fmt.Errorf("%w: negative hole length %d", ErrInvalidInput, holeLen)
+	}
+	if holeOff > math.MaxInt64-holeLen {
+		return nil, fmt.Errorf("%w: hole end overflows int64", ErrOutOfRange)
+	}
+	if err := validateExtentList(existing); err != nil {
+		return nil, err
+	}
+	if holeLen == 0 {
+		return mergeAdjacentExtents(existing), nil
+	}
+
+	holeEnd := holeOff + holeLen
+	before := make([]FileExtent, 0, len(existing)+1)
+	after := make([]FileExtent, 0, len(existing)+1)
+	for _, ext := range existing {
+		extStart := ext.FileOffset
+		extEnd := ext.FileOffset + ext.Length
+		if extEnd <= holeOff {
+			before = append(before, ext)
+			continue
+		}
+		if extStart >= holeEnd {
+			after = append(after, ext)
+			continue
+		}
+		if extStart < holeOff {
+			before = append(before, FileExtent{
+				FileOffset:   extStart,
+				Length:       holeOff - extStart,
+				Key:          ext.Key,
+				ObjectOffset: ext.ObjectOffset,
+			})
+		}
+		if extEnd > holeEnd {
+			shift := holeEnd - extStart
+			after = append(after, FileExtent{
+				FileOffset:   holeEnd,
+				Length:       extEnd - holeEnd,
+				Key:          ext.Key,
+				ObjectOffset: ext.ObjectOffset + shift,
+			})
+		}
+	}
+
+	combined := make([]FileExtent, 0, len(before)+len(after))
+	combined = append(combined, before...)
+	combined = append(combined, after...)
+	return mergeAdjacentExtents(combined), nil
+}
+
 func applyTruncateExtents(existing []FileExtent, newSize int64) ([]FileExtent, error) {
 	if newSize < 0 {
 		return nil, fmt.Errorf("%w: negative size %d", ErrInvalidInput, newSize)

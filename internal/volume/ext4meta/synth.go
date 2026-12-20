@@ -32,6 +32,7 @@ type ManifestEntry struct {
 	SymlinkTarget string
 	Xattrs        map[string][]byte
 	Extents       []layer.FileExtent
+	Ext4Leaves    []ExtentLeaf `json:"Ext4Leaves,omitempty"`
 	Entries       []layer.DirEntry
 	Paths         []string
 }
@@ -537,6 +538,7 @@ func SynthesizeBundle(inodes []layer.ExportedInode, requestedDiskSize int64) (*B
 		}
 
 		var allocatedBlocks uint64
+		var ext4Leaves []ExtentLeaf
 		xitems := extractExt4Xattrs(ino.Xattrs)
 		if len(xitems) > 0 {
 			hasAnyXattr = true
@@ -630,6 +632,7 @@ func SynthesizeBundle(inodes []layer.ExportedInode, requestedDiskSize int64) (*B
 			}
 			allocatedBlocks += treeBlocks
 			raw.Block = rootBlock
+			ext4Leaves = slices.Clone(leaves)
 
 		case layer.KindSymlink:
 			target := []byte(ino.SymlinkTarget)
@@ -708,6 +711,7 @@ func SynthesizeBundle(inodes []layer.ExportedInode, requestedDiskSize int64) (*B
 			SymlinkTarget: ino.SymlinkTarget,
 			Xattrs:        xattrsCopy,
 			Extents:       extentsCopy,
+			Ext4Leaves:    ext4Leaves,
 			Entries:       entriesCopy,
 			Paths:         pathsByIno[ino.Attr.Ino],
 		})

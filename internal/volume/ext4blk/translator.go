@@ -467,7 +467,10 @@ func ReplayDiffToUpper(
 		return cmp.Compare(a.Ext4Ino, b.Ext4Ino)
 	})
 
-	var batchWrites []layer.FileDataWrite
+	var (
+		batchWrites  []layer.FileDataWrite
+		dirtyRunsBuf []LBARun
+	)
 	contentWritten := make(map[layer.Ino]bool)
 	for _, curIno := range allInodes {
 		if curIno.Kind != layer.KindRegular {
@@ -475,32 +478,22 @@ func ReplayDiffToUpper(
 		}
 		lIno := placedExt4ToLayer[curIno.Ext4Ino]
 		isNew := createdLayerInos[lIno]
-		if isNew {
-			if curIno.Size > 0 {
-				batchWrites = append(batchWrites, layer.FileDataWrite{
-					Ino:     lIno,
-					Offset:  0,
-					Size:    curIno.Size,
-					Reader:  curFS.OpenFile(curIno),
-					Replace: true,
-				})
-				contentWritten[lIno] = true
-			}
-			continue
+		var prev *ext4meta.ManifestEntry
+		if !isNew {
+			prev = prevByExt4[curIno.Ext4Ino]
 		}
-
-		prev := prevByExt4[curIno.Ext4Ino]
-		if regularContentChanged(curIno, prev, snap) {
-			w := layer.FileDataWrite{
-				Ino:     lIno,
-				Offset:  0,
-				Size:    curIno.Size,
-				Replace: true,
-			}
-			if curIno.Size > 0 {
-				w.Reader = curFS.OpenFile(curIno)
-			}
-			batchWrites = append(batchWrites, w)
+		var wrote bool
+		batchWrites, wrote = appendRegularFileWrites(
+			batchWrites,
+			lIno,
+			isNew,
+			curIno,
+			prev,
+			curFS,
+			snap,
+			&dirtyRunsBuf,
+		)
+		if wrote {
 			contentWritten[lIno] = true
 		}
 	}
@@ -597,6 +590,11 @@ func ReplayDiffToUpper(
 			}
 		}
 
+		var ext4Leaves []ext4meta.ExtentLeaf
+		if curIno.Kind == layer.KindRegular {
+			ext4Leaves = slices.Clone(curIno.Leaves)
+		}
+
 		newEntries = append(newEntries, ext4meta.ManifestEntry{
 			Ext4Ino:  curIno.Ext4Ino,
 			LayerIno: lIno,
@@ -616,6 +614,7 @@ func ReplayDiffToUpper(
 			ParentIno:     parentIno,
 			SymlinkTarget: curIno.SymlinkTarget,
 			Xattrs:        xattrsCopy,
+			Ext4Leaves:    ext4Leaves,
 			Entries:       dirEntries,
 			Paths:         slices.Clone(curIno.Paths),
 		})
@@ -646,22 +645,256 @@ func boolInt(b bool) int {
 	return 0
 }
 
-func regularContentChanged(cur *ParsedInode, prev *ext4meta.ManifestEntry, snap *FrozenSnapshot) bool {
-	if prev == nil {
-		return true
+type byteRange struct {
+	off int64
+	end int64
+}
+
+func appendMergedRange(runs []byteRange, off, end int64) []byteRange {
+	if off >= end {
+		return runs
 	}
-	if cur.Size != prev.Attr.Size {
-		return true
+	if n := len(runs); n > 0 && runs[n-1].end >= off {
+		if end > runs[n-1].end {
+			runs[n-1].end = end
+		}
+		return runs
 	}
-	if !cur.Mtime.Equal(prev.Attr.Mtime) {
-		return true
+	return append(runs, byteRange{off: off, end: end})
+}
+
+func appendRegularFileWrites(
+	dst []layer.FileDataWrite,
+	lIno layer.Ino,
+	isNew bool,
+	curIno *ParsedInode,
+	prev *ext4meta.ManifestEntry,
+	curFS *ParsedFS,
+	snap *FrozenSnapshot,
+	dirtyRunsBuf *[]LBARun,
+) ([]layer.FileDataWrite, bool) {
+	bs := int64(curFS.blockSize)
+	bsU64 := curFS.blockSize
+	startLen := len(dst)
+
+	if isNew || prev == nil {
+		if curIno.Size <= 0 {
+			if !isNew && prev == nil {
+				dst = append(dst, layer.FileDataWrite{
+					Ino:     lIno,
+					Offset:  0,
+					Size:    0,
+					Replace: true,
+				})
+				return dst, true
+			}
+			return dst, false
+		}
+		var written []byteRange
+		for _, lf := range curIno.Leaves {
+			if lf.Unwritten || lf.Length == 0 {
+				continue
+			}
+			start := int64(lf.LogicalBlock) * bs
+			if start >= curIno.Size {
+				break
+			}
+			end := min(int64(uint64(lf.LogicalBlock)+uint64(lf.Length))*bs, curIno.Size)
+			written = appendMergedRange(written, start, end)
+		}
+		if len(written) == 1 && written[0].off == 0 && written[0].end == curIno.Size {
+			dst = append(dst, layer.FileDataWrite{
+				Ino:     lIno,
+				Offset:  0,
+				Size:    curIno.Size,
+				Reader:  curFS.OpenFile(curIno),
+				Replace: true,
+			})
+			return dst, true
+		}
+		var maxEnd int64
+		for _, r := range written {
+			dst = append(dst, layer.FileDataWrite{
+				Ino:    lIno,
+				Offset: r.off,
+				Size:   r.end - r.off,
+				Reader: curFS.OpenFileRange(curIno, r.off, r.end-r.off),
+			})
+			if r.end > maxEnd {
+				maxEnd = r.end
+			}
+		}
+		if maxEnd < curIno.Size {
+			dst = append(dst, layer.FileDataWrite{
+				Ino:      lIno,
+				Offset:   curIno.Size,
+				Truncate: true,
+			})
+		}
+		return dst, len(dst) > startLen
 	}
-	for _, lf := range cur.Leaves {
-		if lf.Unwritten || snap.IsRangeDirty(lf.PhysicalBlock, uint64(lf.Length)) {
-			return true
+
+	prevSize := max(prev.Attr.Size, 0)
+	curSize := curIno.Size
+	if curSize <= 0 {
+		if prevSize > 0 {
+			dst = append(dst, layer.FileDataWrite{
+				Ino:     lIno,
+				Offset:  0,
+				Size:    0,
+				Replace: true,
+			})
+			return dst, true
+		}
+		return dst, false
+	}
+
+	totalCurBlocks := (uint64(curSize) + bsU64 - 1) / bsU64
+	prevFullBlocks := uint64(prevSize) / bsU64
+	prevTotalBlocks := (uint64(prevSize) + bsU64 - 1) / bsU64
+	prevLeaves := prev.Ext4Leaves
+	curLeaves := curIno.Leaves
+
+	var (
+		dirtyData  []byteRange
+		punchHoles []byteRange
+		pi, ci     int
+	)
+
+	for lBlk := uint64(0); lBlk < totalCurBlocks; {
+		for pi < len(prevLeaves) && (prevLeaves[pi].Length == 0 || uint64(prevLeaves[pi].LogicalBlock)+uint64(prevLeaves[pi].Length) <= lBlk) {
+			pi++
+		}
+		for ci < len(curLeaves) && (curLeaves[ci].Length == 0 || uint64(curLeaves[ci].LogicalBlock)+uint64(curLeaves[ci].Length) <= lBlk) {
+			ci++
+		}
+
+		var (
+			curWritten bool
+			curPhys    uint64
+			curSegEnd  uint64
+		)
+		if ci < len(curLeaves) && uint64(curLeaves[ci].LogicalBlock) <= lBlk {
+			lf := curLeaves[ci]
+			curWritten = !lf.Unwritten
+			curPhys = lf.PhysicalBlock + (lBlk - uint64(lf.LogicalBlock))
+			curSegEnd = min(uint64(lf.LogicalBlock)+uint64(lf.Length), totalCurBlocks)
+		} else {
+			curWritten = false
+			if ci < len(curLeaves) {
+				curSegEnd = min(uint64(curLeaves[ci].LogicalBlock), totalCurBlocks)
+			} else {
+				curSegEnd = totalCurBlocks
+			}
+		}
+
+		var (
+			prevWritten bool
+			prevPhys    uint64
+			prevSegEnd  uint64
+		)
+		if pi < len(prevLeaves) && uint64(prevLeaves[pi].LogicalBlock) <= lBlk {
+			lf := prevLeaves[pi]
+			prevWritten = !lf.Unwritten
+			prevPhys = lf.PhysicalBlock + (lBlk - uint64(lf.LogicalBlock))
+			prevSegEnd = min(uint64(lf.LogicalBlock)+uint64(lf.Length), totalCurBlocks)
+		} else {
+			prevWritten = false
+			if pi < len(prevLeaves) {
+				prevSegEnd = min(uint64(prevLeaves[pi].LogicalBlock), totalCurBlocks)
+			} else {
+				prevSegEnd = totalCurBlocks
+			}
+		}
+
+		runEnd := min(curSegEnd, prevSegEnd)
+		if lBlk < prevFullBlocks && prevFullBlocks < runEnd {
+			runEnd = prevFullBlocks
+		}
+		if lBlk < prevTotalBlocks && prevTotalBlocks < runEnd {
+			runEnd = prevTotalBlocks
+		}
+
+		step := runEnd - lBlk
+		byteStart := int64(lBlk) * bs
+		byteEnd := min(int64(runEnd)*bs, curSize)
+
+		prevHasData := lBlk < prevTotalBlocks
+		prevCoversCur := false
+		if runEnd <= prevFullBlocks {
+			prevCoversCur = true
+		} else if prevHasData {
+
+			prevValid := prevSize - byteStart
+			curValid := byteEnd - byteStart
+			prevCoversCur = curValid <= prevValid
+		}
+
+		if !curWritten {
+			if prevHasData && prevWritten {
+				punchHoles = appendMergedRange(punchHoles, byteStart, byteEnd)
+			}
+		} else {
+			if !prevCoversCur || !prevWritten || prevPhys != curPhys {
+				dirtyData = appendMergedRange(dirtyData, byteStart, byteEnd)
+			} else if snap.IsRangeDirty(curPhys, step) {
+				runs := snap.AppendDirtyRuns((*dirtyRunsBuf)[:0], curPhys, step)
+				*dirtyRunsBuf = runs
+				for _, dr := range runs {
+					relStart := dr.StartLBA - curPhys
+					dStart := int64(lBlk+relStart) * bs
+					dEnd := min(int64(lBlk+relStart+dr.Count)*bs, curSize)
+					dirtyData = appendMergedRange(dirtyData, dStart, dEnd)
+				}
+			}
+		}
+
+		lBlk = runEnd
+	}
+
+	if len(punchHoles) == 0 && len(dirtyData) == 1 && dirtyData[0].off == 0 && dirtyData[0].end == curSize {
+		dst = append(dst, layer.FileDataWrite{
+			Ino:     lIno,
+			Offset:  0,
+			Size:    curSize,
+			Reader:  curFS.OpenFile(curIno),
+			Replace: true,
+		})
+		return dst, true
+	}
+
+	for _, ph := range punchHoles {
+		dst = append(dst, layer.FileDataWrite{
+			Ino:       lIno,
+			Offset:    ph.off,
+			Size:      ph.end - ph.off,
+			PunchHole: true,
+		})
+	}
+
+	var maxWriteEnd int64
+	for _, dr := range dirtyData {
+		dst = append(dst, layer.FileDataWrite{
+			Ino:    lIno,
+			Offset: dr.off,
+			Size:   dr.end - dr.off,
+			Reader: curFS.OpenFileRange(curIno, dr.off, dr.end-dr.off),
+		})
+		if dr.end > maxWriteEnd {
+			maxWriteEnd = dr.end
 		}
 	}
-	return false
+
+	projectedSize := max(prevSize, maxWriteEnd)
+	if projectedSize != curSize {
+		dst = append(dst, layer.FileDataWrite{
+			Ino:      lIno,
+			Offset:   curSize,
+			Truncate: true,
+		})
+	}
+
+	return dst, len(dst) > startLen
 }
 
 func syncXattrs(

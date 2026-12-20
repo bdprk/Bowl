@@ -619,6 +619,19 @@ func (u *Upper) WriteFilesBatch(ctx context.Context, writes []layer.FileDataWrit
 			origSize[w.Ino] = attr.Size
 			curSize[w.Ino] = attr.Size
 		}
+		if w.PunchHole {
+			if w.Replace || w.Truncate || w.Size <= 0 || w.Reader != nil {
+				return u.layers.WriteFilesBatch(ctx, u.layerID, writes)
+			}
+			continue
+		}
+		if w.Truncate {
+			if w.Replace || w.Size != 0 || w.Reader != nil {
+				return u.layers.WriteFilesBatch(ctx, u.layerID, writes)
+			}
+			curSize[w.Ino] = w.Offset
+			continue
+		}
 		if w.Replace {
 			if w.Size == 0 {
 				curSize[w.Ino] = w.Offset

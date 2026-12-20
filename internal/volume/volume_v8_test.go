@@ -775,3 +775,106 @@ func TestUpperWriteFilesBatchNetQuota(t *testing.T) {
 		t.Fatalf("/f2 = %q, want empty", got)
 	}
 }
+
+func TestUpperWriteFilesBatchPunchHoleAndTruncateQuota(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	vol, _, err := env.store.CreateVolume(ctx, CreateVolumeOptions{
+		Name:  "batch-punch-trunc-quota",
+		Quota: Quota{MaxBytes: 10, MaxFiles: 10},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume(): %v", err)
+	}
+
+	upper, err := env.store.Upper(ctx, vol.ID, "main")
+	if err != nil {
+		t.Fatalf("Upper(): %v", err)
+	}
+	defer func() {
+		_ = upper.Close(context.Background())
+	}()
+
+	f1, err := upper.CreateFile(ctx, layer.RootIno, "f1", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(f1): %v", err)
+	}
+	f2, err := upper.CreateFile(ctx, layer.RootIno, "f2", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(f2): %v", err)
+	}
+	if err := upper.WriteFilesBatch(ctx, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 0, Size: 8, Reader: bytes.NewReader([]byte("abcdefgh")), Replace: true},
+		{Ino: f2.Ino, Offset: 0, Size: 2, Reader: bytes.NewReader([]byte("xy")), Replace: true},
+	}); err != nil {
+		t.Fatalf("initial WriteFilesBatch: %v", err)
+	}
+	if u := upper.Usage(); u.Bytes != 10 {
+		t.Fatalf("initial usage = %d, want 10", u.Bytes)
+	}
+
+	if err := upper.WriteFilesBatch(ctx, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 2, Size: 4, PunchHole: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(PunchHole at quota) error = %v", err)
+	}
+	if u := upper.Usage(); u.Bytes != 10 {
+		t.Fatalf("usage after PunchHole = %d, want 10", u.Bytes)
+	}
+
+	if err := upper.WriteFilesBatch(ctx, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 9, Truncate: true},
+	}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("WriteFilesBatch(Truncate sparse grow over quota) = %v, want ErrQuotaExceeded", err)
+	}
+	if u := upper.Usage(); u.Bytes != 10 {
+		t.Fatalf("usage after rejected Truncate grow = %d, want 10", u.Bytes)
+	}
+
+	if err := upper.WriteFilesBatch(ctx, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 4, Truncate: true},
+		{Ino: f2.Ino, Offset: 6, Truncate: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(shrink+grow net 0) error = %v", err)
+	}
+	if u := upper.Usage(); u.Bytes != 10 {
+		t.Fatalf("usage after shrink+grow net 0 = %d, want 10", u.Bytes)
+	}
+
+	if err := upper.WriteFilesBatch(ctx, []layer.FileDataWrite{
+		{Ino: f2.Ino, Offset: 1, Truncate: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(Truncate shrink f2) error = %v", err)
+	}
+	if u := upper.Usage(); u.Bytes != 5 {
+		t.Fatalf("usage after shrink f2 = %d, want 5", u.Bytes)
+	}
+
+	if err := upper.WriteFilesBatch(ctx, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 9, Truncate: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(Truncate grow f1 within freed quota) error = %v", err)
+	}
+	if u := upper.Usage(); u.Bytes != 10 {
+		t.Fatalf("usage after grow f1 = %d, want 10", u.Bytes)
+	}
+
+	if err := upper.Sync(ctx); err != nil {
+		t.Fatalf("upper.Sync(): %v", err)
+	}
+	c, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "punch-trunc-quota"})
+	if err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+	if c.Usage.Bytes != 10 {
+		t.Fatalf("committed usage bytes = %d, want 10", c.Usage.Bytes)
+	}
+	wantF1 := []byte{'a', 'b', 0, 0, 0, 0, 0, 0, 0}
+	if got := []byte(env.mustReadFile(t, vol.ID, "main", "/f1")); !bytes.Equal(got, wantF1) {
+		t.Fatalf("/f1 = %x, want %x", got, wantF1)
+	}
+	if got := env.mustReadFile(t, vol.ID, "main", "/f2"); got != "x" {
+		t.Fatalf("/f2 = %q, want x", got)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -2550,3 +2551,245 @@ func TestWriteFilesBatch(t *testing.T) {
 	env.assertAllEmpty(t)
 }
 
+func TestWriteFilesBatchPunchHoleAndTruncate(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, objectstore.MinObjectSize, objectstore.MinObjectSize)
+	s := env.store
+
+	queryInodeObjectKeys := func(ino layer.Ino) []string {
+		t.Helper()
+		var keys []string
+		if err := env.pool.QueryRow(ctx,
+			`SELECT object_keys FROM layer.inodes WHERE ino = $1 ORDER BY id DESC LIMIT 1`,
+			int64(ino),
+		).Scan(&keys); err != nil {
+			t.Fatalf("query object_keys for ino %d: %v", ino, err)
+		}
+		return keys
+	}
+
+	base, err := s.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	f1, err := s.CreateFile(ctx, base.ID, layer.RootIno, "f1", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(f1) error = %v", err)
+	}
+	f2, err := s.CreateFile(ctx, base.ID, layer.RootIno, "f2", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(f2) error = %v", err)
+	}
+	f3, err := s.CreateFile(ctx, base.ID, layer.RootIno, "f3", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(f3) error = %v", err)
+	}
+
+	invalidWrites := []struct {
+		name    string
+		w       layer.FileDataWrite
+		wantErr error
+	}{
+		{"punchhole_with_replace", layer.FileDataWrite{Ino: f1.Ino, Offset: 0, Size: 10, PunchHole: true, Replace: true}, layer.ErrInvalidInput},
+		{"punchhole_with_truncate", layer.FileDataWrite{Ino: f1.Ino, Offset: 0, Size: 10, PunchHole: true, Truncate: true}, layer.ErrInvalidInput},
+		{"punchhole_zero_size", layer.FileDataWrite{Ino: f1.Ino, Offset: 0, Size: 0, PunchHole: true}, layer.ErrInvalidInput},
+		{"punchhole_neg_size", layer.FileDataWrite{Ino: f1.Ino, Offset: 0, Size: -5, PunchHole: true}, layer.ErrInvalidInput},
+		{"punchhole_non_nil_reader", layer.FileDataWrite{Ino: f1.Ino, Offset: 0, Size: 4, Reader: bytes.NewReader([]byte("abcd")), PunchHole: true}, layer.ErrInvalidInput},
+		{"punchhole_neg_offset", layer.FileDataWrite{Ino: f1.Ino, Offset: -1, Size: 4, PunchHole: true}, layer.ErrOutOfRange},
+		{"punchhole_overflow", layer.FileDataWrite{Ino: f1.Ino, Offset: math.MaxInt64 - 2, Size: 10, PunchHole: true}, layer.ErrOutOfRange},
+		{"truncate_with_replace", layer.FileDataWrite{Ino: f1.Ino, Offset: 10, Truncate: true, Replace: true}, layer.ErrInvalidInput},
+		{"truncate_nonzero_size", layer.FileDataWrite{Ino: f1.Ino, Offset: 10, Size: 5, Truncate: true}, layer.ErrInvalidInput},
+		{"truncate_neg_size", layer.FileDataWrite{Ino: f1.Ino, Offset: 10, Size: -1, Truncate: true}, layer.ErrInvalidInput},
+		{"truncate_non_nil_reader", layer.FileDataWrite{Ino: f1.Ino, Offset: 10, Size: 0, Reader: bytes.NewReader(nil), Truncate: true}, layer.ErrInvalidInput},
+		{"truncate_neg_offset", layer.FileDataWrite{Ino: f1.Ino, Offset: -1, Size: 0, Truncate: true}, layer.ErrOutOfRange},
+	}
+	for _, tc := range invalidWrites {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{tc.w})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("WriteFilesBatch(%s) error = %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+
+	segA := deterministicBytes("f1-seg-a", 1000)
+	segB := deterministicBytes("f1-seg-b", 1000)
+	segC := deterministicBytes("f1-seg-c", 1000)
+	if _, err := s.WriteAt(ctx, base.ID, f1.Ino, segA, 0); err != nil {
+		t.Fatalf("WriteAt(segA) error = %v", err)
+	}
+	if _, err := s.WriteAt(ctx, base.ID, f1.Ino, segB, 1000); err != nil {
+		t.Fatalf("WriteAt(segB) error = %v", err)
+	}
+	if _, err := s.WriteAt(ctx, base.ID, f1.Ino, segC, 2000); err != nil {
+		t.Fatalf("WriteAt(segC) error = %v", err)
+	}
+	keysBeforePunch := queryInodeObjectKeys(f1.Ino)
+	if len(keysBeforePunch) != 3 {
+		t.Fatalf("f1 keys before punch = %d, want 3", len(keysBeforePunch))
+	}
+	objsBeforePunch := env.listObjectStoreObjects(t)
+
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 200, Size: 300, PunchHole: true},
+		{Ino: f1.Ino, Offset: 1000, Size: 1000, PunchHole: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(PunchHole) error = %v", err)
+	}
+
+	attrF1, err := s.GetAttr(ctx, base.ID, f1.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr(f1) error = %v", err)
+	}
+	if attrF1.Size != 3000 {
+		t.Fatalf("f1 size after PunchHole = %d, want 3000", attrF1.Size)
+	}
+	wantF1 := make([]byte, 3000)
+	copy(wantF1[0:200], segA[0:200])
+	copy(wantF1[500:1000], segA[500:1000])
+	copy(wantF1[2000:3000], segC)
+	if got := readAllFile(t, s, base.ID, f1.Ino); !bytes.Equal(got, wantF1) {
+		t.Fatalf("f1 content mismatch after PunchHole")
+	}
+
+	keysAfterPunch := queryInodeObjectKeys(f1.Ino)
+	if len(keysAfterPunch) != 2 {
+		t.Fatalf("f1 keys after punch = %d, want 2 (%v)", len(keysAfterPunch), keysAfterPunch)
+	}
+	objsAfterPunch := env.listObjectStoreObjects(t)
+	if len(objsAfterPunch) != len(objsBeforePunch)-1 {
+		t.Fatalf("object store count after punch = %d, want %d", len(objsAfterPunch), len(objsBeforePunch)-1)
+	}
+	for k := range objsAfterPunch {
+		if _, existed := objsBeforePunch[k]; !existed {
+			t.Fatalf("unexpected new object %s created by PunchHole", k)
+		}
+	}
+	for _, k := range keysAfterPunch {
+		if !slices.Contains(keysBeforePunch, k) {
+			t.Fatalf("untouched key %s not from original key set %v", k, keysBeforePunch)
+		}
+	}
+	for _, k := range keysBeforePunch {
+		if !slices.Contains(keysAfterPunch, k) {
+			if _, err := env.objects.Stat(ctx, objectstore.ObjectKey(k)); !errors.Is(err, objectstore.ErrNotFound) {
+				t.Fatalf("dropped object %s still present after PunchHole: err=%v", k, err)
+			}
+		}
+	}
+	if c := env.counts(t); c.pendingObjectDeletes != 0 {
+		t.Fatalf("pending_object_deletes = %d, want 0", c.pendingObjectDeletes)
+	}
+
+	f2Head := deterministicBytes("f2-head", 500)
+	f2Tail := deterministicBytes("f2-tail", 500)
+	if _, err := s.WriteAt(ctx, base.ID, f2.Ino, f2Head, 0); err != nil {
+		t.Fatalf("WriteAt(f2Head) error = %v", err)
+	}
+	if _, err := s.WriteAt(ctx, base.ID, f2.Ino, f2Tail, 500); err != nil {
+		t.Fatalf("WriteAt(f2Tail) error = %v", err)
+	}
+	f2KeysBefore := queryInodeObjectKeys(f2.Ino)
+	if len(f2KeysBefore) != 2 {
+		t.Fatalf("f2 keys before truncate = %d, want 2", len(f2KeysBefore))
+	}
+	objsBeforeTrunc := env.listObjectStoreObjects(t)
+
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{
+		{Ino: f2.Ino, Offset: 300, Truncate: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(Truncate shrink) error = %v", err)
+	}
+	if got := readAllFile(t, s, base.ID, f2.Ino); !bytes.Equal(got, f2Head[:300]) {
+		t.Fatalf("f2 content mismatch after shrink truncate")
+	}
+	f2KeysAfterShrink := queryInodeObjectKeys(f2.Ino)
+	if len(f2KeysAfterShrink) != 1 {
+		t.Fatalf("f2 keys after shrink = %d, want 1", len(f2KeysAfterShrink))
+	}
+	objsAfterShrink := env.listObjectStoreObjects(t)
+	if len(objsAfterShrink) != len(objsBeforeTrunc)-1 {
+		t.Fatalf("object store count after shrink = %d, want %d", len(objsAfterShrink), len(objsBeforeTrunc)-1)
+	}
+	for k := range objsAfterShrink {
+		if _, existed := objsBeforeTrunc[k]; !existed {
+			t.Fatalf("unexpected new object %s created by Truncate shrink", k)
+		}
+	}
+
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{
+		{Ino: f2.Ino, Offset: 800, Truncate: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(Truncate grow) error = %v", err)
+	}
+	wantF2Grown := make([]byte, 800)
+	copy(wantF2Grown[:300], f2Head[:300])
+	if got := readAllFile(t, s, base.ID, f2.Ino); !bytes.Equal(got, wantF2Grown) {
+		t.Fatalf("f2 content mismatch after grow truncate")
+	}
+	objsAfterGrow := env.listObjectStoreObjects(t)
+	if len(objsAfterGrow) != len(objsAfterShrink) {
+		t.Fatalf("object store count changed on grow truncate: %d -> %d", len(objsAfterShrink), len(objsAfterGrow))
+	}
+
+	f3Part1 := deterministicBytes("f3-p1", 400)
+	f3Part2 := deterministicBytes("f3-p2", 200)
+	if err := s.WriteFilesBatch(ctx, base.ID, []layer.FileDataWrite{
+		{Ino: f3.Ino, Offset: 0, Size: int64(len(f3Part1)), Reader: bytes.NewReader(f3Part1)},
+		{Ino: f3.Ino, Offset: 100, Size: 150, PunchHole: true},
+		{Ino: f3.Ino, Offset: 350, Size: int64(len(f3Part2)), Reader: bytes.NewReader(f3Part2)},
+		{Ino: f3.Ino, Offset: 500, Truncate: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(combined) error = %v", err)
+	}
+	wantF3 := make([]byte, 500)
+	copy(wantF3[0:100], f3Part1[0:100])
+	copy(wantF3[250:350], f3Part1[250:350])
+	copy(wantF3[350:500], f3Part2[0:150])
+	if got := readAllFile(t, s, base.ID, f3.Ino); !bytes.Equal(got, wantF3) {
+		t.Fatalf("f3 content mismatch after combined batch")
+	}
+
+	if _, err := s.Seal(ctx, base.ID); err != nil {
+		t.Fatalf("Seal(base) error = %v", err)
+	}
+	cloned, err := s.Clone(ctx, base.ID)
+	if err != nil {
+		t.Fatalf("Clone() error = %v", err)
+	}
+	if err := s.WriteFilesBatch(ctx, cloned.ID, []layer.FileDataWrite{
+		{Ino: f1.Ino, Offset: 0, Size: 3000, PunchHole: true},
+		{Ino: f2.Ino, Offset: 100, Truncate: true},
+		{Ino: f3.Ino, Offset: 0, Size: 128, Reader: bytes.NewReader(deterministicBytes("discarded-by-trunc", 128)), Replace: true},
+		{Ino: f3.Ino, Offset: 0, Truncate: true},
+	}); err != nil {
+		t.Fatalf("WriteFilesBatch(cloned punch/trunc) error = %v", err)
+	}
+	if got := readAllFile(t, s, cloned.ID, f1.Ino); !bytes.Equal(got, make([]byte, 3000)) {
+		t.Fatalf("cloned f1 not all zeros after full PunchHole")
+	}
+	if got := readAllFile(t, s, cloned.ID, f2.Ino); !bytes.Equal(got, f2Head[:100]) {
+		t.Fatalf("cloned f2 mismatch after Truncate")
+	}
+	if got := readAllFile(t, s, cloned.ID, f3.Ino); len(got) != 0 {
+		t.Fatalf("cloned f3 len = %d, want 0 after write+Truncate(0)", len(got))
+	}
+
+	if got := readAllFile(t, s, base.ID, f1.Ino); !bytes.Equal(got, wantF1) {
+		t.Fatalf("base f1 modified by clone PunchHole")
+	}
+	if got := readAllFile(t, s, base.ID, f2.Ino); !bytes.Equal(got, wantF2Grown) {
+		t.Fatalf("base f2 modified by clone Truncate")
+	}
+	if got := readAllFile(t, s, base.ID, f3.Ino); !bytes.Equal(got, wantF3) {
+		t.Fatalf("base f3 modified by clone Truncate")
+	}
+
+	if err := s.Delete(ctx, base.ID); err != nil {
+		t.Fatalf("Delete(base) error = %v", err)
+	}
+	if err := s.Delete(ctx, cloned.ID); err != nil {
+		t.Fatalf("Delete(cloned) error = %v", err)
+	}
+	env.assertAllEmpty(t)
+}

@@ -1,6 +1,7 @@
 package ext4blk
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/starsrc/bowl/internal/volume/ext4meta"
 )
 
 const (
@@ -774,6 +777,192 @@ func (d *CoWDevice) HasUncommittedDelta() bool {
 	return false
 }
 
+func (d *CoWDevice) HasMeaningfulUncommittedDelta() bool {
+	const maxInspectActiveSlots = 16
+
+	d.lifecycleMu.RLock()
+	defer d.lifecycleMu.RUnlock()
+
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return false
+	}
+	for _, f := range d.frozen {
+		if f != nil && len(f.slots) > 0 {
+			d.mu.RUnlock()
+			return true
+		}
+	}
+	if d.active == nil || len(d.active.slots) == 0 {
+		d.mu.RUnlock()
+		return false
+	}
+	if len(d.active.slots) > maxInspectActiveSlots {
+		d.mu.RUnlock()
+		return true
+	}
+	d.mu.RUnlock()
+
+	allStripes := stripeRange{all: true}
+	allStripes.rlock(d)
+	defer allStripes.runlock(d)
+
+	type slotCheck struct {
+		lba           uint64
+		activeSlot    int64
+		activeFile    *os.File
+		committedOk   bool
+		committedSlot int64
+		committedFile *os.File
+	}
+	var checksBuf [maxInspectActiveSlots]slotCheck
+	checks := checksBuf[:0]
+
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return false
+	}
+	for _, f := range d.frozen {
+		if f != nil && len(f.slots) > 0 {
+			d.mu.RUnlock()
+			return true
+		}
+	}
+	if d.active == nil || len(d.active.slots) == 0 {
+		d.mu.RUnlock()
+		return false
+	}
+	if len(d.active.slots) > maxInspectActiveSlots {
+		d.mu.RUnlock()
+		return true
+	}
+	for lba, slot := range d.active.slots {
+		sc := slotCheck{
+			lba:        lba,
+			activeSlot: slot,
+			activeFile: d.active.file,
+		}
+		if d.committed != nil {
+			if cSlot, ok := d.committed.slots[lba]; ok {
+				sc.committedOk = true
+				sc.committedSlot = cSlot
+				sc.committedFile = d.committed.file
+			}
+		}
+		checks = append(checks, sc)
+	}
+	d.mu.RUnlock()
+
+	prevPtr, prevBlk := acquireRMWBuf(d.blockSize)
+	defer func() {
+		if prevPtr != nil {
+			rmwBufPool.Put(prevPtr)
+		}
+	}()
+	activePtr, activeBlk := acquireRMWBuf(d.blockSize)
+	defer func() {
+		if activePtr != nil {
+			rmwBufPool.Put(activePtr)
+		}
+	}()
+
+	for _, sc := range checks {
+		if sc.committedOk {
+			if sc.committedSlot < 0 {
+				clear(prevBlk)
+			} else {
+				if sc.committedFile == nil {
+					return true
+				}
+				if err := readDeltaRange(sc.committedFile, prevBlk, sc.committedSlot*d.blockSize, d.directIO); err != nil {
+					return true
+				}
+			}
+		} else {
+			n, err := d.base.ReadAt(prevBlk, int64(sc.lba)*d.blockSize)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return true
+			}
+			if n < len(prevBlk) {
+				clear(prevBlk[n:])
+			}
+		}
+
+		if sc.activeSlot < 0 {
+			if isAllZero(prevBlk) {
+				continue
+			}
+			return true
+		}
+
+		if sc.activeFile == nil {
+			return true
+		}
+		if err := readDeltaRange(sc.activeFile, activeBlk, sc.activeSlot*d.blockSize, d.directIO); err != nil {
+			return true
+		}
+		if bytes.Equal(activeBlk, prevBlk) {
+			continue
+		}
+		if sc.lba == 0 &&
+			d.blockSize >= ext4meta.SuperblockOffset+ext4meta.SuperblockSize &&
+			isExt4SuperblockHousekeepingOnly(prevBlk, activeBlk) {
+			continue
+		}
+		return true
+	}
+
+	return false
+}
+
+func isAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isExt4SuperblockHousekeepingOnly(prevBlk, activeBlk []byte) bool {
+	const sbStart = ext4meta.SuperblockOffset
+	const sbEnd = ext4meta.SuperblockOffset + ext4meta.SuperblockSize
+	if len(prevBlk) != len(activeBlk) || len(prevBlk) < sbEnd {
+		return false
+	}
+	if !bytes.Equal(prevBlk[:sbStart], activeBlk[:sbStart]) {
+		return false
+	}
+	if !bytes.Equal(prevBlk[sbEnd:], activeBlk[sbEnd:]) {
+		return false
+	}
+	if _, err := ext4meta.DecodeSuperblock(prevBlk[sbStart:sbEnd]); err != nil {
+		return false
+	}
+	if _, err := ext4meta.DecodeSuperblock(activeBlk[sbStart:sbEnd]); err != nil {
+		return false
+	}
+	var prevSB, activeSB [ext4meta.SuperblockSize]byte
+	copy(prevSB[:], prevBlk[sbStart:sbEnd])
+	copy(activeSB[:], activeBlk[sbStart:sbEnd])
+	clearExt4SuperblockHousekeeping(&prevSB)
+	clearExt4SuperblockHousekeeping(&activeSB)
+	return prevSB == activeSB
+}
+
+func clearExt4SuperblockHousekeeping(sb *[ext4meta.SuperblockSize]byte) {
+	clear(sb[0x2C:0x36])
+	clear(sb[0x3A:0x3C])
+	clear(sb[0x40:0x44])
+	clear(sb[0x88:0xC8])
+	clear(sb[0x178:0x180])
+	clear(sb[0x274:0x276])
+	sb[0x277] = 0
+	clear(sb[0x3FC:0x400])
+}
+
 func (d *CoWDevice) lookupSlotLocked(lba uint64, includeActive bool, maxFrozenIdx int) (*deltaStore, int64, bool) {
 	if includeActive && d.active != nil {
 		if slot, ok := d.active.slots[lba]; ok {
@@ -1326,6 +1515,11 @@ func (d *CoWDevice) Flush() error {
 	return nil
 }
 
+type LBARun struct {
+	StartLBA uint64
+	Count    uint64
+}
+
 type FrozenSnapshot struct {
 	dev    *CoWDevice
 	target *deltaStore
@@ -1597,7 +1791,16 @@ func (s *FrozenSnapshot) IsBlockDirty(lba uint64) bool {
 	if s.dev.closed {
 		return false
 	}
-	return s.target.hasBlock(lba)
+	idx := s.dev.findFrozenIdxLocked(s.target)
+	if idx < 0 {
+		return false
+	}
+	for i := idx; i >= 0; i-- {
+		if s.dev.frozen[i].hasBlock(lba) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *FrozenSnapshot) IsRangeDirty(startLBA uint64, count uint64) bool {
@@ -1608,24 +1811,127 @@ func (s *FrozenSnapshot) IsRangeDirty(startLBA uint64, count uint64) bool {
 	defer s.dev.lifecycleMu.RUnlock()
 	s.dev.mu.RLock()
 	defer s.dev.mu.RUnlock()
-	if s.dev.closed || len(s.target.slots) == 0 {
+	if s.dev.closed {
 		return false
 	}
-	endLBA := startLBA + count
-	if count <= uint64(len(s.target.slots)) {
-		for lba := startLBA; lba < endLBA; lba++ {
-			if s.target.hasBlock(lba) {
-				return true
+	idx := s.dev.findFrozenIdxLocked(s.target)
+	if idx < 0 {
+		return false
+	}
+	var totalSlots uint64
+	for i := 0; i <= idx; i++ {
+		totalSlots += uint64(len(s.dev.frozen[i].slots))
+	}
+	if totalSlots == 0 {
+		return false
+	}
+	if count <= totalSlots {
+		for i := uint64(0); i < count; i++ {
+			lba := startLBA + i
+			for layerIdx := idx; layerIdx >= 0; layerIdx-- {
+				if s.dev.frozen[layerIdx].hasBlock(lba) {
+					return true
+				}
+			}
+			if lba == math.MaxUint64 {
+				break
 			}
 		}
 		return false
 	}
-	for lba := range s.target.slots {
-		if lba >= startLBA && lba < endLBA {
-			return true
+	for i := 0; i <= idx; i++ {
+		for lba := range s.dev.frozen[i].slots {
+			if lba >= startLBA && lba-startLBA < count {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func (s *FrozenSnapshot) AppendDirtyRuns(dst []LBARun, startLBA, count uint64) []LBARun {
+	if s == nil || s.dev == nil || s.target == nil || count == 0 {
+		return dst
+	}
+	s.dev.lifecycleMu.RLock()
+	defer s.dev.lifecycleMu.RUnlock()
+	s.dev.mu.RLock()
+	defer s.dev.mu.RUnlock()
+	if s.dev.closed {
+		return dst
+	}
+	idx := s.dev.findFrozenIdxLocked(s.target)
+	if idx < 0 {
+		return dst
+	}
+	var totalSlots uint64
+	for i := 0; i <= idx; i++ {
+		totalSlots += uint64(len(s.dev.frozen[i].slots))
+	}
+	if totalSlots == 0 {
+		return dst
+	}
+
+	if totalSlots < count {
+		var stackBuf [32]uint64
+		dirtyLBAs := stackBuf[:0]
+		for i := 0; i <= idx; i++ {
+			for lba := range s.dev.frozen[i].slots {
+				if lba >= startLBA && lba-startLBA < count {
+					dirtyLBAs = append(dirtyLBAs, lba)
+				}
+			}
+		}
+		if len(dirtyLBAs) == 0 {
+			return dst
+		}
+		slices.Sort(dirtyLBAs)
+		cur := LBARun{StartLBA: dirtyLBAs[0], Count: 1}
+		for _, lba := range dirtyLBAs[1:] {
+			last := cur.StartLBA + cur.Count - 1
+			if lba == last {
+				continue
+			}
+			if lba == last+1 {
+				cur.Count++
+				continue
+			}
+			dst = append(dst, cur)
+			cur = LBARun{StartLBA: lba, Count: 1}
+		}
+		return append(dst, cur)
+	}
+
+	var cur LBARun
+	inRun := false
+	for i := uint64(0); i < count; i++ {
+		lba := startLBA + i
+		dirty := false
+		for layerIdx := idx; layerIdx >= 0; layerIdx-- {
+			if s.dev.frozen[layerIdx].hasBlock(lba) {
+				dirty = true
+				break
+			}
+		}
+		if dirty {
+			if !inRun {
+				cur = LBARun{StartLBA: lba, Count: 1}
+				inRun = true
+			} else {
+				cur.Count++
+			}
+		} else if inRun {
+			dst = append(dst, cur)
+			inRun = false
+		}
+		if lba == math.MaxUint64 {
+			break
+		}
+	}
+	if inRun {
+		dst = append(dst, cur)
+	}
+	return dst
 }
 
 func (d *CoWDevice) WorkDir() string {

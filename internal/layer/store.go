@@ -161,11 +161,13 @@ type TreeDelta struct {
 }
 
 type FileDataWrite struct {
-	Ino     Ino
-	Offset  int64
-	Size    int64
-	Reader  io.Reader
-	Replace bool
+	Ino       Ino
+	Offset    int64
+	Size      int64
+	Reader    io.Reader
+	Replace   bool
+	PunchHole bool
+	Truncate  bool
 }
 
 type Options struct {

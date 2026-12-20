@@ -3,8 +3,10 @@ package volume
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +26,7 @@ import (
 type blockTestEnv struct {
 	*testEnv
 	blockDataDir string
+	objectsDir   string
 }
 
 func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
@@ -32,8 +35,9 @@ func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
 	pool := pgtest.OpenPool(t)
 	ctx := context.Background()
 
+	objectsDir := filepath.Join(t.TempDir(), "objects")
 	objStore, err := objectstore.New(ctx, objectstore.Options{
-		DataDir: filepath.Join(t.TempDir(), "objects"),
+		DataDir: objectsDir,
 	})
 	if err != nil {
 		t.Fatalf("objectstore.New() error = %v", err)
@@ -79,6 +83,7 @@ func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
 			store:   volStore.(*pgStore),
 		},
 		blockDataDir: blockDir,
+		objectsDir:   objectsDir,
 	}
 }
 
@@ -1053,5 +1058,430 @@ func TestCoWAndSharedImageReadCoalescing(t *testing.T) {
 		if !bytes.Equal(spanBuf[runOff:runOff+int64(r.ValidBytes)], wantRun) {
 			t.Fatalf("multi-run span data mismatch for run StartLBA=%d", r.StartLBA)
 		}
+	}
+}
+
+func TestBlockMountCloseSuperblockOnlyUpdateClean(t *testing.T) {
+	const diskSize = int64(128 << 20)
+	env := newBlockTestEnv(t, diskSize)
+	ctx := context.Background()
+
+	vol, c0, err := env.store.CreateVolume(ctx, CreateVolumeOptions{
+		Name: "blk-sb-housekeeping",
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer waitCancel()
+	if _, err := env.store.WaitCommitReady(waitCtx, vol.ID, c0.ID); err != nil {
+		t.Fatalf("WaitCommitReady(c0): %v", err)
+	}
+
+	bm, err := env.store.OpenBlockMount(ctx, AcquireMountOptions{
+		VolumeID:   vol.ID,
+		Branch:     "main",
+		Mode:       MountModeRW,
+		HolderKind: MountHolderSandbox,
+		HolderID:   "sb-housekeeping",
+		TTL:        30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("OpenBlockMount: %v", err)
+	}
+
+	writeSyntheticExt4ToBlockMount(t, bm, map[string][]byte{
+		"hello.txt": []byte("hello"),
+	})
+	snap, err := bm.Snapshot()
+	if err != nil {
+		t.Fatalf("bm.Snapshot: %v", err)
+	}
+	c1, err := bm.Commit(ctx, snap, CommitOptions{Message: "c1"})
+	if err != nil {
+		t.Fatalf("bm.Commit: %v", err)
+	}
+
+	blk0 := make([]byte, ext4meta.BlockSize)
+	if _, err := bm.ReadAt(blk0, 0); err != nil {
+		t.Fatalf("bm.ReadAt(0): %v", err)
+	}
+	sbOff := ext4meta.SuperblockOffset
+	binary.LittleEndian.PutUint32(blk0[sbOff+0x30:sbOff+0x34], uint32(time.Now().Unix()))
+	binary.LittleEndian.PutUint16(blk0[sbOff+0x3A:sbOff+0x3C], 0)
+	binary.LittleEndian.PutUint64(blk0[sbOff+0x178:sbOff+0x180], 42)
+	binary.LittleEndian.PutUint32(blk0[sbOff+0x3FC:sbOff+0x400], 0xdeadbeef)
+	if _, err := bm.WriteAt(blk0, 0); err != nil {
+		t.Fatalf("bm.WriteAt(0): %v", err)
+	}
+	if err := bm.Flush(); err != nil {
+		t.Fatalf("bm.Flush: %v", err)
+	}
+
+	if err := bm.Close(ctx); err != nil {
+		t.Fatalf("bm.Close: %v", err)
+	}
+
+	deltaDir := env.store.branchDeltaDir(vol.ID, "main")
+	if _, err := os.Stat(deltaDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected clean Close to remove %s, stat err = %v", deltaDir, err)
+	}
+	br, err := env.store.GetBranch(ctx, vol.ID, "main")
+	if err != nil || br.UpperDirty {
+		t.Fatalf("branch after superblock-only Close = (%+v, %v), want UpperDirty=false", br, err)
+	}
+
+	if _, err := env.store.CreateBranch(ctx, vol.ID, "other", string(c1.ID)); err != nil {
+		t.Fatalf("CreateBranch(other): %v", err)
+	}
+	env.mustWriteAndCommit(t, vol.ID, "other", "/from-other.txt", []byte("merged"), WritePathOptions{}, CommitOptions{Message: "other"})
+	if _, err := env.store.Merge(ctx, vol.ID, "main", "other", MergeOptions{}); err != nil {
+		t.Fatalf("Merge onto main after superblock-only Close failed: %v", err)
+	}
+	if got := env.mustReadFile(t, vol.ID, "main", "/from-other.txt"); got != "merged" {
+		t.Fatalf("/from-other.txt = %q, want merged", got)
+	}
+}
+
+func TestBlockMountIncrementalSubFileCommitStorage(t *testing.T) {
+	const (
+		diskSize = int64(128 << 20)
+		bs       = int64(ext4meta.BlockSize)
+		initSize = 16 << 20
+	)
+	env := newBlockTestEnv(t, diskSize)
+	ctx := context.Background()
+
+	objectsDiskBytes := func() int64 {
+		t.Helper()
+		var total int64
+		err := filepath.WalkDir(env.objectsDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".data") {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			total += fi.Size()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk objectsDir: %v", err)
+		}
+		return total
+	}
+
+	layerDataObjects := func(layerID layer.LayerID) map[objectstore.ObjectKey]int64 {
+		t.Helper()
+		tree, err := env.layers.ExportTree(ctx, layerID)
+		if err != nil {
+			t.Fatalf("ExportTree(%s): %v", layerID, err)
+		}
+		objs := make(map[objectstore.ObjectKey]int64)
+		for _, node := range tree {
+			if node.Attr.Kind != layer.KindRegular {
+				continue
+			}
+			for _, ext := range node.Extents {
+				if _, seen := objs[ext.Key]; seen {
+					continue
+				}
+				meta, err := env.objects.Stat(ctx, ext.Key)
+				if err != nil {
+					t.Fatalf("objects.Stat(%s): %v", ext.Key, err)
+				}
+				objs[ext.Key] = meta.Size
+			}
+		}
+		return objs
+	}
+
+	newObjectBytes := func(prev, cur map[objectstore.ObjectKey]int64) int64 {
+		var delta int64
+		for k, sz := range cur {
+			if _, existed := prev[k]; !existed {
+				delta += sz
+			}
+		}
+		return delta
+	}
+
+	vol, c0, err := env.store.CreateVolume(ctx, CreateVolumeOptions{
+		Name: "blk-inc-storage",
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer waitCancel()
+	if _, err := env.store.WaitCommitReady(waitCtx, vol.ID, c0.ID); err != nil {
+		t.Fatalf("WaitCommitReady(c0): %v", err)
+	}
+
+	origData := make([]byte, initSize)
+	for i := range origData {
+		origData[i] = byte((i*31 + i/4096) & 0xFF)
+	}
+	upper0, err := env.store.Upper(ctx, vol.ID, "main")
+	if err != nil {
+		t.Fatalf("Upper(c1): %v", err)
+	}
+	bigAttr, err := upper0.CreateFile(ctx, layer.RootIno, "big.bin", layer.CreateMeta{Mode: 0o644})
+	if err != nil {
+		t.Fatalf("CreateFile(big.bin): %v", err)
+	}
+	if _, err := upper0.WriteFile(ctx, bigAttr.Ino, bytes.NewReader(origData)); err != nil {
+		t.Fatalf("WriteFile(big.bin): %v", err)
+	}
+	if err := upper0.Close(ctx); err != nil {
+		t.Fatalf("upper0.Close: %v", err)
+	}
+	c1, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "c1-16MiB"})
+	if err != nil {
+		t.Fatalf("Commit(c1): %v", err)
+	}
+	if _, err := env.store.WaitCommitReady(waitCtx, vol.ID, c1.ID); err != nil {
+		t.Fatalf("WaitCommitReady(c1): %v", err)
+	}
+
+	bm, err := env.store.OpenBlockMount(ctx, AcquireMountOptions{
+		VolumeID:   vol.ID,
+		Branch:     "main",
+		Mode:       MountModeRW,
+		HolderKind: MountHolderSandbox,
+		HolderID:   "sb-inc",
+		TTL:        60 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("OpenBlockMount: %v", err)
+	}
+	defer func() { _ = bm.Close(context.Background()) }()
+
+	bundleC1, err := env.store.loadExt4Meta(ctx, c1.LayerID)
+	if err != nil {
+		t.Fatalf("loadExt4Meta(c1): %v", err)
+	}
+	var maxAllocatedLBA uint64
+	for _, mb := range bundleC1.MetaBlocks {
+		if mb.LBA > maxAllocatedLBA {
+			maxAllocatedLBA = mb.LBA
+		}
+	}
+	for _, dr := range bundleC1.DataRuns {
+		if end := dr.StartLBA + dr.BlockCount - 1; end > maxAllocatedLBA {
+			maxAllocatedLBA = end
+		}
+	}
+
+	parsed1, err := ext4blk.ReadFS(bm)
+	if err != nil {
+		t.Fatalf("ReadFS(c1): %v", err)
+	}
+	bigParsed := parsed1.ByPath["/big.bin"]
+	if bigParsed == nil || len(bigParsed.Leaves) != 1 || bigParsed.Leaves[0].Length != uint16(initSize/bs) {
+		t.Fatalf("unexpected initial /big.bin parsed inode: %+v", bigParsed)
+	}
+	baseLeaf := bigParsed.Leaves[0]
+
+	sbBuf := make([]byte, ext4meta.SuperblockSize)
+	if _, err := bm.ReadAt(sbBuf, ext4meta.SuperblockOffset); err != nil {
+		t.Fatalf("ReadAt(sb): %v", err)
+	}
+	sb, err := ext4meta.DecodeSuperblock(sbBuf)
+	if err != nil {
+		t.Fatalf("DecodeSuperblock: %v", err)
+	}
+	group := (bigParsed.Ext4Ino - 1) / sb.InodesPerGroup
+	local := (bigParsed.Ext4Ino - 1) % sb.InodesPerGroup
+	descSize := int(sb.DescSize)
+	if descSize < ext4meta.GroupDescSize {
+		descSize = ext4meta.GroupDescSize
+	}
+	gdBuf := make([]byte, ext4meta.GroupDescSize)
+	gdOff := int64(uint64(sb.FirstDataBlock+1)*uint64(bs)) + int64(group)*int64(descSize)
+	if _, err := bm.ReadAt(gdBuf, gdOff); err != nil {
+		t.Fatalf("ReadAt(gd): %v", err)
+	}
+	gd, err := ext4meta.DecodeGroupDesc(gdBuf)
+	if err != nil {
+		t.Fatalf("DecodeGroupDesc: %v", err)
+	}
+	inodeOff := int64(uint64(gd.InodeTableLo)*uint64(bs)) + int64(local)*int64(sb.InodeSize)
+
+	mutateBigInode := func(fn func(*ext4meta.RawInode)) {
+		t.Helper()
+		rawBuf := make([]byte, sb.InodeSize)
+		if _, err := bm.ReadAt(rawBuf, inodeOff); err != nil {
+			t.Fatalf("ReadAt(inode): %v", err)
+		}
+		raw, err := ext4meta.DecodeInode(rawBuf)
+		if err != nil {
+			t.Fatalf("DecodeInode: %v", err)
+		}
+		fn(&raw)
+		encoded := make([]byte, sb.InodeSize)
+		if err := ext4meta.EncodeInode(encoded, raw); err != nil {
+			t.Fatalf("EncodeInode: %v", err)
+		}
+		if _, err := bm.WriteAt(encoded, inodeOff); err != nil {
+			t.Fatalf("WriteAt(inode): %v", err)
+		}
+		if err := bm.Flush(); err != nil {
+			t.Fatalf("bm.Flush: %v", err)
+		}
+	}
+
+	commitAndWait := func(msg string) Commit {
+		t.Helper()
+		snap, err := bm.Snapshot()
+		if err != nil {
+			t.Fatalf("Snapshot(%s): %v", msg, err)
+		}
+		c, err := bm.Commit(ctx, snap, CommitOptions{Message: msg})
+		if err != nil {
+			_ = bm.AbortSnapshot(snap)
+			t.Fatalf("Commit(%s): %v", msg, err)
+		}
+		if _, err := env.store.WaitCommitReady(waitCtx, vol.ID, c.ID); err != nil {
+			t.Fatalf("WaitCommitReady(%s): %v", msg, err)
+		}
+		return c
+	}
+
+	c1Objs := layerDataObjects(c1.LayerID)
+	diskC1 := objectsDiskBytes()
+	model := slices.Clone(origData)
+
+	const patchOff = 4 << 20
+	patch4K := bytes.Repeat([]byte{0xA5, 0x5A, 0xC3, 0x3C}, int(bs/4))
+	patchLBA := baseLeaf.PhysicalBlock + uint64(patchOff/bs)
+	if _, err := bm.WriteAt(patch4K, int64(patchLBA)*bs); err != nil {
+		t.Fatalf("WriteAt(4KiB patch): %v", err)
+	}
+	mutateBigInode(func(raw *ext4meta.RawInode) {
+		raw.Mtime = raw.Mtime.Add(10 * time.Second)
+		raw.Ctime = raw.Mtime
+	})
+	c2 := commitAndWait("c2-4KiB-overwrite")
+	copy(model[patchOff:patchOff+bs], patch4K)
+	modelC2 := slices.Clone(model)
+
+	c2Objs := layerDataObjects(c2.LayerID)
+	diskC2 := objectsDiskBytes()
+	if gotNew := newObjectBytes(c1Objs, c2Objs); gotNew != bs {
+		t.Fatalf("c2 new file data object bytes = %d, want %d (4 KiB)", gotNew, bs)
+	}
+	if diskDelta := diskC2 - diskC1; diskDelta >= 1<<20 {
+		t.Fatalf("c2 physical objects/ disk delta = %d, want << 1 MiB", diskDelta)
+	}
+	if got, err := env.store.ReadFile(ctx, vol.ID, string(c2.ID), "/big.bin"); err != nil || !bytes.Equal(got, modelC2) {
+		t.Fatalf("c2 /big.bin mismatch (len=%d err=%v)", len(got), err)
+	}
+
+	const appendSize = 1 << 20
+	const appendBlocks = appendSize / bs
+	appendData := make([]byte, appendSize)
+	for i := range appendData {
+		appendData[i] = byte((i*17 + 99) & 0xFF)
+	}
+	appendLBA := maxAllocatedLBA + 1
+	if _, err := bm.WriteAt(appendData, int64(appendLBA)*bs); err != nil {
+		t.Fatalf("WriteAt(1MiB append): %v", err)
+	}
+	mutateBigInode(func(raw *ext4meta.RawInode) {
+		raw.Size = uint64(initSize + appendSize)
+		raw.Blocks512 = uint64((initSize/bs + appendBlocks) * 8)
+		raw.Mtime = raw.Mtime.Add(10 * time.Second)
+		raw.Ctime = raw.Mtime
+		clear(raw.Block[:])
+		ext4meta.EncodeExtentHeader(raw.Block[0:ext4meta.ExtentHeaderSize], ext4meta.ExtentHeader{
+			Magic:   ext4meta.ExtentMagic,
+			Entries: 2,
+			Max:     ext4meta.ExtentMaxEntriesInode,
+			Depth:   0,
+		})
+		ext4meta.EncodeExtentLeaf(raw.Block[12:24], baseLeaf)
+		ext4meta.EncodeExtentLeaf(raw.Block[24:36], ext4meta.ExtentLeaf{
+			LogicalBlock:  uint32(initSize / bs),
+			Length:        uint16(appendBlocks),
+			PhysicalBlock: appendLBA,
+		})
+	})
+	c3 := commitAndWait("c3-1MiB-append")
+	model = append(model, appendData...)
+	modelC3 := slices.Clone(model)
+
+	c3Objs := layerDataObjects(c3.LayerID)
+	diskC3 := objectsDiskBytes()
+	if gotNew := newObjectBytes(c2Objs, c3Objs); gotNew != appendSize {
+		t.Fatalf("c3 new file data object bytes = %d, want %d (1 MiB)", gotNew, appendSize)
+	}
+	if diskDelta := diskC3 - diskC2; diskDelta < appendSize || diskDelta >= appendSize+(512<<10) {
+		t.Fatalf("c3 physical objects/ disk delta = %d, want ~1 MiB", diskDelta)
+	}
+	if got, err := env.store.ReadFile(ctx, vol.ID, string(c3.ID), "/big.bin"); err != nil || !bytes.Equal(got, modelC3) {
+		t.Fatalf("c3 /big.bin mismatch (len=%d err=%v)", len(got), err)
+	}
+
+	mutateBigInode(func(raw *ext4meta.RawInode) {
+		raw.Mtime = raw.Mtime.Add(10 * time.Second)
+		raw.Ctime = raw.Mtime
+	})
+	c4 := commitAndWait("c4-mtime-only")
+
+	c4Objs := layerDataObjects(c4.LayerID)
+	if gotNew := newObjectBytes(c3Objs, c4Objs); gotNew != 0 {
+		t.Fatalf("c4 mtime-only new file data object bytes = %d, want 0", gotNew)
+	}
+	if got, err := env.store.ReadFile(ctx, vol.ID, string(c4.ID), "/big.bin"); err != nil || !bytes.Equal(got, modelC3) {
+		t.Fatalf("c4 /big.bin mismatch (len=%d err=%v)", len(got), err)
+	}
+
+	const shrinkSize = 8 << 20
+	mutateBigInode(func(raw *ext4meta.RawInode) {
+		raw.Size = uint64(shrinkSize)
+		raw.Blocks512 = uint64((shrinkSize / bs) * 8)
+		raw.Mtime = raw.Mtime.Add(10 * time.Second)
+		raw.Ctime = raw.Mtime
+		clear(raw.Block[:])
+		ext4meta.EncodeExtentHeader(raw.Block[0:ext4meta.ExtentHeaderSize], ext4meta.ExtentHeader{
+			Magic:   ext4meta.ExtentMagic,
+			Entries: 1,
+			Max:     ext4meta.ExtentMaxEntriesInode,
+			Depth:   0,
+		})
+		ext4meta.EncodeExtentLeaf(raw.Block[12:24], ext4meta.ExtentLeaf{
+			LogicalBlock:  0,
+			Length:        uint16(shrinkSize / bs),
+			PhysicalBlock: baseLeaf.PhysicalBlock,
+		})
+	})
+	c5 := commitAndWait("c5-truncate-shrink")
+	modelC5 := model[:shrinkSize]
+
+	c5Objs := layerDataObjects(c5.LayerID)
+	if gotNew := newObjectBytes(c4Objs, c5Objs); gotNew != 0 {
+		t.Fatalf("c5 truncate-shrink new file data object bytes = %d, want 0", gotNew)
+	}
+	if got, err := env.store.ReadFile(ctx, vol.ID, string(c5.ID), "/big.bin"); err != nil || !bytes.Equal(got, modelC5) {
+		t.Fatalf("c5 /big.bin mismatch (len=%d err=%v)", len(got), err)
+	}
+
+	if got, err := env.store.ReadFile(ctx, vol.ID, string(c1.ID), "/big.bin"); err != nil || !bytes.Equal(got, origData) {
+		t.Fatalf("c1 /big.bin corrupted after incremental commits (len=%d err=%v)", len(got), err)
+	}
+	if got, err := env.store.ReadFile(ctx, vol.ID, string(c2.ID), "/big.bin"); err != nil || !bytes.Equal(got, modelC2) {
+		t.Fatalf("c2 /big.bin corrupted after subsequent commits (len=%d err=%v)", len(got), err)
+	}
+
+	if err := bm.Close(ctx); err != nil {
+		t.Fatalf("bm.Close: %v", err)
 	}
 }
