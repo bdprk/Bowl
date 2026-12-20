@@ -127,7 +127,6 @@ type fcDrive struct {
 	DriveID      string `json:"drive_id"`
 	Socket       string `json:"socket"`
 	IsRootDevice bool   `json:"is_root_device"`
-	IsReadOnly   bool   `json:"is_read_only"`
 }
 
 type fcNetworkInterface struct {
@@ -306,7 +305,6 @@ func (d *FirecrackerDriver) Start(ctx context.Context, cfg StartConfig) (VM, err
 		DriveID:      "rootfs",
 		Socket:       apiRootfsSock,
 		IsRootDevice: true,
-		IsReadOnly:   cfg.RootfsReadOnly,
 	}); err != nil {
 		return failCleanup(err)
 	}

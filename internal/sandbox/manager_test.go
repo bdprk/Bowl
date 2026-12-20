@@ -811,3 +811,94 @@ func TestManagerIngressProxyLifecycleValidationRollbackAndFork(t *testing.T) {
 		t.Fatalf("parent request after Destroy status = %d, want 404", afterParentRec.Code)
 	}
 }
+
+type ctxCapturingBlockDriver struct {
+	mu      sync.Mutex
+	serveCx context.Context
+	closed  atomic.Bool
+}
+
+type ctxCapturingBlockServer struct {
+	sock   string
+	closed *atomic.Bool
+}
+
+func (s *ctxCapturingBlockServer) SocketPath() string {
+	return s.sock
+}
+
+func (s *ctxCapturingBlockServer) Close() error {
+	s.closed.Store(true)
+	_ = os.Remove(s.sock)
+	return nil
+}
+
+func (d *ctxCapturingBlockDriver) Serve(ctx context.Context, socketPath string, _ vhostblk.BlockBackend) (vhostblk.Server, error) {
+	if err := os.WriteFile(socketPath, []byte("sock"), 0o600); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	d.serveCx = ctx
+	d.mu.Unlock()
+	srv := &ctxCapturingBlockServer{sock: socketPath, closed: &d.closed}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	return srv, nil
+}
+
+func TestCreateBlockServerSurvivesRequestContextCancel(t *testing.T) {
+	workDir, err := os.MkdirTemp("/tmp", "bowl-blkctx-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp workDir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	blkDrv := &ctxCapturingBlockDriver{}
+	mgr, err := NewManager(Options{
+		Volumes:     &stubVolumeStore{},
+		VMM:         vmm.NewMockDriver(),
+		BlockServer: blkDrv,
+		WorkDir:     workDir,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	sb, err := mgr.Create(reqCtx, CreateOptions{
+		ID:       "sb-blk-lifetime",
+		Existing: &ExistingVolumeSpec{VolumeID: "vol-1", Branch: "main"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cancelReq()
+	time.Sleep(20 * time.Millisecond)
+
+	blkDrv.mu.Lock()
+	serveCtx := blkDrv.serveCx
+	blkDrv.mu.Unlock()
+	if serveCtx == nil {
+		t.Fatalf("expected block server Serve to be called")
+	}
+	if serveCtx.Err() != nil {
+		t.Fatalf("block server context canceled after Create returned: %v", serveCtx.Err())
+	}
+	if blkDrv.closed.Load() {
+		t.Fatalf("block server closed after Create request context was canceled")
+	}
+	if _, err := os.Stat(sb.VhostSocket); err != nil {
+		t.Fatalf("expected vhost socket %s to survive request cancel: %v", sb.VhostSocket, err)
+	}
+
+	if err := mgr.Destroy(context.Background(), sb.ID); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	if !blkDrv.closed.Load() {
+		t.Fatalf("expected block server to be closed on Destroy")
+	}
+}

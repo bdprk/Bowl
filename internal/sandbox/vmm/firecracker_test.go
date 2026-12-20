@@ -341,8 +341,11 @@ func TestFirecrackerDriverLifecycle(t *testing.T) {
 	if err := json.Unmarshal(calls[2].Body, &drive); err != nil {
 		t.Fatalf("unmarshal drive: %v", err)
 	}
-	if drive.DriveID != "rootfs" || drive.Socket != cfg.RootfsVhostSocket || !drive.IsRootDevice || drive.IsReadOnly {
+	if drive.DriveID != "rootfs" || drive.Socket != cfg.RootfsVhostSocket || !drive.IsRootDevice {
 		t.Fatalf("unexpected drive config: %+v", drive)
+	}
+	if strings.Contains(string(calls[2].Body), "is_read_only") {
+		t.Fatalf("vhost-user-blk drive payload must omit is_read_only: %s", string(calls[2].Body))
 	}
 
 	var nic fcNetworkInterface

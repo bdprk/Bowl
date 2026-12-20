@@ -700,7 +700,10 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		}
 	}
 
-	blkSrv, err = m.blockServer.Serve(ctx, vhostSock, blk)
+	if err := ctx.Err(); err != nil {
+		return Sandbox{}, err
+	}
+	blkSrv, err = m.blockServer.Serve(context.Background(), vhostSock, blk)
 	if err != nil {
 		return Sandbox{}, err
 	}
