@@ -8,48 +8,21 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"time"
 
-	"github.com/starsrc/bowl/internal/control/client"
+	"github.com/starsrc/bowl/internal/config"
+	"github.com/starsrc/bowl/internal/objectstore"
+	"github.com/starsrc/bowl/internal/oci"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
 )
 
-const (
-	defaultDataDir         = "./data"
-	defaultDriver          = "auto"
-	defaultTaskConcurrency = 4
-)
-
-type Config struct {
-	DatabaseURL          string
-	DataDir              string
-	UnixSocket           string
-	ListenAddr           string
-	Driver               string
-	EgressMasterKey      string
-	DisableEgress        bool
-	IngressAddr          string
-	SandboxDomain        string
-	IngressTLSCert       string
-	IngressTLSKey        string
-	IngressAllowInsecure bool
-	TaskConcurrency      int
-
-	FirecrackerBin string
-	JailerBin      string
-	KernelImage    string
-	KernelBootArgs string
-	ChrootBaseDir  string
-	JailerUID      int
-	JailerGID      int
-	TAPCIDR        string
-	TAPPrefix      string
-}
+type Config = config.Config
 
 type DriverBundle struct {
 	Name        string
@@ -58,126 +31,163 @@ type DriverBundle struct {
 	Isolator    egress.NetIsolator
 }
 
-func envString(lookup func(string) (string, bool), key, fallback string) string {
-	if lookup == nil {
-		return fallback
-	}
-	if v, ok := lookup(key); ok {
-		return v
-	}
-	return fallback
+type parseOptions struct {
+	searchPaths []string
+	usageOut    io.Writer
 }
 
-func envBool(lookup func(string) (string, bool), key string, fallback bool) (bool, error) {
-	if lookup == nil {
-		return fallback, nil
-	}
-	v, ok := lookup(key)
-	if !ok || strings.TrimSpace(v) == "" {
-		return fallback, nil
-	}
-	parsed, err := strconv.ParseBool(strings.TrimSpace(v))
-	if err != nil {
-		return false, fmt.Errorf("bowld: invalid %s=%q: %w", key, v, err)
-	}
-	return parsed, nil
-}
-
-func envInt(lookup func(string) (string, bool), key string, fallback int) (int, error) {
-	if lookup == nil {
-		return fallback, nil
-	}
-	v, ok := lookup(key)
-	if !ok || strings.TrimSpace(v) == "" {
-		return fallback, nil
-	}
-	parsed, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return 0, fmt.Errorf("bowld: invalid %s=%q: %w", key, v, err)
-	}
-	return parsed, nil
+var bowldFlagKeyMap = map[string]string{
+	"data-dir":                           "data_dir",
+	"unix-socket":                        "unix_socket",
+	"listen-addr":                        "listen_addr",
+	"driver":                             "driver",
+	"server-shutdown-timeout":            "server.shutdown_timeout",
+	"server-read-header-timeout":         "server.read_header_timeout",
+	"server-idle-timeout":                "server.idle_timeout",
+	"database-url":                       "database.url",
+	"objectstore-max-object-size":        "objectstore.max_object_size",
+	"layer-pack-threshold":               "layer.pack_threshold",
+	"oci-default-platform":               "oci.default_platform",
+	"oci-insecure":                       "oci.insecure",
+	"volume-block-data-dir":              "volume.block_data_dir",
+	"volume-max-cached-images":           "volume.max_cached_images",
+	"volume-default-max-bytes":           "volume.default_max_bytes",
+	"task-concurrency":                   "task.concurrency",
+	"task-worker-id":                     "task.worker_id",
+	"task-poll-interval":                 "task.poll_interval",
+	"task-lease-ttl":                     "task.lease_ttl",
+	"task-reclaim-interval":              "task.reclaim_interval",
+	"task-base-backoff":                  "task.base_backoff",
+	"task-max-backoff":                   "task.max_backoff",
+	"sandbox-work-dir":                   "sandbox.work_dir",
+	"sandbox-lease-ttl":                  "sandbox.lease_ttl",
+	"sandbox-ingress-rate-bytes-per-sec": "sandbox.ingress_rate_bytes_per_sec",
+	"firecracker-bin":                    "firecracker.bin",
+	"jailer-bin":                         "firecracker.jailer_bin",
+	"kernel-image":                       "firecracker.kernel_image",
+	"kernel-boot-args":                   "firecracker.kernel_boot_args",
+	"chroot-base-dir":                    "firecracker.chroot_base_dir",
+	"jailer-uid":                         "firecracker.jailer_uid",
+	"jailer-gid":                         "firecracker.jailer_gid",
+	"firecracker-socket-wait-timeout":    "firecracker.socket_wait_timeout",
+	"firecracker-shutdown-timeout":       "firecracker.shutdown_timeout",
+	"firecracker-api-timeout":            "firecracker.api_timeout",
+	"firecracker-cgroup-version":         "firecracker.cgroup_version",
+	"firecracker-cgroup-cpu-quota":       "firecracker.cgroup_cpu_quota",
+	"firecracker-cgroup-memory-max":      "firecracker.cgroup_memory_max",
+	"firecracker-cgroup-pids-max":        "firecracker.cgroup_pids_max",
+	"firecracker-require-jailer":         "firecracker.require_jailer",
+	"vhostblk-num-queues":                "vhostblk.num_queues",
+	"vhostblk-max-queue-size":            "vhostblk.max_queue_size",
+	"vhostblk-iops-per-sec":              "vhostblk.iops_per_sec",
+	"vhostblk-bytes-per-sec":             "vhostblk.bytes_per_sec",
+	"disable-egress":                     "egress.disabled",
+	"egress-master-key":                  "egress.master_key",
+	"tap-cidr":                           "egress.tap_cidr",
+	"tap-prefix":                         "egress.tap_prefix",
+	"egress-dial-timeout":                "egress.dial_timeout",
+	"ingress-addr":                       "ingress.addr",
+	"sandbox-domain":                     "ingress.sandbox_domain",
+	"ingress-tls-cert":                   "ingress.tls_cert",
+	"ingress-tls-key":                    "ingress.tls_key",
+	"ingress-allow-insecure":             "ingress.allow_insecure",
+	"ingress-response-header-timeout":    "ingress.response_header_timeout",
+	"ingress-idle-conn-timeout":          "ingress.idle_conn_timeout",
+	"ingress-max-response-header-bytes":  "ingress.max_response_header_bytes",
 }
 
 func parseConfig(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
-	return parseConfigWithUsage(args, lookupEnv, io.Discard)
+	return parseConfigWithOptions(args, lookupEnv, parseOptions{usageOut: io.Discard})
 }
 
-func parseConfigWithUsage(args []string, lookupEnv func(string) (string, bool), usageOut io.Writer) (Config, error) {
-	disableEgressDefault, err := envBool(lookupEnv, "BOWL_DISABLE_EGRESS", false)
-	if err != nil {
-		return Config{}, err
-	}
-	ingressAllowInsecureDefault, err := envBool(lookupEnv, "BOWL_INGRESS_ALLOW_INSECURE", false)
-	if err != nil {
-		return Config{}, err
-	}
-	taskConcurrencyDefault, err := envInt(lookupEnv, "BOWL_TASK_CONCURRENCY", defaultTaskConcurrency)
-	if err != nil {
-		return Config{}, err
-	}
-	jailerUIDDefault, err := envInt(lookupEnv, "BOWL_JAILER_UID", 0)
-	if err != nil {
-		return Config{}, err
-	}
-	jailerGIDDefault, err := envInt(lookupEnv, "BOWL_JAILER_GID", 0)
-	if err != nil {
-		return Config{}, err
-	}
+func parseConfigWithSearchPaths(args []string, lookupEnv func(string) (string, bool), searchPaths []string) (Config, error) {
+	return parseConfigWithOptions(args, lookupEnv, parseOptions{
+		searchPaths: searchPaths,
+		usageOut:    io.Discard,
+	})
+}
 
-	cfg := Config{
-		DatabaseURL:          envString(lookupEnv, "BOWL_DATABASE_URL", ""),
-		DataDir:              envString(lookupEnv, "BOWL_DATA_DIR", defaultDataDir),
-		UnixSocket:           envString(lookupEnv, "BOWL_UNIX_SOCKET", client.DefaultSocketPath),
-		ListenAddr:           envString(lookupEnv, "BOWL_LISTEN_ADDR", ""),
-		Driver:               envString(lookupEnv, "BOWL_DRIVER", defaultDriver),
-		EgressMasterKey:      envString(lookupEnv, "BOWL_EGRESS_MASTER_KEY", ""),
-		DisableEgress:        disableEgressDefault,
-		IngressAddr:          envString(lookupEnv, "BOWL_INGRESS_ADDR", ""),
-		SandboxDomain:        envString(lookupEnv, "BOWL_SANDBOX_DOMAIN", ""),
-		IngressTLSCert:       envString(lookupEnv, "BOWL_INGRESS_TLS_CERT", ""),
-		IngressTLSKey:        envString(lookupEnv, "BOWL_INGRESS_TLS_KEY", ""),
-		IngressAllowInsecure: ingressAllowInsecureDefault,
-		TaskConcurrency:      taskConcurrencyDefault,
-		FirecrackerBin:       envString(lookupEnv, "BOWL_FIRECRACKER_BIN", ""),
-		JailerBin:            envString(lookupEnv, "BOWL_JAILER_BIN", ""),
-		KernelImage:          envString(lookupEnv, "BOWL_KERNEL_IMAGE", ""),
-		KernelBootArgs:       envString(lookupEnv, "BOWL_KERNEL_BOOT_ARGS", ""),
-		ChrootBaseDir:        envString(lookupEnv, "BOWL_CHROOT_BASE_DIR", ""),
-		JailerUID:            jailerUIDDefault,
-		JailerGID:            jailerGIDDefault,
-		TAPCIDR:              envString(lookupEnv, "BOWL_TAP_CIDR", ""),
-		TAPPrefix:            envString(lookupEnv, "BOWL_TAP_PREFIX", ""),
-	}
+func parseConfigWithOptions(args []string, lookupEnv func(string) (string, bool), opts parseOptions) (Config, error) {
+	defaults := config.Default()
+	cfg := defaults
+	var configPath string
 
 	fs := flag.NewFlagSet("bowld", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
-	fs.StringVar(&cfg.DatabaseURL, "database-url", cfg.DatabaseURL, "Postgres connection URL")
-	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory")
-	fs.StringVar(&cfg.UnixSocket, "unix-socket", cfg.UnixSocket, "Unix socket path (empty disables UDS)")
-	fs.StringVar(&cfg.ListenAddr, "listen-addr", cfg.ListenAddr, "Optional TCP listen address")
-	fs.StringVar(&cfg.Driver, "driver", cfg.Driver, "Sandbox driver: auto, firecracker, or mock")
-	fs.StringVar(&cfg.EgressMasterKey, "egress-master-key", cfg.EgressMasterKey, "64-char hex egress master key")
-	fs.BoolVar(&cfg.DisableEgress, "disable-egress", cfg.DisableEgress, "Disable egress manager")
-	fs.StringVar(&cfg.IngressAddr, "ingress-addr", cfg.IngressAddr, "Optional ingress proxy listen address")
-	fs.StringVar(&cfg.SandboxDomain, "sandbox-domain", cfg.SandboxDomain, "Base domain for sandbox ingress")
-	fs.StringVar(&cfg.IngressTLSCert, "ingress-tls-cert", cfg.IngressTLSCert, "TLS certificate file for ingress")
-	fs.StringVar(&cfg.IngressTLSKey, "ingress-tls-key", cfg.IngressTLSKey, "TLS private key file for ingress")
-	fs.BoolVar(&cfg.IngressAllowInsecure, "ingress-allow-insecure", cfg.IngressAllowInsecure, "Allow insecure HTTP on ingress proxy")
-	fs.IntVar(&cfg.TaskConcurrency, "task-concurrency", cfg.TaskConcurrency, "Background task runner concurrency")
-	fs.StringVar(&cfg.FirecrackerBin, "firecracker-bin", cfg.FirecrackerBin, "Path to firecracker binary")
-	fs.StringVar(&cfg.JailerBin, "jailer-bin", cfg.JailerBin, "Path to jailer binary")
-	fs.StringVar(&cfg.KernelImage, "kernel-image", cfg.KernelImage, "Path to guest kernel image")
-	fs.StringVar(&cfg.KernelBootArgs, "kernel-boot-args", cfg.KernelBootArgs, "Default guest kernel boot arguments")
-	fs.StringVar(&cfg.ChrootBaseDir, "chroot-base-dir", cfg.ChrootBaseDir, "Jailer chroot base directory")
-	fs.IntVar(&cfg.JailerUID, "jailer-uid", cfg.JailerUID, "Jailer UID")
-	fs.IntVar(&cfg.JailerGID, "jailer-gid", cfg.JailerGID, "Jailer GID")
-	fs.StringVar(&cfg.TAPCIDR, "tap-cidr", cfg.TAPCIDR, "Base IPv4 CIDR for TAP subnets")
-	fs.StringVar(&cfg.TAPPrefix, "tap-prefix", cfg.TAPPrefix, "TAP interface name prefix")
+	fs.StringVar(&configPath, "config", "", "Path to YAML config file (empty disables default config search; env: BOWL_CONFIG)")
+
+	fs.StringVar(&cfg.Database.URL, "database-url", defaults.Database.URL, "Postgres connection URL")
+	fs.StringVar(&cfg.DataDir, "data-dir", defaults.DataDir, "Data directory")
+	fs.StringVar(&cfg.UnixSocket, "unix-socket", defaults.UnixSocket, "Unix socket path (empty disables UDS)")
+	fs.StringVar(&cfg.ListenAddr, "listen-addr", defaults.ListenAddr, "Optional TCP listen address")
+	fs.StringVar(&cfg.Driver, "driver", defaults.Driver, "Sandbox driver: auto, firecracker, or mock")
+
+	fs.DurationVar(&cfg.Server.ShutdownTimeout, "server-shutdown-timeout", defaults.Server.ShutdownTimeout, "Graceful shutdown timeout")
+	fs.DurationVar(&cfg.Server.ReadHeaderTimeout, "server-read-header-timeout", defaults.Server.ReadHeaderTimeout, "Control HTTP server read header timeout")
+	fs.DurationVar(&cfg.Server.IdleTimeout, "server-idle-timeout", defaults.Server.IdleTimeout, "Control HTTP server idle timeout")
+
+	fs.Int64Var(&cfg.ObjectStore.MaxObjectSize, "objectstore-max-object-size", defaults.ObjectStore.MaxObjectSize, "Maximum objectstore object size in bytes")
+	fs.Int64Var(&cfg.Layer.PackThreshold, "layer-pack-threshold", defaults.Layer.PackThreshold, "Layer pack threshold in bytes")
+
+	fs.StringVar(&cfg.OCI.DefaultPlatform, "oci-default-platform", defaults.OCI.DefaultPlatform, "Default OCI image platform (e.g. linux/amd64)")
+	fs.BoolVar(&cfg.OCI.Insecure, "oci-insecure", defaults.OCI.Insecure, "Allow insecure HTTP OCI registries")
+
+	fs.StringVar(&cfg.Volume.BlockDataDir, "volume-block-data-dir", defaults.Volume.BlockDataDir, "Directory for volume block cache images (default: <data-dir>/blocks)")
+	fs.IntVar(&cfg.Volume.MaxCachedImages, "volume-max-cached-images", defaults.Volume.MaxCachedImages, "Maximum idle cached ext4 block images")
+	fs.Int64Var(&cfg.Volume.DefaultMaxBytes, "volume-default-max-bytes", defaults.Volume.DefaultMaxBytes, "Default maximum volume size in bytes")
+
+	fs.IntVar(&cfg.Task.Concurrency, "task-concurrency", defaults.Task.Concurrency, "Background task runner concurrency")
+	fs.StringVar(&cfg.Task.WorkerID, "task-worker-id", defaults.Task.WorkerID, "Background task runner worker ID")
+	fs.DurationVar(&cfg.Task.PollInterval, "task-poll-interval", defaults.Task.PollInterval, "Background task runner poll interval")
+	fs.DurationVar(&cfg.Task.LeaseTTL, "task-lease-ttl", defaults.Task.LeaseTTL, "Background task runner lease TTL")
+	fs.DurationVar(&cfg.Task.ReclaimInterval, "task-reclaim-interval", defaults.Task.ReclaimInterval, "Background task runner expired-lease reclaim interval")
+	fs.DurationVar(&cfg.Task.BaseBackoff, "task-base-backoff", defaults.Task.BaseBackoff, "Background task runner base retry backoff")
+	fs.DurationVar(&cfg.Task.MaxBackoff, "task-max-backoff", defaults.Task.MaxBackoff, "Background task runner max retry backoff")
+
+	fs.StringVar(&cfg.Sandbox.WorkDir, "sandbox-work-dir", defaults.Sandbox.WorkDir, "Sandbox runtime working directory (default: <data-dir>)")
+	fs.DurationVar(&cfg.Sandbox.LeaseTTL, "sandbox-lease-ttl", defaults.Sandbox.LeaseTTL, "Sandbox volume mount lease TTL")
+	fs.Int64Var(&cfg.Sandbox.IngressRateBytesPerSec, "sandbox-ingress-rate-bytes-per-sec", defaults.Sandbox.IngressRateBytesPerSec, "Default sandbox ingress rate limit in bytes/sec")
+
+	fs.StringVar(&cfg.Firecracker.Bin, "firecracker-bin", defaults.Firecracker.Bin, "Path to firecracker binary")
+	fs.StringVar(&cfg.Firecracker.JailerBin, "jailer-bin", defaults.Firecracker.JailerBin, "Path to jailer binary")
+	fs.StringVar(&cfg.Firecracker.KernelImage, "kernel-image", defaults.Firecracker.KernelImage, "Path to guest kernel image")
+	fs.StringVar(&cfg.Firecracker.KernelBootArgs, "kernel-boot-args", defaults.Firecracker.KernelBootArgs, "Default guest kernel boot arguments")
+	fs.StringVar(&cfg.Firecracker.ChrootBaseDir, "chroot-base-dir", defaults.Firecracker.ChrootBaseDir, "Jailer chroot base directory")
+	fs.IntVar(&cfg.Firecracker.JailerUID, "jailer-uid", defaults.Firecracker.JailerUID, "Jailer UID")
+	fs.IntVar(&cfg.Firecracker.JailerGID, "jailer-gid", defaults.Firecracker.JailerGID, "Jailer GID")
+	fs.DurationVar(&cfg.Firecracker.SocketWaitTimeout, "firecracker-socket-wait-timeout", defaults.Firecracker.SocketWaitTimeout, "Firecracker API socket wait timeout")
+	fs.DurationVar(&cfg.Firecracker.ShutdownTimeout, "firecracker-shutdown-timeout", defaults.Firecracker.ShutdownTimeout, "Firecracker graceful VM shutdown timeout")
+	fs.DurationVar(&cfg.Firecracker.APITimeout, "firecracker-api-timeout", defaults.Firecracker.APITimeout, "Firecracker API request timeout")
+	fs.StringVar(&cfg.Firecracker.CgroupVersion, "firecracker-cgroup-version", defaults.Firecracker.CgroupVersion, "Firecracker jailer cgroup version (1 or 2)")
+	fs.StringVar(&cfg.Firecracker.CgroupCPUQuota, "firecracker-cgroup-cpu-quota", defaults.Firecracker.CgroupCPUQuota, "Firecracker jailer cgroup CPU quota")
+	fs.StringVar(&cfg.Firecracker.CgroupMemoryMax, "firecracker-cgroup-memory-max", defaults.Firecracker.CgroupMemoryMax, "Firecracker jailer cgroup memory max")
+	fs.IntVar(&cfg.Firecracker.CgroupPidsMax, "firecracker-cgroup-pids-max", defaults.Firecracker.CgroupPidsMax, "Firecracker jailer cgroup pids max")
+	fs.BoolVar(&cfg.Firecracker.RequireJailer, "firecracker-require-jailer", defaults.Firecracker.RequireJailer, "Require Firecracker jailer")
+
+	fs.IntVar(&cfg.Vhostblk.NumQueues, "vhostblk-num-queues", defaults.Vhostblk.NumQueues, "vhost-user-blk queue count")
+	fs.IntVar(&cfg.Vhostblk.MaxQueueSize, "vhostblk-max-queue-size", defaults.Vhostblk.MaxQueueSize, "vhost-user-blk max queue size (power of 2)")
+	fs.Int64Var(&cfg.Vhostblk.IOPSPerSec, "vhostblk-iops-per-sec", defaults.Vhostblk.IOPSPerSec, "vhost-user-blk IOPS limit (0 disables)")
+	fs.Int64Var(&cfg.Vhostblk.BytesPerSec, "vhostblk-bytes-per-sec", defaults.Vhostblk.BytesPerSec, "vhost-user-blk throughput limit in bytes/sec (0 disables)")
+
+	fs.StringVar(&cfg.Egress.MasterKey, "egress-master-key", defaults.Egress.MasterKey, "64-char hex egress master key")
+	fs.BoolVar(&cfg.Egress.Disabled, "disable-egress", defaults.Egress.Disabled, "Disable egress manager")
+	fs.StringVar(&cfg.Egress.TAPCIDR, "tap-cidr", defaults.Egress.TAPCIDR, "Base IPv4 CIDR for TAP subnets")
+	fs.StringVar(&cfg.Egress.TAPPrefix, "tap-prefix", defaults.Egress.TAPPrefix, "TAP interface name prefix")
+	fs.DurationVar(&cfg.Egress.DialTimeout, "egress-dial-timeout", defaults.Egress.DialTimeout, "Egress upstream dial timeout")
+
+	fs.StringVar(&cfg.Ingress.Addr, "ingress-addr", defaults.Ingress.Addr, "Optional ingress proxy listen address")
+	fs.StringVar(&cfg.Ingress.SandboxDomain, "sandbox-domain", defaults.Ingress.SandboxDomain, "Base domain for sandbox ingress")
+	fs.StringVar(&cfg.Ingress.TLSCert, "ingress-tls-cert", defaults.Ingress.TLSCert, "TLS certificate file for ingress")
+	fs.StringVar(&cfg.Ingress.TLSKey, "ingress-tls-key", defaults.Ingress.TLSKey, "TLS private key file for ingress")
+	fs.BoolVar(&cfg.Ingress.AllowInsecure, "ingress-allow-insecure", defaults.Ingress.AllowInsecure, "Allow insecure HTTP on ingress proxy")
+	fs.DurationVar(&cfg.Ingress.ResponseHeaderTimeout, "ingress-response-header-timeout", defaults.Ingress.ResponseHeaderTimeout, "Ingress upstream response header timeout")
+	fs.DurationVar(&cfg.Ingress.IdleConnTimeout, "ingress-idle-conn-timeout", defaults.Ingress.IdleConnTimeout, "Ingress upstream idle connection timeout")
+	fs.Int64Var(&cfg.Ingress.MaxResponseHeaderBytes, "ingress-max-response-header-bytes", defaults.Ingress.MaxResponseHeaderBytes, "Ingress upstream max response header bytes")
 
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) && usageOut != nil {
-			fs.SetOutput(usageOut)
+		if errors.Is(err, flag.ErrHelp) && opts.usageOut != nil {
+			fs.SetOutput(opts.usageOut)
 			fs.Usage()
 		}
 		return Config{}, err
@@ -186,34 +196,31 @@ func parseConfigWithUsage(args []string, lookupEnv func(string) (string, bool), 
 		return Config{}, fmt.Errorf("bowld: unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
 
-	cfg.DatabaseURL = strings.TrimSpace(cfg.DatabaseURL)
-	cfg.DataDir = strings.TrimSpace(cfg.DataDir)
-	cfg.UnixSocket = strings.TrimSpace(cfg.UnixSocket)
-	cfg.ListenAddr = strings.TrimSpace(cfg.ListenAddr)
-	cfg.Driver = strings.ToLower(strings.TrimSpace(cfg.Driver))
-	if cfg.Driver == "" {
-		cfg.Driver = defaultDriver
-	}
-	cfg.EgressMasterKey = strings.TrimSpace(cfg.EgressMasterKey)
-	cfg.IngressAddr = strings.TrimSpace(cfg.IngressAddr)
-	cfg.SandboxDomain = strings.TrimSpace(cfg.SandboxDomain)
-	cfg.IngressTLSCert = strings.TrimSpace(cfg.IngressTLSCert)
-	cfg.IngressTLSKey = strings.TrimSpace(cfg.IngressTLSKey)
-	cfg.FirecrackerBin = strings.TrimSpace(cfg.FirecrackerBin)
-	cfg.JailerBin = strings.TrimSpace(cfg.JailerBin)
-	cfg.KernelImage = strings.TrimSpace(cfg.KernelImage)
-	cfg.KernelBootArgs = strings.TrimSpace(cfg.KernelBootArgs)
-	cfg.ChrootBaseDir = strings.TrimSpace(cfg.ChrootBaseDir)
-	cfg.TAPCIDR = strings.TrimSpace(cfg.TAPCIDR)
-	cfg.TAPPrefix = strings.TrimSpace(cfg.TAPPrefix)
+	configPathSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configPathSet = true
+		}
+	})
 
-	if err := cfg.validateCommon(); err != nil {
+	res, err := config.Load(config.LoadOptions{
+		ConfigPath:    configPath,
+		ConfigPathSet: configPathSet,
+		LookupEnv:     lookupEnv,
+		SearchPaths:   opts.searchPaths,
+		FlagValues:    config.NewStdlibFlagValues(fs, bowldFlagKeyMap),
+	})
+	if err != nil {
+		return Config{}, fmt.Errorf("bowld: %w", err)
+	}
+
+	if err := validateCommon(res.Config); err != nil {
 		return Config{}, err
 	}
-	return cfg, nil
+	return res.Config, nil
 }
 
-func (c Config) validateCommon() error {
+func validateCommon(c Config) error {
 	switch c.Driver {
 	case "auto", "firecracker", "mock":
 	default:
@@ -222,30 +229,114 @@ func (c Config) validateCommon() error {
 	if c.DataDir == "" {
 		return errors.New("bowld: --data-dir must not be empty")
 	}
-	if c.TaskConcurrency < 1 {
-		return fmt.Errorf("bowld: --task-concurrency must be >= 1, got %d", c.TaskConcurrency)
+	if c.Server.ShutdownTimeout < 0 {
+		return fmt.Errorf("bowld: server.shutdown_timeout must be >= 0, got %s", c.Server.ShutdownTimeout)
 	}
-	if c.JailerUID < 0 || c.JailerGID < 0 {
+	if c.Server.ReadHeaderTimeout < 0 {
+		return fmt.Errorf("bowld: server.read_header_timeout must be >= 0, got %s", c.Server.ReadHeaderTimeout)
+	}
+	if c.Server.IdleTimeout < 0 {
+		return fmt.Errorf("bowld: server.idle_timeout must be >= 0, got %s", c.Server.IdleTimeout)
+	}
+	if c.ObjectStore.MaxObjectSize != 0 && c.ObjectStore.MaxObjectSize < objectstore.MinObjectSize {
+		return fmt.Errorf("bowld: objectstore.max_object_size must be 0 or >= %d, got %d", objectstore.MinObjectSize, c.ObjectStore.MaxObjectSize)
+	}
+	if c.Layer.PackThreshold < 0 {
+		return fmt.Errorf("bowld: layer.pack_threshold must be >= 0, got %d", c.Layer.PackThreshold)
+	}
+	if c.OCI.DefaultPlatform != "" {
+		if _, err := parseOCIPlatform(c.OCI.DefaultPlatform); err != nil {
+			return fmt.Errorf("bowld: invalid oci.default_platform %q: %w", c.OCI.DefaultPlatform, err)
+		}
+	}
+	if c.Volume.MaxCachedImages < 0 {
+		return fmt.Errorf("bowld: volume.max_cached_images must be >= 0, got %d", c.Volume.MaxCachedImages)
+	}
+	if c.Volume.DefaultMaxBytes < 0 {
+		return fmt.Errorf("bowld: volume.default_max_bytes must be >= 0, got %d", c.Volume.DefaultMaxBytes)
+	}
+	if c.Task.Concurrency < 1 {
+		return fmt.Errorf("bowld: --task-concurrency must be >= 1, got %d", c.Task.Concurrency)
+	}
+	if c.Task.PollInterval < 0 || c.Task.LeaseTTL < 0 || c.Task.ReclaimInterval < 0 || c.Task.BaseBackoff < 0 || c.Task.MaxBackoff < 0 {
+		return errors.New("bowld: task durations must be >= 0")
+	}
+	if c.Task.BaseBackoff > 0 && c.Task.MaxBackoff > 0 && c.Task.MaxBackoff < c.Task.BaseBackoff {
+		return fmt.Errorf("bowld: task.max_backoff (%s) must be >= task.base_backoff (%s)", c.Task.MaxBackoff, c.Task.BaseBackoff)
+	}
+	if c.Sandbox.LeaseTTL < 0 {
+		return fmt.Errorf("bowld: sandbox.lease_ttl must be >= 0, got %s", c.Sandbox.LeaseTTL)
+	}
+	if c.Sandbox.IngressRateBytesPerSec < 0 {
+		return fmt.Errorf("bowld: sandbox.ingress_rate_bytes_per_sec must be >= 0, got %d", c.Sandbox.IngressRateBytesPerSec)
+	}
+	if c.Firecracker.JailerUID < 0 || c.Firecracker.JailerGID < 0 {
 		return errors.New("bowld: --jailer-uid and --jailer-gid must be >= 0")
 	}
-	if (c.IngressTLSCert == "") != (c.IngressTLSKey == "") {
+	if c.Firecracker.SocketWaitTimeout < 0 || c.Firecracker.ShutdownTimeout < 0 || c.Firecracker.APITimeout < 0 {
+		return errors.New("bowld: firecracker timeouts must be >= 0")
+	}
+	if c.Firecracker.CgroupVersion != "" && c.Firecracker.CgroupVersion != "1" && c.Firecracker.CgroupVersion != "2" {
+		return fmt.Errorf("bowld: invalid firecracker.cgroup_version %q (expected 1 or 2)", c.Firecracker.CgroupVersion)
+	}
+	if c.Firecracker.CgroupPidsMax < 0 {
+		return fmt.Errorf("bowld: firecracker.cgroup_pids_max must be >= 0, got %d", c.Firecracker.CgroupPidsMax)
+	}
+	if err := validateRateLimiter("firecracker.default_net_rx_rate", c.Firecracker.DefaultNetRxRate); err != nil {
+		return err
+	}
+	if err := validateRateLimiter("firecracker.default_net_tx_rate", c.Firecracker.DefaultNetTxRate); err != nil {
+		return err
+	}
+	if c.Vhostblk.NumQueues < 0 {
+		return fmt.Errorf("bowld: vhostblk.num_queues must be >= 0, got %d", c.Vhostblk.NumQueues)
+	}
+	if c.Vhostblk.MaxQueueSize < 0 {
+		return fmt.Errorf("bowld: vhostblk.max_queue_size must be >= 0, got %d", c.Vhostblk.MaxQueueSize)
+	}
+	if c.Vhostblk.MaxQueueSize > 0 && (c.Vhostblk.MaxQueueSize > math.MaxUint16 || c.Vhostblk.MaxQueueSize&(c.Vhostblk.MaxQueueSize-1) != 0) {
+		return fmt.Errorf("bowld: vhostblk.max_queue_size must be a power of 2 <= %d, got %d", math.MaxUint16, c.Vhostblk.MaxQueueSize)
+	}
+	if c.Vhostblk.IOPSPerSec < 0 || c.Vhostblk.BytesPerSec < 0 {
+		return errors.New("bowld: vhostblk rate limits must be >= 0")
+	}
+	if c.Egress.DialTimeout < 0 {
+		return fmt.Errorf("bowld: egress.dial_timeout must be >= 0, got %s", c.Egress.DialTimeout)
+	}
+	if (c.Ingress.TLSCert == "") != (c.Ingress.TLSKey == "") {
 		return errors.New("bowld: --ingress-tls-cert and --ingress-tls-key must be set together")
 	}
-	if c.IngressAddr != "" && c.SandboxDomain == "" {
+	if c.Ingress.Addr != "" && c.Ingress.SandboxDomain == "" {
 		return errors.New("bowld: --sandbox-domain is required when --ingress-addr is set")
 	}
-	if c.IngressAddr != "" && !c.IngressAllowInsecure && c.IngressTLSCert == "" {
+	if c.Ingress.Addr != "" && !c.Ingress.AllowInsecure && c.Ingress.TLSCert == "" {
 		return errors.New("bowld: --ingress-tls-cert and --ingress-tls-key are required unless --ingress-allow-insecure is set")
+	}
+	if c.Ingress.ResponseHeaderTimeout < 0 || c.Ingress.IdleConnTimeout < 0 {
+		return errors.New("bowld: ingress timeouts must be >= 0")
+	}
+	if c.Ingress.MaxResponseHeaderBytes < 0 {
+		return fmt.Errorf("bowld: ingress.max_response_header_bytes must be >= 0, got %d", c.Ingress.MaxResponseHeaderBytes)
 	}
 	return nil
 }
 
-func (c Config) Validate() error {
-	if err := c.validateCommon(); err != nil {
+func validateRateLimiter(name string, r config.RateLimiterConfig) error {
+	if r.Bandwidth.Size < 0 || r.Bandwidth.OneTimeBurst < 0 || r.Bandwidth.RefillTimeMs < 0 {
+		return fmt.Errorf("bowld: %s.bandwidth values must be >= 0", name)
+	}
+	if r.Ops.Size < 0 || r.Ops.OneTimeBurst < 0 || r.Ops.RefillTimeMs < 0 {
+		return fmt.Errorf("bowld: %s.ops values must be >= 0", name)
+	}
+	return nil
+}
+
+func validateConfig(c Config) error {
+	if err := validateCommon(c); err != nil {
 		return err
 	}
-	if c.DatabaseURL == "" {
-		return errors.New("bowld: --database-url or BOWL_DATABASE_URL is required")
+	if c.Database.URL == "" {
+		return errors.New("bowld: --database-url, BOWL_DATABASE_URL, or database.url is required")
 	}
 	if c.UnixSocket == "" && c.ListenAddr == "" {
 		return errors.New("bowld: at least one of --unix-socket or --listen-addr must be set")
@@ -253,21 +344,75 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func (c Config) ingressScheme() string {
-	if c.IngressTLSCert != "" && c.IngressTLSKey != "" {
+func parseOCIPlatform(raw string) (oci.Platform, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return oci.Platform{}, nil
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 && len(parts) != 3 {
+		return oci.Platform{}, fmt.Errorf("%w: expected os/arch[/variant]", oci.ErrInvalidInput)
+	}
+	if parts[0] == "" || parts[1] == "" {
+		return oci.Platform{}, fmt.Errorf("%w: expected os/arch[/variant]", oci.ErrInvalidInput)
+	}
+	if len(parts) == 3 && parts[2] == "" {
+		return oci.Platform{}, fmt.Errorf("%w: expected os/arch[/variant]", oci.ErrInvalidInput)
+	}
+	p := oci.Platform{
+		OS:           parts[0],
+		Architecture: parts[1],
+	}
+	if len(parts) == 3 {
+		p.Variant = parts[2]
+	}
+	return oci.NormalizePlatform(p, oci.DefaultPlatform())
+}
+
+func toVMMRateLimiter(r config.RateLimiterConfig) *vmm.RateLimiterConfig {
+	if r.IsZero() {
+		return nil
+	}
+	out := &vmm.RateLimiterConfig{}
+	if !r.Bandwidth.IsZero() {
+		out.Bandwidth = &vmm.TokenBucket{
+			Size:         r.Bandwidth.Size,
+			OneTimeBurst: r.Bandwidth.OneTimeBurst,
+			RefillTimeMs: r.Bandwidth.RefillTimeMs,
+		}
+	}
+	if !r.Ops.IsZero() {
+		out.Ops = &vmm.TokenBucket{
+			Size:         r.Ops.Size,
+			OneTimeBurst: r.Ops.OneTimeBurst,
+			RefillTimeMs: r.Ops.RefillTimeMs,
+		}
+	}
+	return out
+}
+
+func shutdownTimeout(c Config) time.Duration {
+	if c.Server.ShutdownTimeout > 0 {
+		return c.Server.ShutdownTimeout
+	}
+	return config.DefaultServerShutdownTimeout
+}
+
+func ingressScheme(c Config) string {
+	if c.Ingress.TLSCert != "" && c.Ingress.TLSKey != "" {
 		return "https"
 	}
-	if c.IngressAllowInsecure {
+	if c.Ingress.AllowInsecure {
 		return "http"
 	}
 	return "https"
 }
 
-func (c Config) loadIngressTLSConfig() (*tls.Config, error) {
-	if c.IngressTLSCert == "" && c.IngressTLSKey == "" {
+func loadIngressTLSConfig(c Config) (*tls.Config, error) {
+	if c.Ingress.TLSCert == "" && c.Ingress.TLSKey == "" {
 		return nil, nil
 	}
-	cert, err := tls.LoadX509KeyPair(c.IngressTLSCert, c.IngressTLSKey)
+	cert, err := tls.LoadX509KeyPair(c.Ingress.TLSCert, c.Ingress.TLSKey)
 	if err != nil {
 		return nil, fmt.Errorf("bowld: load ingress TLS keypair: %w", err)
 	}
@@ -278,11 +423,11 @@ func (c Config) loadIngressTLSConfig() (*tls.Config, error) {
 }
 
 func resolveEgressMasterKey(cfg Config, driverName string) ([]byte, error) {
-	if cfg.DisableEgress {
+	if cfg.Egress.Disabled {
 		return nil, nil
 	}
-	if cfg.EgressMasterKey != "" {
-		key, err := decodeMasterKeyHex(cfg.EgressMasterKey)
+	if cfg.Egress.MasterKey != "" {
+		key, err := decodeMasterKeyHex(cfg.Egress.MasterKey)
 		if err != nil {
 			return nil, fmt.Errorf("bowld: invalid --egress-master-key: %w", err)
 		}

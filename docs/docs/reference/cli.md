@@ -6,24 +6,30 @@ title: 命令参考
 
 `bowl` 是 Bowl 控制面的命令行客户端，通过 Unix Domain Socket 或 HTTP/HTTPS 与 `bowld` 通信。本文按职责分组汇总全部子命令、别名与关键标志；完整参数说明请随时运行 `bowl <command> --help`。
 
-## 全局标志与连接优先级
+## 全局标志、配置文件与连接优先级
 
-所有子命令均继承以下全局标志：
+所有子命令均继承以下全局标志，并与统一配置文件 `bowl.yaml`、环境变量按 **`CLI Flags > 环境变量 > 配置文件 > 默认值`** 合并：
 
-| 标志 | 环境变量 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `--host <url>` | `BOWL_HOST` | 无 | 控制面 HTTP/HTTPS 基地址；省略协议时自动补全为 `http://` |
-| `--socket <path>` | `BOWL_SOCKET` | `/tmp/bowl/bowld.sock` | 控制面 Unix Domain Socket 路径 |
-| `--json` | 无 | `false` | 输出格式化后的 JSON |
-| `-q`, `--quiet` | 无 | `false` | 仅输出主 ID 或名称 |
+| 标志 | 环境变量 | YAML 键 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `-c`, `--config <path>` | `BOWL_CONFIG` | *(无)* | *(自动搜索)* | YAML 配置文件路径；`--config ""` 禁用默认搜索 |
+| `--host <url>` | `BOWL_HOST` (`BOWL_CLIENT_HOST`) | `client.host` | 无 | 控制面 HTTP/HTTPS 基地址；省略协议时自动补全为 `http://` |
+| `--socket <path>` | `BOWL_SOCKET` (`BOWL_CLIENT_SOCKET`) | `client.socket` (回退 `unix_socket`) | `/tmp/bowl/bowld.sock` | 控制面 Unix Domain Socket 路径 |
+| `--json` | `BOWL_JSON` (`BOWL_CLIENT_JSON`) | `client.json` | `false` | 输出格式化后的 JSON |
+| `-q`, `--quiet` | `BOWL_QUIET` (`BOWL_CLIENT_QUIET`) | `client.quiet` | `false` | 仅输出主 ID 或名称 |
 
-连接目标按以下优先级选择（命中即止）：
+未指定 `--config` / `BOWL_CONFIG` 时，默认按以下顺序查找配置文件：`./bowl.yaml` -> `$HOME/.config/bowl/bowl.yaml` -> `/etc/bowl/bowl.yaml`。
+
+连接目标按层级优先级选择（命中即止）：
 
 1. 显式传入的非空 `--host`
 2. 显式传入的非空 `--socket`
-3. 环境变量 `BOWL_HOST`
-4. 环境变量 `BOWL_SOCKET`
-5. 默认 Unix Socket `/tmp/bowl/bowld.sock`
+3. 环境变量 `BOWL_HOST`（或 `BOWL_CLIENT_HOST`）
+4. 环境变量 `BOWL_SOCKET`（或 `BOWL_CLIENT_SOCKET`）
+5. `bowl.yaml` 中的 `client.host`
+6. `bowl.yaml` 中的 `client.socket`
+7. `bowl.yaml` 中的顶层 `unix_socket`（同机共用一份 `bowl.yaml` 时自动复用）
+8. 默认 Unix Socket `/tmp/bowl/bowld.sock`
 
 ## 输出格式
 

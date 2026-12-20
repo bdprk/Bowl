@@ -28,7 +28,7 @@ func resolveDrivers(cfg Config) (DriverBundle, error) {
 		return DriverBundle{}, err
 	}
 	var isolator egress.NetIsolator
-	if !cfg.DisableEgress {
+	if !cfg.Egress.Disabled {
 		isolator = egress.NewLoopbackIsolator()
 	}
 	return DriverBundle{

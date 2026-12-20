@@ -15,18 +15,19 @@ Bowl 采用**单一控制面守护进程 + 外部 PostgreSQL + 本地对象目�
                                          |            bowld (cmd/bowld)           |
                                          |                                        |
                                          |  +----------------------------------+  |
-                                         |  | control (/v1/ HTTP API)          |  |
+                                         |  | control (/v1/ API + Scheduler)   |  |
+                                         |  |   └─ control/task (Store+Runner) |  |
                                          |  +----------------------------------+  |
-                                         |     |       |        |         |       |
-                                         |     v       v        v         v       |
-                                         |   oci    volume   sandbox    task      |
-                                         |     |     |   |    |    |              |
-                                         |     +--+--+   |    |    +-----------+  |
-                                         |        v      |    |                |  |
-                                         |      layer    |  egress          ingress
-                                         |        |      |  (TAP/eBPF +     (vsock
-                                         |        v      v   L7/MITM proxy)  proxy)
-                                         |   objectstore                          |
+                                         |     |           |           |          |
+                                         |     v           v           v          |
+                                         |   oci        volume      sandbox       |
+                                         |     |        |    |      |    |        |
+                                         |     +----+---+    |      |    +-----+  |
+                                         |          v        |      |          |  |
+                                         |        layer      |    egress    ingress
+                                         |          |        |  (TAP/eBPF + (vsock
+                                         |          v        v   L7/MITM)    proxy)
+                                         |     objectstore                        |
                                          +--------+-----------------------+-------+
                                                   |                       |
                     +-----------------------------+                       |
@@ -49,12 +50,12 @@ Bowl 采用**单一控制面守护进程 + 外部 PostgreSQL + 本地对象目�
 | 模块 | 依赖方向 | 职责 |
 | --- | --- | --- |
 | `objectstore` | 无 | 基于本地分片目录的不可变对象存储，负责分块原子写入、读取与幂等删除 |
-| `task` | 无 | 基于 PostgreSQL 的后台异步任务队列（`pending`/`processing`/`failed`/`success`），支持重试、依赖与结构化日志 |
 | `layer` | `objectstore` | 写时复制（CoW）POSIX 快照层，支持 O(1) 克隆、持久化 `upper`、差异计算与引用计数回收 |
 | `oci` | `layer` | 多架构 OCI 镜像拉取、摘要校验、`chain_id` 层去重物化、本地标签与 `prune` 回收 |
-| `volume` | `layer`、`objectstore`、`task` | 逻辑卷（`data`/`rootfs`）、提交 DAG、异步缓存构建状态机、分支与标签、挂载租约、配额、`diff`/`merge` 及块设备挂载 |
+| `volume` | `layer`、`objectstore` | 逻辑卷（`data`/`rootfs`）、提交 DAG、缓存构建/回收原语、分支与标签、挂载租约、配额、`diff`/`merge` 及块设备挂载；通过事务内 `Outbox` 钩子与调度层解耦（零 `task` 依赖） |
 | `sandbox` | `volume` | 沙箱生命周期管理（`running`/`stopped`）、`vmm`（Firecracker/`mock`）、`vhost-user-blk`、`agentproto`、`egress` 与 `ingress` |
-| `control` | `oci`、`volume`、`sandbox`、`task` | 对外暴露 `/v1/` HTTP API，统一错误处理与请求校验 |
+| `control/task` | 无 | `control` 内部子包：基于 PostgreSQL 的后台异步任务队列（`pending`/`processing`/`failed`/`success`），支持租约围栏、重试、依赖与结构化日志 |
+| `control` | `oci`、`volume`、`sandbox`、`control/task` | 对外暴露 `/v1/` HTTP API，统一错误处理、请求校验，并经由 `control.Scheduler` 统一调度全部后台异步任务（实现 `volume.Outbox` 并驱动缓存构建与层回收） |
 
 ## 关键数据流
 
@@ -62,7 +63,7 @@ Bowl 采用**单一控制面守护进程 + 外部 PostgreSQL + 本地对象目�
 
 1. `oci` 拉取镜像清单与层压缩包（raw tar / `gzip` / `zstd`），校验 `sha256` 摘要并物化为 `layer` 快照。
 2. 创建 `rootfs` 卷时，`volume` 基于镜像基础层初始化默认分支（默认 `main`）并生成初始提交。
-3. 每次提交（`commit`）完成后，`volume` 会向 `task` 队列投递异步缓存构建任务；提交状态从 `processing` 转为 `success` 后，才允许挂载启动沙箱或派生。
+3. 每次提交（`commit`）完成后，`volume` 通过事务内 `Outbox` 钩子通知 `control` 调度器在 `control/task` 队列投递异步缓存构建任务；任务完成后提交状态从 `processing` 转为 `success`，随后才允许挂载启动沙箱或派生。
 
 ### 2. 沙箱运行时与热提交
 

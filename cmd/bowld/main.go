@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/starsrc/bowl/internal/config"
 	"github.com/starsrc/bowl/internal/control"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore"
@@ -25,21 +26,15 @@ import (
 	"github.com/starsrc/bowl/internal/sandbox"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
 	"github.com/starsrc/bowl/internal/sandbox/ingress"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume"
 )
 
-const (
-	defaultShutdownTimeout = 15 * time.Second
-	httpReadHeaderTimeout  = 10 * time.Second
-	httpIdleTimeout        = 60 * time.Second
-)
-
 type ServerGroup struct {
-	unixPath      string
-	unixListener  net.Listener
-	tcpListener   net.Listener
-	controlServer *http.Server
+	unixPath        string
+	unixListener    net.Listener
+	tcpListener     net.Listener
+	controlServer   *http.Server
+	shutdownTimeout time.Duration
 
 	ingressListener net.Listener
 	ingressServer   *http.Server
@@ -60,15 +55,25 @@ func StartServers(cfg Config, handler http.Handler, ingressSrv *http.Server, ing
 		return nil, errors.New("bowld: at least one of --unix-socket or --listen-addr must be set")
 	}
 
+	readHeaderTimeout := cfg.Server.ReadHeaderTimeout
+	if readHeaderTimeout <= 0 {
+		readHeaderTimeout = config.DefaultServerReadHeaderTimeout
+	}
+	idleTimeout := cfg.Server.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = config.DefaultServerIdleTimeout
+	}
+
 	sg := &ServerGroup{
 		controlServer: &http.Server{
 			Handler:           handler,
-			ReadHeaderTimeout: httpReadHeaderTimeout,
-			IdleTimeout:       httpIdleTimeout,
+			ReadHeaderTimeout: readHeaderTimeout,
+			IdleTimeout:       idleTimeout,
 		},
-		ingressServer: ingressSrv,
-		ingressProxy:  ingressProxy,
-		errCh:         make(chan error, 3),
+		shutdownTimeout: shutdownTimeout(cfg),
+		ingressServer:   ingressSrv,
+		ingressProxy:    ingressProxy,
+		errCh:           make(chan error, 3),
 	}
 
 	cleanup := func() {
@@ -167,8 +172,12 @@ func (sg *ServerGroup) Shutdown(ctx context.Context) error {
 	var firstErr error
 	sg.closeOnce.Do(func() {
 		if ctx == nil {
+			timeout := sg.shutdownTimeout
+			if timeout <= 0 {
+				timeout = config.DefaultServerShutdownTimeout
+			}
 			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(context.Background(), defaultShutdownTimeout)
+			ctx, cancel = context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 		}
 		if sg.controlServer != nil {
@@ -226,7 +235,7 @@ type App struct {
 	pool         *pgxpool.Pool
 	volStore     volume.Store
 	egressMgr    egress.Manager
-	runner       *task.Runner
+	scheduler    *control.Scheduler
 	sandboxMgr   *sandbox.Manager
 	service      *control.Service
 	servers      *ServerGroup
@@ -236,8 +245,13 @@ type App struct {
 }
 
 func NewApp(ctx context.Context, cfg Config) (*App, error) {
-	if err := cfg.Validate(); err != nil {
+	if err := validateConfig(cfg); err != nil {
 		return nil, err
+	}
+
+	ociPlatform, err := parseOCIPlatform(cfg.OCI.DefaultPlatform)
+	if err != nil {
+		return nil, fmt.Errorf("bowld: invalid oci.default_platform %q: %w", cfg.OCI.DefaultPlatform, err)
 	}
 
 	drivers, err := resolveDrivers(cfg)
@@ -246,7 +260,7 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	var egressMasterKey []byte
-	if !cfg.DisableEgress {
+	if !cfg.Egress.Disabled {
 		egressMasterKey, err = resolveEgressMasterKey(cfg, drivers.Name)
 		if err != nil {
 			if drivers.Isolator != nil {
@@ -256,7 +270,7 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
-	tlsCfg, err := cfg.loadIngressTLSConfig()
+	tlsCfg, err := loadIngressTLSConfig(cfg)
 	if err != nil {
 		if drivers.Isolator != nil {
 			_ = drivers.Isolator.Close()
@@ -271,7 +285,7 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 		return nil, fmt.Errorf("bowld: create data dir: %w", err)
 	}
 
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	pool, err := pgxpool.New(ctx, cfg.Database.URL)
 	if err != nil {
 		if drivers.Isolator != nil {
 			_ = drivers.Isolator.Close()
@@ -293,13 +307,14 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	rollback := func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout(cfg))
 		defer cancel()
 		_ = app.Close(shutdownCtx)
 	}
 
 	objStore, err := objectstore.New(ctx, objectstore.Options{
-		DataDir: cfg.DataDir,
+		DataDir:       cfg.DataDir,
+		MaxObjectSize: cfg.ObjectStore.MaxObjectSize,
 	})
 	if err != nil {
 		rollback()
@@ -310,8 +325,9 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	layerStore, err := layer.New(ctx, layer.Options{
-		DB:      pool,
-		Objects: objStore,
+		DB:            pool,
+		Objects:       objStore,
+		PackThreshold: cfg.Layer.PackThreshold,
 	})
 	if err != nil {
 		rollback()
@@ -321,20 +337,30 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 		return nil, fmt.Errorf("bowld: init layer store: %w", err)
 	}
 
-	taskStore, err := task.New(ctx, task.Options{
-		DB: pool,
+	sched, err := control.NewScheduler(ctx, control.SchedulerOptions{
+		DB:              pool,
+		WorkerID:        cfg.Task.WorkerID,
+		Concurrency:     cfg.Task.Concurrency,
+		PollInterval:    cfg.Task.PollInterval,
+		LeaseTTL:        cfg.Task.LeaseTTL,
+		ReclaimInterval: cfg.Task.ReclaimInterval,
+		BaseBackoff:     cfg.Task.BaseBackoff,
+		MaxBackoff:      cfg.Task.MaxBackoff,
 	})
 	if err != nil {
 		rollback()
 		if drivers.Isolator != nil {
 			_ = drivers.Isolator.Close()
 		}
-		return nil, fmt.Errorf("bowld: init task store: %w", err)
+		return nil, fmt.Errorf("bowld: init task scheduler: %w", err)
 	}
+	app.scheduler = sched
 
 	ociStore, err := oci.New(ctx, oci.Options{
-		DB:     pool,
-		Layers: layerStore,
+		DB:              pool,
+		Layers:          layerStore,
+		DefaultPlatform: ociPlatform,
+		Insecure:        cfg.OCI.Insecure,
 	})
 	if err != nil {
 		rollback()
@@ -345,11 +371,13 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	volStore, err := volume.New(ctx, volume.Options{
-		DB:           pool,
-		Layers:       layerStore,
-		Objects:      objStore,
-		Tasks:        taskStore,
-		BlockDataDir: filepath.Join(cfg.DataDir, "blocks"),
+		DB:                    pool,
+		Layers:                layerStore,
+		Objects:               objStore,
+		Outbox:                sched.VolumeOutbox(),
+		BlockDataDir:          cfg.EffectiveVolumeBlockDataDir(),
+		MaxCachedImages:       cfg.Volume.MaxCachedImages,
+		DefaultVolumeMaxBytes: cfg.Volume.DefaultMaxBytes,
 	})
 	if err != nil {
 		rollback()
@@ -360,11 +388,12 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 	}
 	app.volStore = volStore
 
-	if !cfg.DisableEgress {
+	if !cfg.Egress.Disabled {
 		egressMgr, err := egress.NewManager(ctx, egress.ManagerOptions{
-			DB:        pool,
-			MasterKey: egressMasterKey,
-			Isolator:  drivers.Isolator,
+			DB:          pool,
+			MasterKey:   egressMasterKey,
+			Isolator:    drivers.Isolator,
+			DialTimeout: cfg.Egress.DialTimeout,
 		})
 		if err != nil {
 			rollback()
@@ -396,14 +425,16 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 	})
 
 	sandboxMgr, err := sandbox.NewManager(sandbox.Options{
-		DB:          pool,
-		Volumes:     volStore,
-		Egress:      app.egressMgr,
-		Ingress:     routeStore,
-		VMM:         drivers.VMM,
-		BlockServer: drivers.BlockServer,
-		Images:      imageResolver,
-		WorkDir:     cfg.DataDir,
+		DB:                     pool,
+		Volumes:                volStore,
+		Egress:                 app.egressMgr,
+		Ingress:                routeStore,
+		VMM:                    drivers.VMM,
+		BlockServer:            drivers.BlockServer,
+		Images:                 imageResolver,
+		WorkDir:                cfg.EffectiveSandboxWorkDir(),
+		LeaseTTL:               cfg.Sandbox.LeaseTTL,
+		IngressRateBytesPerSec: cfg.Sandbox.IngressRateBytesPerSec,
 	})
 	if err != nil {
 		rollback()
@@ -411,40 +442,32 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 	}
 	app.sandboxMgr = sandboxMgr
 
-	runner, err := task.NewRunner(task.RunnerOptions{
-		DB:          pool,
-		Concurrency: cfg.TaskConcurrency,
-	})
-	if err != nil {
+	if err := sched.Start(ctx, control.SchedulerTargets{
+		Volumes: volStore,
+	}); err != nil {
 		rollback()
-		return nil, fmt.Errorf("bowld: init task runner: %w", err)
+		return nil, fmt.Errorf("bowld: start task scheduler: %w", err)
 	}
-	if err := volume.RegisterTaskHandlers(runner, volStore); err != nil {
-		rollback()
-		return nil, fmt.Errorf("bowld: register volume task handlers: %w", err)
-	}
-	if err := runner.Start(ctx); err != nil {
-		rollback()
-		return nil, fmt.Errorf("bowld: start task runner: %w", err)
-	}
-	app.runner = runner
 
 	var (
 		ingressProxy *ingress.Proxy
 		ingressSrv   *http.Server
 	)
-	if cfg.IngressAddr != "" && cfg.SandboxDomain != "" {
+	if cfg.Ingress.Addr != "" && cfg.Ingress.SandboxDomain != "" {
 		ingressProxy, err = ingress.NewProxy(ingress.ServerOptions{
-			SandboxDomain:     cfg.SandboxDomain,
-			Store:             routeStore,
-			Dialer:            sandboxMgr.IngressDialer(),
-			AllowInsecureHTTP: cfg.IngressAllowInsecure,
+			SandboxDomain:          cfg.Ingress.SandboxDomain,
+			Store:                  routeStore,
+			Dialer:                 sandboxMgr.IngressDialer(),
+			AllowInsecureHTTP:      cfg.Ingress.AllowInsecure,
+			ResponseHeaderTimeout:  cfg.Ingress.ResponseHeaderTimeout,
+			IdleConnTimeout:        cfg.Ingress.IdleConnTimeout,
+			MaxResponseHeaderBytes: cfg.Ingress.MaxResponseHeaderBytes,
 		})
 		if err != nil {
 			rollback()
 			return nil, fmt.Errorf("bowld: init ingress proxy: %w", err)
 		}
-		ingressSrv = ingress.NewHTTPServer(cfg.IngressAddr, ingressProxy, tlsCfg)
+		ingressSrv = ingress.NewHTTPServer(cfg.Ingress.Addr, ingressProxy, tlsCfg)
 		app.ingressProxy = ingressProxy
 	}
 
@@ -454,9 +477,9 @@ func NewApp(ctx context.Context, cfg Config) (*App, error) {
 		Volumes:       volStore,
 		Sandboxes:     sandboxMgr,
 		Egress:        app.egressMgr,
-		Tasks:         taskStore,
-		SandboxDomain: cfg.SandboxDomain,
-		IngressScheme: cfg.ingressScheme(),
+		Scheduler:     sched,
+		SandboxDomain: cfg.Ingress.SandboxDomain,
+		IngressScheme: ingressScheme(cfg),
 		DriverName:    drivers.Name,
 	})
 	if err != nil {
@@ -486,7 +509,7 @@ func (a *App) Run(ctx context.Context) error {
 	case serveErr = <-a.servers.Errors():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout(a.cfg))
 	defer cancel()
 	closeErr := a.Close(shutdownCtx)
 	if serveErr != nil {
@@ -506,7 +529,7 @@ func (a *App) Close(ctx context.Context) error {
 	a.closeOnce.Do(func() {
 		if ctx == nil {
 			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(context.Background(), defaultShutdownTimeout)
+			ctx, cancel = context.WithTimeout(context.Background(), shutdownTimeout(a.cfg))
 			defer cancel()
 		}
 		if a.servers != nil {
@@ -517,8 +540,8 @@ func (a *App) Close(ctx context.Context) error {
 		if a.sandboxMgr != nil {
 			record(a.sandboxMgr.Close())
 		}
-		if a.runner != nil {
-			record(a.runner.Stop(ctx))
+		if a.scheduler != nil {
+			record(a.scheduler.Close(ctx))
 		}
 		if a.egressMgr != nil {
 			record(a.egressMgr.Close())
@@ -544,14 +567,21 @@ func Run(ctx context.Context, cfg Config) error {
 		app.servers.UnixSocketPath(),
 		app.servers.TCPAddr(),
 		app.servers.IngressAddr(),
-		cfg.SandboxDomain,
+		cfg.Ingress.SandboxDomain,
 		app.egressMgr != nil,
 	)
 	return app.Run(ctx)
 }
 
 func runMain(args []string, lookupEnv func(string) (string, bool), stdout, stderr io.Writer, runFn func(context.Context, Config) error) int {
-	cfg, err := parseConfigWithUsage(args, lookupEnv, stdout)
+	return runMainWithSearchPaths(args, lookupEnv, nil, stdout, stderr, runFn)
+}
+
+func runMainWithSearchPaths(args []string, lookupEnv func(string) (string, bool), searchPaths []string, stdout, stderr io.Writer, runFn func(context.Context, Config) error) int {
+	cfg, err := parseConfigWithOptions(args, lookupEnv, parseOptions{
+		searchPaths: searchPaths,
+		usageOut:    stdout,
+	})
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -559,7 +589,7 @@ func runMain(args []string, lookupEnv func(string) (string, bool), stdout, stder
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 2
 	}
-	if err := cfg.Validate(); err != nil {
+	if err := validateConfig(cfg); err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 2
 	}
@@ -575,5 +605,5 @@ func runMain(args []string, lookupEnv func(string) (string, bool), stdout, stder
 }
 
 func main() {
-	os.Exit(runMain(os.Args[1:], os.LookupEnv, os.Stdout, os.Stderr, Run))
+	os.Exit(runMainWithSearchPaths(os.Args[1:], os.LookupEnv, config.DefaultSearchPaths(os.LookupEnv), os.Stdout, os.Stderr, Run))
 }
