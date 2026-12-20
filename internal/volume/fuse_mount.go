@@ -175,6 +175,19 @@ func (s *pgStore) FuseMount(ctx context.Context, volID VolumeID, id MountID) (Fu
 		return sess, nil
 	}
 
+	s.fuseLifecycleMu.Lock()
+	defer s.fuseLifecycleMu.Unlock()
+
+	if sess := s.getFuseSession(id); sess != nil {
+		if sess.volID != volID {
+			return nil, ErrNotFound
+		}
+		if err := sess.checkActive(ctx); err != nil {
+			return nil, err
+		}
+		return sess, nil
+	}
+
 	var (
 		mountRow  sqlcgen.VolumeMount
 		branchRow sqlcgen.VolumeBranch
@@ -268,20 +281,7 @@ func (s *pgStore) FuseMount(ctx context.Context, volID VolumeID, id MountID) (Fu
 		}
 	}
 
-	s.fuseMu.Lock()
-	if existing, ok := s.fuseMounts[id]; ok {
-		if existing.volID == volID && !existing.isClosed() && s.now().Before(existing.getExpiresAt()) {
-			s.fuseMu.Unlock()
-			if upper != nil {
-				cleanCtx, cancel := context.WithTimeout(context.Background(), blockCleanupTimeout)
-				_ = upper.Close(cleanCtx)
-				cancel()
-			}
-			return existing, nil
-		}
-	}
-	s.fuseMounts[id] = recovered
-	s.fuseMu.Unlock()
+	s.putFuseSession(id, recovered)
 	return recovered, nil
 }
 

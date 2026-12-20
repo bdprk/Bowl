@@ -29,6 +29,13 @@ func validateMountHolderKind(kind MountHolderKind) error {
 	}
 }
 
+func isSubpathGoneErr(err error) bool {
+	return errors.Is(err, ErrNotFound) ||
+		errors.Is(err, layer.ErrNotFound) ||
+		errors.Is(err, layer.ErrNotDir) ||
+		errors.Is(err, layer.ErrLoop)
+}
+
 func (s *pgStore) resolveFuseSubpath(ctx context.Context, upperLayerID, commitLayerID layer.LayerID, cleanSubpath string) (layer.LayerID, layer.Ino, error) {
 	targetLayerID := upperLayerID
 	if targetLayerID == "" {
@@ -191,6 +198,7 @@ func (s *pgStore) AcquireMount(ctx context.Context, opts AcquireMountOptions) (M
 	}
 
 	if opts.HolderKind == MountHolderFUSE {
+		s.fuseLifecycleMu.Lock()
 		var upper *Upper
 		if opts.Mode == MountModeRW {
 			upper, err = s.Upper(ctx, opts.VolumeID, opts.Branch)
@@ -198,6 +206,7 @@ func (s *pgStore) AcquireMount(ctx context.Context, opts AcquireMountOptions) (M
 				cleanCtx, cancel := context.WithTimeout(context.Background(), blockCleanupTimeout)
 				_, _ = s.queries.DeleteMount(cleanCtx, string(mountID))
 				cancel()
+				s.fuseLifecycleMu.Unlock()
 				return Mount{}, err
 			}
 		}
@@ -214,6 +223,7 @@ func (s *pgStore) AcquireMount(ctx context.Context, opts AcquireMountOptions) (M
 			upper,
 		)
 		s.putFuseSession(mountID, sess)
+		s.fuseLifecycleMu.Unlock()
 	}
 
 	return mountRowToMount(
@@ -283,11 +293,13 @@ func (s *pgStore) HeartbeatMount(ctx context.Context, id MountID, ttl time.Durat
 	})
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			s.fuseLifecycleMu.Lock()
 			if sess := s.detachFuseSession(id); sess != nil {
 				cleanCtx, cancel := context.WithTimeout(context.Background(), blockCleanupTimeout)
 				_ = sess.close(cleanCtx)
 				cancel()
 			}
+			s.fuseLifecycleMu.Unlock()
 		}
 		return Mount{}, err
 	}
@@ -309,9 +321,13 @@ func (s *pgStore) HeartbeatMount(ctx context.Context, id MountID, ttl time.Durat
 			mountRow.Subpath,
 		)
 		if err != nil {
-			return Mount{}, err
+			if !isSubpathGoneErr(err) {
+				return Mount{}, err
+			}
+			rootIno = 0
+		} else {
+			rootIno = resolved
 		}
-		rootIno = resolved
 	}
 
 	return mountRowToMount(
@@ -335,14 +351,20 @@ func (s *pgStore) ReleaseMount(ctx context.Context, id MountID) error {
 		return err
 	}
 
-	if sess := s.detachFuseSession(id); sess != nil {
+	s.fuseLifecycleMu.Lock()
+	defer s.fuseLifecycleMu.Unlock()
+
+	if sess := s.getFuseSession(id); sess != nil {
 		if err := sess.close(ctx); err != nil {
 			return err
 		}
 	}
 
-	_, err := s.queries.DeleteMount(ctx, string(id))
-	return err
+	if _, err := s.queries.DeleteMount(ctx, string(id)); err != nil {
+		return err
+	}
+	s.detachFuseSession(id)
+	return nil
 }
 
 func (s *pgStore) ListMounts(ctx context.Context, volID VolumeID) ([]Mount, error) {
@@ -363,7 +385,17 @@ func (s *pgStore) ListMounts(ctx context.Context, volID VolumeID) ([]Mount, erro
 		upperDirty   bool
 	}
 
-	var out []Mount
+	type coldSubpath struct {
+		idx          int
+		upperLayerID layer.LayerID
+		layerID      layer.LayerID
+		subpath      string
+	}
+
+	var (
+		out          []Mount
+		coldSubpaths []coldSubpath
+	)
 	err := s.withReadTx(ctx, func(q *sqlcgen.Queries) error {
 		if _, err := q.GetVolume(ctx, string(volID)); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -416,11 +448,13 @@ func (s *pgStore) ListMounts(ctx context.Context, volID VolumeID) ([]Mount, erro
 				if sess := s.getFuseSession(MountID(row.ID)); sess != nil {
 					rootIno = sess.rootIno
 				} else if row.Subpath != "/" {
-					_, resolved, err := s.resolveFuseSubpath(ctx, h.upperLayerID, h.layerID, row.Subpath)
-					if err != nil {
-						return err
-					}
-					rootIno = resolved
+					coldSubpaths = append(coldSubpaths, coldSubpath{
+						idx:          i,
+						upperLayerID: h.upperLayerID,
+						layerID:      h.layerID,
+						subpath:      row.Subpath,
+					})
+					rootIno = 0
 				}
 			}
 			out[i] = mountRowToMount(row, h.commitID, h.layerID, h.upperLayerID, h.upperDirty, rootIno)
@@ -429,6 +463,17 @@ func (s *pgStore) ListMounts(ctx context.Context, volID VolumeID) ([]Mount, erro
 	})
 	if err != nil {
 		return nil, err
+	}
+	for _, c := range coldSubpaths {
+		_, resolved, err := s.resolveFuseSubpath(ctx, c.upperLayerID, c.layerID, c.subpath)
+		if err != nil {
+			if !isSubpathGoneErr(err) {
+				return nil, err
+			}
+			out[c.idx].RootIno = 0
+			continue
+		}
+		out[c.idx].RootIno = resolved
 	}
 	return out, nil
 }

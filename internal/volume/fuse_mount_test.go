@@ -653,3 +653,210 @@ func TestFuseMountLeaseExpiryAndEviction(t *testing.T) {
 		t.Fatalf("ReleaseMount(mSB): %v", err)
 	}
 }
+
+func TestFuseMountConcurrentReleaseAndColdRecoveryNoZombie(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	vol, c0, err := env.store.CreateVolume(ctx, CreateVolumeOptions{
+		Name:  "fuse-race",
+		Quota: Quota{MaxBytes: 1 << 20, MaxFiles: 100},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	if err := env.store.MarkCommitReady(ctx, vol.ID, c0.ID); err != nil {
+		t.Fatalf("MarkCommitReady: %v", err)
+	}
+
+	ps := env.store
+	for iter := 0; iter < 8; iter++ {
+		mnt, err := env.store.AcquireMount(ctx, AcquireMountOptions{
+			VolumeID:   vol.ID,
+			Branch:     "main",
+			Mode:       MountModeRW,
+			HolderKind: MountHolderFUSE,
+			HolderID:   "fuse-race-holder",
+			TTL:        30 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("iter %d AcquireMount: %v", iter, err)
+		}
+		if iter%2 == 1 {
+			if sess := ps.detachFuseSession(mnt.ID); sess != nil {
+				if err := sess.close(ctx); err != nil {
+					t.Fatalf("iter %d close cold session: %v", iter, err)
+				}
+			}
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		const readers = 6
+		for g := 0; g < readers; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for j := 0; j < 8; j++ {
+					fm, err := env.store.FuseMount(ctx, vol.ID, mnt.ID)
+					if err != nil {
+						continue
+					}
+					_, _ = fm.GetAttr(ctx, layer.RootIno)
+				}
+			}()
+		}
+
+		var releaseErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			releaseErr = env.store.ReleaseMount(ctx, mnt.ID)
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if releaseErr != nil {
+			t.Fatalf("iter %d ReleaseMount: %v", iter, releaseErr)
+		}
+		if sess := ps.getFuseSession(mnt.ID); sess != nil {
+			t.Fatalf("iter %d zombie fuseSession left in cache after ReleaseMount", iter)
+		}
+		if _, err := env.store.FuseMount(ctx, vol.ID, mnt.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("iter %d FuseMount after ReleaseMount = %v, want ErrNotFound", iter, err)
+		}
+	}
+}
+
+func TestFuseMountColdListHeartbeatReleaseAfterSubpathDeleted(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+
+	vol, c0, err := env.store.CreateVolume(ctx, CreateVolumeOptions{
+		Name:  "fuse-deleted-subpath",
+		Quota: Quota{MaxBytes: 1 << 20, MaxFiles: 100},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	if err := env.store.MarkCommitReady(ctx, vol.ID, c0.ID); err != nil {
+		t.Fatalf("MarkCommitReady(c0): %v", err)
+	}
+	if err := env.store.WriteFile(ctx, vol.ID, "main", "/app/keep.txt", []byte("hi"), WritePathOptions{Mode: 0o644}); err != nil {
+		t.Fatalf("WriteFile(/app/keep.txt): %v", err)
+	}
+	c1, err := env.store.Commit(ctx, vol.ID, "main", CommitOptions{Message: "add app"})
+	if err != nil {
+		t.Fatalf("Commit(c1): %v", err)
+	}
+	if err := env.store.MarkCommitReady(ctx, vol.ID, c1.ID); err != nil {
+		t.Fatalf("MarkCommitReady(c1): %v", err)
+	}
+
+	mRW, err := env.store.AcquireMount(ctx, AcquireMountOptions{
+		VolumeID:   vol.ID,
+		Branch:     "main",
+		Subpath:    "/",
+		Mode:       MountModeRW,
+		HolderKind: MountHolderFUSE,
+		HolderID:   "fuse-rw",
+		TTL:        30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("AcquireMount(rw): %v", err)
+	}
+	mRO, err := env.store.AcquireMount(ctx, AcquireMountOptions{
+		VolumeID:   vol.ID,
+		Branch:     "main",
+		Subpath:    "/app",
+		Mode:       MountModeRO,
+		HolderKind: MountHolderFUSE,
+		HolderID:   "fuse-ro",
+		TTL:        30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("AcquireMount(ro /app): %v", err)
+	}
+
+	fmRW, err := env.store.FuseMount(ctx, vol.ID, mRW.ID)
+	if err != nil {
+		t.Fatalf("FuseMount(rw): %v", err)
+	}
+	appAttr, err := fmRW.Lookup(ctx, layer.RootIno, "app")
+	if err != nil {
+		t.Fatalf("Lookup(app): %v", err)
+	}
+	if err := fmRW.Unlink(ctx, appAttr.Ino, "keep.txt"); err != nil {
+		t.Fatalf("Unlink(keep.txt): %v", err)
+	}
+	if err := fmRW.Rmdir(ctx, layer.RootIno, "app"); err != nil {
+		t.Fatalf("Rmdir(app): %v", err)
+	}
+	if err := fmRW.Sync(ctx); err != nil {
+		t.Fatalf("Sync(rw): %v", err)
+	}
+	if err := env.store.Close(); err != nil {
+		t.Fatalf("env.store.Close (simulate restart): %v", err)
+	}
+
+	restarted, err := New(ctx, Options{
+		DB:          env.pool,
+		Layers:      env.layers,
+		Objects:     env.objects,
+		Outbox:      env.outbox,
+		SkipMigrate: true,
+	})
+	if err != nil {
+		t.Fatalf("New(restarted): %v", err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+
+	listed, err := restarted.ListMounts(ctx, vol.ID)
+	if err != nil {
+		t.Fatalf("restarted.ListMounts after deleted subpath: %v", err)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("restarted.ListMounts len = %d, want 2", len(listed))
+	}
+	foundRO := false
+	foundRW := false
+	for _, m := range listed {
+		switch m.ID {
+		case mRO.ID:
+			foundRO = true
+			if m.Subpath != "/app" || m.RootIno != 0 {
+				t.Fatalf("deleted RO mount in ListMounts = %+v, want subpath=/app rootIno=0", m)
+			}
+		case mRW.ID:
+			foundRW = true
+			if m.Subpath != "/" || m.RootIno != layer.RootIno {
+				t.Fatalf("RW mount in ListMounts = %+v, want subpath=/ rootIno=1", m)
+			}
+		}
+	}
+	if !foundRO || !foundRW {
+		t.Fatalf("missing expected mounts in ListMounts: %+v", listed)
+	}
+
+	hbRO, err := restarted.HeartbeatMount(ctx, mRO.ID, 45*time.Second)
+	if err != nil {
+		t.Fatalf("restarted.HeartbeatMount(deleted subpath RO): %v", err)
+	}
+	if hbRO.RootIno != 0 || hbRO.Subpath != "/app" {
+		t.Fatalf("restarted.HeartbeatMount(deleted subpath RO) = %+v, want subpath=/app rootIno=0", hbRO)
+	}
+
+	if err := restarted.ReleaseMount(ctx, mRO.ID); err != nil {
+		t.Fatalf("restarted.ReleaseMount(mRO): %v", err)
+	}
+	if err := restarted.ReleaseMount(ctx, mRW.ID); err != nil {
+		t.Fatalf("restarted.ReleaseMount(mRW): %v", err)
+	}
+	afterRelease, err := restarted.ListMounts(ctx, vol.ID)
+	if err != nil || len(afterRelease) != 0 {
+		t.Fatalf("ListMounts after release = (%+v, %v), want empty", afterRelease, err)
+	}
+}

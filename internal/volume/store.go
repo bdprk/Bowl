@@ -289,8 +289,9 @@ type pgStore struct {
 	buildMu    sync.Mutex
 	buildLocks map[layer.LayerID]*buildLockEntry
 
-	fuseMu     sync.RWMutex
-	fuseMounts map[MountID]*fuseSession
+	fuseLifecycleMu sync.Mutex
+	fuseMu          sync.RWMutex
+	fuseMounts      map[MountID]*fuseSession
 }
 
 func Migrate(ctx context.Context, db *pgxpool.Pool) error {
@@ -379,6 +380,7 @@ func (s *pgStore) Close() error {
 		}
 	}
 
+	s.fuseLifecycleMu.Lock()
 	s.fuseMu.Lock()
 	sessions := make([]*fuseSession, 0, len(s.fuseMounts))
 	for id, sess := range s.fuseMounts {
@@ -392,6 +394,7 @@ func (s *pgStore) Close() error {
 	for _, sess := range sessions {
 		recordErr(sess.close(closeCtx))
 	}
+	s.fuseLifecycleMu.Unlock()
 
 	if s.imgCache != nil {
 		recordErr(s.imgCache.Close())
