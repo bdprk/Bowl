@@ -237,17 +237,21 @@ type mockVolumeStore struct {
 	mergeErr         error
 	diffEntries      []layer.DiffEntry
 	forceErr         error
+	fuseMounts       map[volume.MountID]*mockFuseMount
+	lastAcquireOpts  volume.AcquireMountOptions
+	lastHeartbeatTTL time.Duration
 }
 
 func newMockVolumeStore() *mockVolumeStore {
 	return &mockVolumeStore{
-		volumes:   make(map[volume.VolumeID]volume.Volume),
-		branches:  make(map[volume.VolumeID]map[string]volume.Branch),
-		commits:   make(map[volume.VolumeID]map[volume.CommitID]volume.Commit),
-		tags:      make(map[volume.VolumeID]map[string]volume.Tag),
-		mounts:    make(map[volume.VolumeID][]volume.Mount),
-		files:     make(map[string][]byte),
-		fileModes: make(map[string]uint32),
+		volumes:    make(map[volume.VolumeID]volume.Volume),
+		branches:   make(map[volume.VolumeID]map[string]volume.Branch),
+		commits:    make(map[volume.VolumeID]map[volume.CommitID]volume.Commit),
+		tags:       make(map[volume.VolumeID]map[string]volume.Tag),
+		mounts:     make(map[volume.VolumeID][]volume.Mount),
+		files:      make(map[string][]byte),
+		fileModes:  make(map[string]uint32),
+		fuseMounts: make(map[volume.MountID]*mockFuseMount),
 	}
 }
 
@@ -787,6 +791,675 @@ func (m *mockVolumeStore) ListMounts(_ context.Context, volID volume.VolumeID) (
 
 func (m *mockVolumeStore) OpenBlockMount(_ context.Context, _ volume.AcquireMountOptions) (*volume.BlockMount, error) {
 	return nil, nil
+}
+
+func (m *mockVolumeStore) AcquireMount(_ context.Context, opts volume.AcquireMountOptions) (volume.Mount, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastAcquireOpts = opts
+	if m.forceErr != nil {
+		return volume.Mount{}, m.forceErr
+	}
+	if _, ok := m.volumes[opts.VolumeID]; !ok {
+		return volume.Mount{}, volume.ErrNotFound
+	}
+	br, ok := m.branches[opts.VolumeID][opts.Branch]
+	if !ok {
+		return volume.Mount{}, volume.ErrNotFound
+	}
+	if opts.Mode != volume.MountModeRO && opts.Mode != volume.MountModeRW {
+		return volume.Mount{}, fmt.Errorf("%w: invalid mount mode %q", volume.ErrInvalidInput, opts.Mode)
+	}
+	if opts.HolderID == "" {
+		return volume.Mount{}, fmt.Errorf("%w: holder_id required", volume.ErrInvalidInput)
+	}
+	ttl := opts.TTL
+	if ttl == 0 {
+		ttl = volume.DefaultMountTTL
+	}
+	subpath := opts.Subpath
+	if subpath == "" {
+		subpath = "/"
+	}
+	rootIno := layer.RootIno
+	if subpath != "/" {
+		rootIno = 50
+	}
+	now := time.Now().UTC()
+	id := volume.MountID(m.nextID("mnt"))
+	mnt := volume.Mount{
+		ID:           id,
+		VolumeID:     opts.VolumeID,
+		Branch:       opts.Branch,
+		CommitID:     br.CommitID,
+		LayerID:      "layer-base",
+		UpperLayerID: br.UpperLayerID,
+		UpperDirty:   br.UpperDirty,
+		Mode:         opts.Mode,
+		HolderKind:   opts.HolderKind,
+		HolderID:     opts.HolderID,
+		Subpath:      subpath,
+		RootIno:      rootIno,
+		CreatedAt:    now,
+		HeartbeatAt:  now,
+		ExpiresAt:    now.Add(ttl),
+	}
+	m.mounts[opts.VolumeID] = append(m.mounts[opts.VolumeID], mnt)
+	if opts.HolderKind == volume.MountHolderFUSE {
+		fm := newMockFuseMount(opts.VolumeID, subpath, rootIno, opts.Mode == volume.MountModeRO)
+		m.fuseMounts[id] = fm
+	}
+	return mnt, nil
+}
+
+func (m *mockVolumeStore) HeartbeatMount(_ context.Context, id volume.MountID, ttl time.Duration) (volume.Mount, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastHeartbeatTTL = ttl
+	if ttl <= 0 {
+		return volume.Mount{}, fmt.Errorf("%w: TTL must be positive", volume.ErrInvalidInput)
+	}
+	now := time.Now().UTC()
+	for volID, list := range m.mounts {
+		for i, item := range list {
+			if item.ID == id {
+				item.HeartbeatAt = now
+				item.ExpiresAt = now.Add(ttl)
+				list[i] = item
+				m.mounts[volID] = list
+				return item, nil
+			}
+		}
+	}
+	return volume.Mount{}, volume.ErrNotFound
+}
+
+func (m *mockVolumeStore) ReleaseMount(_ context.Context, id volume.MountID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.fuseMounts, id)
+	for volID, list := range m.mounts {
+		for i, item := range list {
+			if item.ID == id {
+				m.mounts[volID] = append(list[:i], list[i+1:]...)
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (m *mockVolumeStore) FuseMount(_ context.Context, volID volume.VolumeID, id volume.MountID) (volume.FuseMount, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	fm, ok := m.fuseMounts[id]
+	if !ok || fm.volID != volID {
+		return nil, volume.ErrNotFound
+	}
+	return fm, nil
+}
+
+type mockFuseInode struct {
+	attr    layer.Attr
+	data    []byte
+	target  string
+	entries map[string]layer.Ino
+	xattrs  map[string][]byte
+}
+
+type mockFuseMount struct {
+	mu       sync.Mutex
+	volID    volume.VolumeID
+	subpath  string
+	rootIno  layer.Ino
+	readOnly bool
+	nextIno  layer.Ino
+	inodes   map[layer.Ino]*mockFuseInode
+	quota    volume.Quota
+	usage    volume.Usage
+	syncs    int
+	nextErr  error
+}
+
+func newMockFuseMount(volID volume.VolumeID, subpath string, rootIno layer.Ino, readOnly bool) *mockFuseMount {
+	now := time.Now().UTC()
+	root := &mockFuseInode{
+		attr: layer.Attr{
+			Ino:   rootIno,
+			Kind:  layer.KindDir,
+			Mode:  0o755,
+			Nlink: 2,
+			Atime: now,
+			Mtime: now,
+			Ctime: now,
+		},
+		entries: make(map[string]layer.Ino),
+		xattrs:  make(map[string][]byte),
+	}
+	return &mockFuseMount{
+		volID:    volID,
+		subpath:  subpath,
+		rootIno:  rootIno,
+		readOnly: readOnly,
+		nextIno:  rootIno + 1,
+		inodes:   map[layer.Ino]*mockFuseInode{rootIno: root},
+		quota:    volume.Quota{MaxBytes: 10 << 20, MaxFiles: 1000},
+		usage:    volume.Usage{Bytes: 4096, Files: 1},
+	}
+}
+
+func (f *mockFuseMount) popErrLocked() error {
+	err := f.nextErr
+	f.nextErr = nil
+	return err
+}
+
+func (f *mockFuseMount) RootIno() layer.Ino { return f.rootIno }
+func (f *mockFuseMount) Subpath() string    { return f.subpath }
+
+func (f *mockFuseMount) StatFS(_ context.Context) (volume.Quota, volume.Usage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return volume.Quota{}, volume.Usage{}, err
+	}
+	return f.quota, f.usage, nil
+}
+
+func (f *mockFuseMount) Lookup(_ context.Context, dirIno layer.Ino, name string) (layer.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return layer.Attr{}, err
+	}
+	if err := layer.ValidateEntryName(name); err != nil {
+		return layer.Attr{}, err
+	}
+	dir, ok := f.inodes[dirIno]
+	if !ok {
+		return layer.Attr{}, layer.ErrNotFound
+	}
+	if dir.attr.Kind != layer.KindDir {
+		return layer.Attr{}, layer.ErrNotDir
+	}
+	childIno, ok := dir.entries[name]
+	if !ok {
+		return layer.Attr{}, layer.ErrNotFound
+	}
+	return f.inodes[childIno].attr, nil
+}
+
+func (f *mockFuseMount) GetAttr(_ context.Context, ino layer.Ino) (layer.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return layer.Attr{}, err
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return layer.Attr{}, layer.ErrNotFound
+	}
+	return node.attr, nil
+}
+
+func (f *mockFuseMount) SetAttr(_ context.Context, ino layer.Ino, input layer.SetAttrInput, size *int64) (layer.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return layer.Attr{}, err
+	}
+	if f.readOnly {
+		return layer.Attr{}, volume.ErrReadOnly
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return layer.Attr{}, layer.ErrNotFound
+	}
+	if input.Mode != nil {
+		node.attr.Mode = *input.Mode
+	}
+	if input.UID != nil {
+		node.attr.UID = *input.UID
+	}
+	if input.GID != nil {
+		node.attr.GID = *input.GID
+	}
+	if input.Rdev != nil {
+		node.attr.Rdev = *input.Rdev
+	}
+	if input.Atime != nil {
+		node.attr.Atime = input.Atime.UTC()
+	}
+	if input.Mtime != nil {
+		node.attr.Mtime = input.Mtime.UTC()
+	}
+	if input.Ctime != nil {
+		node.attr.Ctime = input.Ctime.UTC()
+	}
+	if size != nil {
+		if node.attr.Kind == layer.KindDir {
+			return layer.Attr{}, layer.ErrIsDir
+		}
+		if *size < 0 {
+			return layer.Attr{}, layer.ErrInvalidInput
+		}
+		if int64(len(node.data)) > *size {
+			node.data = node.data[:*size]
+		} else if int64(len(node.data)) < *size {
+			padded := make([]byte, *size)
+			copy(padded, node.data)
+			node.data = padded
+		}
+		node.attr.Size = *size
+	}
+	return node.attr, nil
+}
+
+func (f *mockFuseMount) ReadDir(_ context.Context, dirIno layer.Ino) ([]layer.DirEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return nil, err
+	}
+	dir, ok := f.inodes[dirIno]
+	if !ok {
+		return nil, layer.ErrNotFound
+	}
+	if dir.attr.Kind != layer.KindDir {
+		return nil, layer.ErrNotDir
+	}
+	names := make([]string, 0, len(dir.entries))
+	for name := range dir.entries {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	out := make([]layer.DirEntry, 0, len(names))
+	for _, name := range names {
+		ino := dir.entries[name]
+		out = append(out, layer.DirEntry{
+			Name: name,
+			Ino:  ino,
+			Kind: f.inodes[ino].attr.Kind,
+		})
+	}
+	return out, nil
+}
+
+func (f *mockFuseMount) ReadLink(_ context.Context, ino layer.Ino) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return "", err
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return "", layer.ErrNotFound
+	}
+	if node.attr.Kind != layer.KindSymlink {
+		return "", layer.ErrNotSymlink
+	}
+	return node.target, nil
+}
+
+func (f *mockFuseMount) createEntryLocked(dirIno layer.Ino, name string, kind layer.Kind, target string, meta layer.CreateMeta) (layer.Attr, error) {
+	if f.readOnly {
+		return layer.Attr{}, volume.ErrReadOnly
+	}
+	if err := layer.ValidateEntryName(name); err != nil {
+		return layer.Attr{}, err
+	}
+	dir, ok := f.inodes[dirIno]
+	if !ok {
+		return layer.Attr{}, layer.ErrNotFound
+	}
+	if dir.attr.Kind != layer.KindDir {
+		return layer.Attr{}, layer.ErrNotDir
+	}
+	if _, exists := dir.entries[name]; exists {
+		return layer.Attr{}, layer.ErrAlreadyExists
+	}
+	ino := f.nextIno
+	f.nextIno++
+	now := time.Now().UTC()
+	nlink := uint32(1)
+	if kind == layer.KindDir {
+		nlink = 2
+	}
+	node := &mockFuseInode{
+		attr: layer.Attr{
+			Ino:   ino,
+			Kind:  kind,
+			Mode:  meta.Mode,
+			UID:   meta.UID,
+			GID:   meta.GID,
+			Nlink: nlink,
+			Size:  int64(len(target)),
+			Rdev:  meta.Rdev,
+			Atime: now,
+			Mtime: now,
+			Ctime: now,
+		},
+		target:  target,
+		entries: make(map[string]layer.Ino),
+		xattrs:  make(map[string][]byte),
+	}
+	f.inodes[ino] = node
+	dir.entries[name] = ino
+	f.usage.Files++
+	return node.attr, nil
+}
+
+func (f *mockFuseMount) CreateFile(_ context.Context, dirIno layer.Ino, name string, meta layer.CreateMeta) (layer.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return layer.Attr{}, err
+	}
+	return f.createEntryLocked(dirIno, name, layer.KindRegular, "", meta)
+}
+
+func (f *mockFuseMount) Mkdir(_ context.Context, dirIno layer.Ino, name string, meta layer.CreateMeta) (layer.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return layer.Attr{}, err
+	}
+	return f.createEntryLocked(dirIno, name, layer.KindDir, "", meta)
+}
+
+func (f *mockFuseMount) Symlink(_ context.Context, dirIno layer.Ino, name, target string, meta layer.CreateMeta) (layer.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return layer.Attr{}, err
+	}
+	return f.createEntryLocked(dirIno, name, layer.KindSymlink, target, meta)
+}
+
+func (f *mockFuseMount) Mknod(_ context.Context, dirIno layer.Ino, name string, kind layer.Kind, meta layer.CreateMeta) (layer.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return layer.Attr{}, err
+	}
+	if !kind.IsSpecial() {
+		return layer.Attr{}, fmt.Errorf("%w: mknod requires special kind", layer.ErrInvalidInput)
+	}
+	return f.createEntryLocked(dirIno, name, kind, "", meta)
+}
+
+func (f *mockFuseMount) Link(_ context.Context, dirIno layer.Ino, name string, targetIno layer.Ino) (layer.Attr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return layer.Attr{}, err
+	}
+	if f.readOnly {
+		return layer.Attr{}, volume.ErrReadOnly
+	}
+	dir, ok := f.inodes[dirIno]
+	if !ok {
+		return layer.Attr{}, layer.ErrNotFound
+	}
+	if dir.attr.Kind != layer.KindDir {
+		return layer.Attr{}, layer.ErrNotDir
+	}
+	target, ok := f.inodes[targetIno]
+	if !ok {
+		return layer.Attr{}, layer.ErrNotFound
+	}
+	if target.attr.Kind == layer.KindDir {
+		return layer.Attr{}, layer.ErrIsDir
+	}
+	if _, exists := dir.entries[name]; exists {
+		return layer.Attr{}, layer.ErrAlreadyExists
+	}
+	dir.entries[name] = targetIno
+	target.attr.Nlink++
+	return target.attr, nil
+}
+
+func (f *mockFuseMount) Unlink(_ context.Context, dirIno layer.Ino, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return err
+	}
+	if f.readOnly {
+		return volume.ErrReadOnly
+	}
+	dir, ok := f.inodes[dirIno]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	childIno, ok := dir.entries[name]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	if f.inodes[childIno].attr.Kind == layer.KindDir {
+		return layer.ErrIsDir
+	}
+	delete(dir.entries, name)
+	if f.inodes[childIno].attr.Nlink > 1 {
+		f.inodes[childIno].attr.Nlink--
+	} else {
+		delete(f.inodes, childIno)
+	}
+	return nil
+}
+
+func (f *mockFuseMount) Rmdir(_ context.Context, dirIno layer.Ino, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return err
+	}
+	if f.readOnly {
+		return volume.ErrReadOnly
+	}
+	dir, ok := f.inodes[dirIno]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	childIno, ok := dir.entries[name]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	child := f.inodes[childIno]
+	if child.attr.Kind != layer.KindDir {
+		return layer.ErrNotDir
+	}
+	if len(child.entries) > 0 {
+		return layer.ErrNotEmpty
+	}
+	delete(dir.entries, name)
+	delete(f.inodes, childIno)
+	return nil
+}
+
+func (f *mockFuseMount) Rename(_ context.Context, oldDirIno layer.Ino, oldName string, newDirIno layer.Ino, newName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return err
+	}
+	if f.readOnly {
+		return volume.ErrReadOnly
+	}
+	oldDir, ok := f.inodes[oldDirIno]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	newDir, ok := f.inodes[newDirIno]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	ino, ok := oldDir.entries[oldName]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	delete(oldDir.entries, oldName)
+	newDir.entries[newName] = ino
+	return nil
+}
+
+func (f *mockFuseMount) ReadAt(_ context.Context, ino layer.Ino, dst []byte, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return 0, err
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return 0, layer.ErrNotFound
+	}
+	if node.attr.Kind == layer.KindDir {
+		return 0, layer.ErrIsDir
+	}
+	if node.attr.Kind != layer.KindRegular {
+		return 0, layer.ErrNotRegular
+	}
+	if off < 0 {
+		return 0, layer.ErrOutOfRange
+	}
+	if off >= int64(len(node.data)) {
+		return 0, io.EOF
+	}
+	n := copy(dst, node.data[off:])
+	if n < len(dst) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (f *mockFuseMount) WriteAt(_ context.Context, ino layer.Ino, src io.Reader, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return 0, err
+	}
+	if f.readOnly {
+		return 0, volume.ErrReadOnly
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return 0, layer.ErrNotFound
+	}
+	if node.attr.Kind == layer.KindDir {
+		return 0, layer.ErrIsDir
+	}
+	if node.attr.Kind != layer.KindRegular {
+		return 0, layer.ErrNotRegular
+	}
+	data, err := io.ReadAll(src)
+	if err != nil {
+		return 0, err
+	}
+	end := int(off) + len(data)
+	if end > len(node.data) {
+		grown := make([]byte, end)
+		copy(grown, node.data)
+		node.data = grown
+	}
+	copy(node.data[off:], data)
+	node.attr.Size = int64(len(node.data))
+	return len(data), nil
+}
+
+func (f *mockFuseMount) GetXattr(_ context.Context, ino layer.Ino, name string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return nil, err
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return nil, layer.ErrNotFound
+	}
+	v, ok := node.xattrs[name]
+	if !ok {
+		return nil, layer.ErrXattrNotFound
+	}
+	return slices.Clone(v), nil
+}
+
+func (f *mockFuseMount) ListXattr(_ context.Context, ino layer.Ino) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return nil, err
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return nil, layer.ErrNotFound
+	}
+	names := make([]string, 0, len(node.xattrs))
+	for name := range node.xattrs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+func (f *mockFuseMount) SetXattr(_ context.Context, ino layer.Ino, name string, value []byte, flags int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return err
+	}
+	if f.readOnly {
+		return volume.ErrReadOnly
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	_, exists := node.xattrs[name]
+	switch flags {
+	case 0:
+	case layer.XattrCreate:
+		if exists {
+			return layer.ErrAlreadyExists
+		}
+	case layer.XattrReplace:
+		if !exists {
+			return layer.ErrXattrNotFound
+		}
+	default:
+		return layer.ErrInvalidInput
+	}
+	node.xattrs[name] = slices.Clone(value)
+	return nil
+}
+
+func (f *mockFuseMount) RemoveXattr(_ context.Context, ino layer.Ino, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return err
+	}
+	if f.readOnly {
+		return volume.ErrReadOnly
+	}
+	node, ok := f.inodes[ino]
+	if !ok {
+		return layer.ErrNotFound
+	}
+	if _, exists := node.xattrs[name]; !exists {
+		return layer.ErrXattrNotFound
+	}
+	delete(node.xattrs, name)
+	return nil
+}
+
+func (f *mockFuseMount) Sync(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.popErrLocked(); err != nil {
+		return err
+	}
+	f.syncs++
+	return nil
 }
 
 type mockEgressManager struct {
@@ -1902,50 +2575,389 @@ func TestErrorMappingCoverage(t *testing.T) {
 		err        error
 		wantStatus int
 		wantCode   string
+		wantErrno  string
 	}{
-		{"invalid_input_oci", oci.ErrInvalidInput, http.StatusBadRequest, api.CodeInvalidInput},
-		{"invalid_ref", oci.ErrInvalidReference, http.StatusBadRequest, api.CodeInvalidInput},
-		{"invalid_image", oci.ErrInvalidImage, http.StatusBadRequest, api.CodeInvalidInput},
-		{"volume_kind_mismatch", sandbox.ErrVolumeKindMismatch, http.StatusBadRequest, api.CodeInvalidInput},
-		{"not_dir", layer.ErrNotDir, http.StatusBadRequest, api.CodeInvalidInput},
-		{"is_dir", layer.ErrIsDir, http.StatusBadRequest, api.CodeInvalidInput},
-		{"not_regular", layer.ErrNotRegular, http.StatusBadRequest, api.CodeInvalidInput},
-		{"forbidden_port", ingress.ErrForbiddenPort, http.StatusBadRequest, api.CodeInvalidInput},
-		{"invalid_host", ingress.ErrInvalidHost, http.StatusBadRequest, api.CodeInvalidInput},
-		{"read_only_vol", volume.ErrReadOnly, http.StatusForbidden, api.CodeForbidden},
-		{"protected_branch", volume.ErrProtectedBranch, http.StatusForbidden, api.CodeForbidden},
-		{"policy_denied", egress.ErrPolicyDenied, http.StatusForbidden, api.CodeForbidden},
-		{"private_ip_blocked", egress.ErrPrivateIPBlocked, http.StatusForbidden, api.CodeForbidden},
-		{"not_found_vol", volume.ErrNotFound, http.StatusNotFound, api.CodeNotFound},
-		{"platform_not_found", oci.ErrPlatformNotFound, http.StatusNotFound, api.CodeNotFound},
-		{"not_found_task", task.ErrNotFound, http.StatusNotFound, api.CodeNotFound},
-		{"already_exists", volume.ErrAlreadyExists, http.StatusConflict, api.CodeAlreadyExists},
-		{"conflict_error", &volume.ConflictError{Conflicts: []volume.Conflict{{Path: "/x", Reason: volume.ConflictBothAdded}}}, http.StatusConflict, api.CodeConflict},
-		{"upper_dirty", volume.ErrUpperDirty, http.StatusConflict, api.CodeConflict},
-		{"mount_active", volume.ErrMountActive, http.StatusConflict, api.CodeMountActive},
-		{"image_in_use", oci.ErrImageInUse, http.StatusConflict, api.CodeConflict},
-		{"not_empty", layer.ErrNotEmpty, http.StatusConflict, api.CodeConflict},
-		{"not_running", sandbox.ErrNotRunning, http.StatusConflict, api.CodeNotRunning},
-		{"commit_not_ready", volume.ErrCommitNotReady, http.StatusConflict, api.CodeCommitNotReady},
-		{"quota_exceeded", volume.ErrQuotaExceeded, http.StatusRequestEntityTooLarge, api.CodeQuotaExceeded},
-		{"commit_failed", volume.ErrCommitFailed, http.StatusUnprocessableEntity, api.CodeCommitFailed},
-		{"digest_mismatch", oci.ErrDigestMismatch, http.StatusUnprocessableEntity, api.CodeIntegrityMismatch},
-		{"integrity_mismatch", volume.ErrIntegrityMismatch, http.StatusUnprocessableEntity, api.CodeIntegrityMismatch},
-		{"unsupported", egress.ErrUnsupported, http.StatusNotImplemented, api.CodeUnsupported},
-		{"registry_err", oci.ErrRegistry, http.StatusBadGateway, api.CodeUpstreamError},
-		{"vmm_api_failed", vmm.ErrAPIFailed, http.StatusBadGateway, api.CodeUpstreamError},
-		{"ingress_handshake", sandbox.ErrIngressHandshake, http.StatusBadGateway, api.CodeUpstreamError},
-		{"unknown_internal", errors.New("boom"), http.StatusInternalServerError, api.CodeInternal},
+		{"invalid_input_oci", oci.ErrInvalidInput, http.StatusBadRequest, api.CodeInvalidInput, ""},
+		{"invalid_ref", oci.ErrInvalidReference, http.StatusBadRequest, api.CodeInvalidInput, ""},
+		{"invalid_image", oci.ErrInvalidImage, http.StatusBadRequest, api.CodeInvalidInput, ""},
+		{"volume_kind_mismatch", sandbox.ErrVolumeKindMismatch, http.StatusBadRequest, api.CodeInvalidInput, ""},
+		{"not_dir", layer.ErrNotDir, http.StatusBadRequest, api.CodeInvalidInput, "ENOTDIR"},
+		{"is_dir", layer.ErrIsDir, http.StatusBadRequest, api.CodeInvalidInput, "EISDIR"},
+		{"not_regular", layer.ErrNotRegular, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL"},
+		{"not_symlink", layer.ErrNotSymlink, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL"},
+		{"out_of_range", layer.ErrOutOfRange, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL"},
+		{"loop", layer.ErrLoop, http.StatusBadRequest, api.CodeInvalidInput, "ELOOP"},
+		{"name_too_long_bare", layer.ErrNameTooLong, http.StatusBadRequest, api.CodeInvalidInput, "ENAMETOOLONG"},
+		{"name_too_long_wrapped", fmt.Errorf("%w: %w", volume.ErrInvalidInput, fmt.Errorf("%w: %w", layer.ErrNameTooLong, layer.ErrInvalidInput)), http.StatusBadRequest, api.CodeInvalidInput, "ENAMETOOLONG"},
+		{"invalid_input_layer", layer.ErrInvalidInput, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL"},
+		{"invalid_input_vol", volume.ErrInvalidInput, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL"},
+		{"forbidden_port", ingress.ErrForbiddenPort, http.StatusBadRequest, api.CodeInvalidInput, ""},
+		{"invalid_host", ingress.ErrInvalidHost, http.StatusBadRequest, api.CodeInvalidInput, ""},
+		{"read_only_vol", volume.ErrReadOnly, http.StatusForbidden, api.CodeForbidden, "EROFS"},
+		{"read_only_layer", layer.ErrReadOnly, http.StatusForbidden, api.CodeForbidden, "EROFS"},
+		{"protected_branch", volume.ErrProtectedBranch, http.StatusForbidden, api.CodeForbidden, ""},
+		{"policy_denied", egress.ErrPolicyDenied, http.StatusForbidden, api.CodeForbidden, ""},
+		{"private_ip_blocked", egress.ErrPrivateIPBlocked, http.StatusForbidden, api.CodeForbidden, ""},
+		{"not_found_vol", volume.ErrNotFound, http.StatusNotFound, api.CodeNotFound, "ENOENT"},
+		{"not_found_layer", layer.ErrNotFound, http.StatusNotFound, api.CodeNotFound, "ENOENT"},
+		{"xattr_not_found", layer.ErrXattrNotFound, http.StatusNotFound, api.CodeNotFound, "ENODATA"},
+		{"xattr_not_found_wrapped", fmt.Errorf("%w: %w", layer.ErrXattrNotFound, layer.ErrNotFound), http.StatusNotFound, api.CodeNotFound, "ENODATA"},
+		{"platform_not_found", oci.ErrPlatformNotFound, http.StatusNotFound, api.CodeNotFound, ""},
+		{"not_found_task", task.ErrNotFound, http.StatusNotFound, api.CodeNotFound, ""},
+		{"already_exists", volume.ErrAlreadyExists, http.StatusConflict, api.CodeAlreadyExists, "EEXIST"},
+		{"already_exists_layer", layer.ErrAlreadyExists, http.StatusConflict, api.CodeAlreadyExists, "EEXIST"},
+		{"conflict_error", &volume.ConflictError{Conflicts: []volume.Conflict{{Path: "/x", Reason: volume.ConflictBothAdded}}}, http.StatusConflict, api.CodeConflict, ""},
+		{"upper_dirty", volume.ErrUpperDirty, http.StatusConflict, api.CodeConflict, ""},
+		{"mount_active", volume.ErrMountActive, http.StatusConflict, api.CodeMountActive, ""},
+		{"image_in_use", oci.ErrImageInUse, http.StatusConflict, api.CodeConflict, ""},
+		{"not_empty", layer.ErrNotEmpty, http.StatusConflict, api.CodeConflict, "ENOTEMPTY"},
+		{"not_running", sandbox.ErrNotRunning, http.StatusConflict, api.CodeNotRunning, ""},
+		{"commit_not_ready", volume.ErrCommitNotReady, http.StatusConflict, api.CodeCommitNotReady, ""},
+		{"quota_exceeded", volume.ErrQuotaExceeded, http.StatusRequestEntityTooLarge, api.CodeQuotaExceeded, "EDQUOT"},
+		{"commit_failed", volume.ErrCommitFailed, http.StatusUnprocessableEntity, api.CodeCommitFailed, ""},
+		{"digest_mismatch", oci.ErrDigestMismatch, http.StatusUnprocessableEntity, api.CodeIntegrityMismatch, ""},
+		{"integrity_mismatch", volume.ErrIntegrityMismatch, http.StatusUnprocessableEntity, api.CodeIntegrityMismatch, ""},
+		{"unsupported", egress.ErrUnsupported, http.StatusNotImplemented, api.CodeUnsupported, ""},
+		{"registry_err", oci.ErrRegistry, http.StatusBadGateway, api.CodeUpstreamError, ""},
+		{"vmm_api_failed", vmm.ErrAPIFailed, http.StatusBadGateway, api.CodeUpstreamError, ""},
+		{"ingress_handshake", sandbox.ErrIngressHandshake, http.StatusBadGateway, api.CodeUpstreamError, ""},
+		{"unknown_internal", errors.New("boom"), http.StatusInternalServerError, api.CodeInternal, ""},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			status, body := mapError(tc.err)
-			if status != tc.wantStatus || body.Code != tc.wantCode {
-				t.Fatalf("mapError(%v) = (%d, %q), want (%d, %q)", tc.err, status, body.Code, tc.wantStatus, tc.wantCode)
+			if status != tc.wantStatus || body.Code != tc.wantCode || body.Errno != tc.wantErrno {
+				t.Fatalf("mapError(%v) = (%d, %q, errno=%q), want (%d, %q, errno=%q)", tc.err, status, body.Code, body.Errno, tc.wantStatus, tc.wantCode, tc.wantErrno)
 			}
 		})
 	}
+}
+
+func TestFuseMountRoutesLifecycleAndErrors(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	volA, err := h.tcpClient.CreateVolume(ctx, api.CreateVolumeRequest{
+		ID:            "vol-fuse-a",
+		Name:          "fuse-a",
+		DefaultBranch: "trunk",
+	}, true)
+	if err != nil {
+		t.Fatalf("CreateVolume A: %v", err)
+	}
+	volB, err := h.tcpClient.CreateVolume(ctx, api.CreateVolumeRequest{
+		ID:   "vol-fuse-b",
+		Name: "fuse-b",
+	}, true)
+	if err != nil {
+		t.Fatalf("CreateVolume B: %v", err)
+	}
+
+	assertAPIError := func(t *testing.T, op string, err error, wantStatus int, wantCode, wantErrno string) {
+		t.Helper()
+		var ae *client.APIError
+		if !errors.As(err, &ae) {
+			t.Fatalf("%s: expected APIError, got %v", op, err)
+		}
+		if ae.StatusCode != wantStatus || ae.Code != wantCode || ae.Errno != wantErrno {
+			t.Fatalf("%s: got status=%d code=%q errno=%q, want status=%d code=%q errno=%q (msg=%q)",
+				op, ae.StatusCode, ae.Code, ae.Errno, wantStatus, wantCode, wantErrno, ae.Message)
+		}
+	}
+
+	_, err = h.tcpClient.AcquireMount(ctx, volA.Volume.ID, api.AcquireMountRequest{
+		Mode:       "rw",
+		HolderID:   "host:1",
+		TTLSeconds: -5,
+	})
+	assertAPIError(t, "AcquireMount negative ttl", err, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL")
+
+	mnt, err := h.tcpClient.AcquireMount(ctx, volA.Volume.ID, api.AcquireMountRequest{
+		Subpath:    "/work",
+		Mode:       "rw",
+		HolderID:   "host:100",
+		TTLSeconds: 60,
+	})
+	if err != nil {
+		t.Fatalf("AcquireMount default branch/holder: %v", err)
+	}
+	if mnt.Branch != "trunk" || mnt.HolderKind != string(volume.MountHolderFUSE) || mnt.Subpath != "/work" || mnt.RootIno != 50 {
+		t.Fatalf("unexpected mount info: %+v", mnt)
+	}
+	if h.volumes.lastAcquireOpts.Branch != "trunk" || h.volumes.lastAcquireOpts.HolderKind != volume.MountHolderFUSE {
+		t.Fatalf("unexpected acquire opts: %+v", h.volumes.lastAcquireOpts)
+	}
+
+	mounts, err := h.tcpClient.ListMounts(ctx, volA.Volume.ID)
+	if err != nil || len(mounts) != 1 || mounts[0].Subpath != "/work" || mounts[0].RootIno != 50 {
+		t.Fatalf("ListMounts: %+v err=%v", mounts, err)
+	}
+
+	err = h.tcpClient.WriteFile(ctx, volA.Volume.ID, "trunk", "/blocked.txt", 0o644, strings.NewReader("x"))
+	var mountActiveErr *client.APIError
+	if !errors.As(err, &mountActiveErr) || mountActiveErr.StatusCode != http.StatusConflict || mountActiveErr.Code != api.CodeMountActive {
+		t.Fatalf("WriteFile with FUSE rw mount: got %v", err)
+	}
+	if !strings.Contains(mountActiveErr.Message, "unmount fuse holder first") || strings.Contains(mountActiveErr.Message, "sandbox commit") {
+		t.Fatalf("unexpected FUSE mount_active message: %q", mountActiveErr.Message)
+	}
+
+	hb, err := h.tcpClient.HeartbeatMount(ctx, volA.Volume.ID, mnt.ID, api.HeartbeatMountRequest{})
+	if err != nil {
+		t.Fatalf("HeartbeatMount default ttl: %v", err)
+	}
+	if hb.ID != mnt.ID || hb.Subpath != "/work" || hb.RootIno != 50 {
+		t.Fatalf("unexpected heartbeat info: %+v", hb)
+	}
+	if h.volumes.lastHeartbeatTTL != volume.DefaultMountTTL {
+		t.Fatalf("HeartbeatMount default TTL = %v, want %v", h.volumes.lastHeartbeatTTL, volume.DefaultMountTTL)
+	}
+
+	_, err = h.tcpClient.HeartbeatMount(ctx, volA.Volume.ID, mnt.ID, api.HeartbeatMountRequest{TTLSeconds: 90})
+	if err != nil {
+		t.Fatalf("HeartbeatMount 90s: %v", err)
+	}
+	if h.volumes.lastHeartbeatTTL != 90*time.Second {
+		t.Fatalf("HeartbeatMount TTL = %v, want 90s", h.volumes.lastHeartbeatTTL)
+	}
+
+	_, err = h.tcpClient.HeartbeatMount(ctx, volB.Volume.ID, mnt.ID, api.HeartbeatMountRequest{TTLSeconds: 60})
+	assertAPIError(t, "HeartbeatMount cross-volume", err, http.StatusNotFound, api.CodeNotFound, "ENOENT")
+
+	err = h.tcpClient.ReleaseMount(ctx, volB.Volume.ID, mnt.ID)
+	assertAPIError(t, "ReleaseMount cross-volume", err, http.StatusNotFound, api.CodeNotFound, "ENOENT")
+
+	_, err = h.tcpClient.MountStatFS(ctx, volB.Volume.ID, mnt.ID)
+	assertAPIError(t, "MountStatFS cross-volume", err, http.StatusNotFound, api.CodeNotFound, "ENOENT")
+
+	st, err := h.tcpClient.MountStatFS(ctx, volA.Volume.ID, mnt.ID)
+	if err != nil {
+		t.Fatalf("MountStatFS: %v", err)
+	}
+	if st.BlockSize != 4096 || st.MaxNameLen != layer.MaxEntryNameLength || st.Quota.MaxBytes != 10<<20 || st.Usage.Bytes != 4096 {
+		t.Fatalf("unexpected StatFS: %+v", st)
+	}
+
+	rootIno := mnt.RootIno
+	fileAttr, err := h.tcpClient.MountCreate(ctx, volA.Volume.ID, mnt.ID, api.MountCreateRequest{
+		DirIno: rootIno,
+		Name:   "data.bin",
+		Mode:   0o640,
+		UID:    1000,
+		GID:    1001,
+	})
+	if err != nil || fileAttr.Kind != "regular" || fileAttr.Mode != 0o640 || fileAttr.UID != 1000 || fileAttr.GID != 1001 {
+		t.Fatalf("MountCreate: %+v err=%v", fileAttr, err)
+	}
+
+	looked, err := h.tcpClient.MountLookup(ctx, volA.Volume.ID, mnt.ID, rootIno, "data.bin")
+	if err != nil || looked.Ino != fileAttr.Ino {
+		t.Fatalf("MountLookup: %+v err=%v", looked, err)
+	}
+
+	gotAttr, err := h.tcpClient.MountGetAttr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino)
+	if err != nil || gotAttr.Ino != fileAttr.Ino {
+		t.Fatalf("MountGetAttr: %+v err=%v", gotAttr, err)
+	}
+
+	dirAttr, err := h.tcpClient.MountMkdir(ctx, volA.Volume.ID, mnt.ID, api.MountCreateRequest{
+		DirIno: rootIno,
+		Name:   "sub",
+		Mode:   0o755,
+	})
+	if err != nil || dirAttr.Kind != "dir" {
+		t.Fatalf("MountMkdir: %+v err=%v", dirAttr, err)
+	}
+
+	symAttr, err := h.tcpClient.MountSymlink(ctx, volA.Volume.ID, mnt.ID, api.MountCreateRequest{
+		DirIno: rootIno,
+		Name:   "sym",
+		Target: "data.bin",
+		Mode:   0o777,
+	})
+	if err != nil || symAttr.Kind != "symlink" {
+		t.Fatalf("MountSymlink: %+v err=%v", symAttr, err)
+	}
+	target, err := h.tcpClient.MountReadLink(ctx, volA.Volume.ID, mnt.ID, symAttr.Ino)
+	if err != nil || target != "data.bin" {
+		t.Fatalf("MountReadLink: %q err=%v", target, err)
+	}
+
+	fifoAttr, err := h.tcpClient.MountMknod(ctx, volA.Volume.ID, mnt.ID, api.MountCreateRequest{
+		DirIno: rootIno,
+		Name:   "pipe",
+		Kind:   "fifo",
+		Mode:   0o600,
+		Rdev:   7,
+	})
+	if err != nil || fifoAttr.Kind != "fifo" || fifoAttr.Rdev != 7 {
+		t.Fatalf("MountMknod fifo: %+v err=%v", fifoAttr, err)
+	}
+
+	regNodAttr, err := h.tcpClient.MountMknod(ctx, volA.Volume.ID, mnt.ID, api.MountCreateRequest{
+		DirIno: rootIno,
+		Name:   "mknod-reg",
+		Kind:   "regular",
+		Mode:   0o644,
+	})
+	if err != nil || regNodAttr.Kind != "regular" {
+		t.Fatalf("MountMknod regular: %+v err=%v", regNodAttr, err)
+	}
+
+	_, err = h.tcpClient.MountMknod(ctx, volA.Volume.ID, mnt.ID, api.MountCreateRequest{
+		DirIno: rootIno,
+		Name:   "bad",
+		Kind:   "invalid",
+		Mode:   0o644,
+	})
+	assertAPIError(t, "MountMknod invalid kind", err, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL")
+
+	linkAttr, err := h.tcpClient.MountLink(ctx, volA.Volume.ID, mnt.ID, api.MountLinkRequest{
+		DirIno:    dirAttr.Ino,
+		Name:      "hard.bin",
+		TargetIno: fileAttr.Ino,
+	})
+	if err != nil || linkAttr.Ino != fileAttr.Ino || linkAttr.Nlink != 2 {
+		t.Fatalf("MountLink: %+v err=%v", linkAttr, err)
+	}
+
+	entries, err := h.tcpClient.MountReadDir(ctx, volA.Volume.ID, mnt.ID, rootIno)
+	if err != nil || len(entries) != 5 {
+		t.Fatalf("MountReadDir: %+v err=%v", entries, err)
+	}
+
+	payload := []byte{0x00, 0x01, 'a', 'b', 'c', 0xfe, 0xff}
+	nw, err := h.tcpClient.MountWriteData(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, payload, 3)
+	if err != nil || nw != len(payload) {
+		t.Fatalf("MountWriteData: nw=%d err=%v", nw, err)
+	}
+
+	readBuf := make([]byte, 32)
+	nr, err := h.tcpClient.MountReadData(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, readBuf, 0)
+	if err != nil {
+		t.Fatalf("MountReadData EOF short read: %v", err)
+	}
+	wantData := append([]byte{0, 0, 0}, payload...)
+	if !bytes.Equal(readBuf[:nr], wantData) {
+		t.Fatalf("MountReadData got %x, want %x", readBuf[:nr], wantData)
+	}
+
+	nrEOF, err := h.tcpClient.MountReadData(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, make([]byte, 8), 100)
+	if err != nil || nrEOF != 0 {
+		t.Fatalf("MountReadData past EOF: nr=%d err=%v", nrEOF, err)
+	}
+
+	_, err = h.tcpClient.MountReadData(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, make([]byte, 4), -1)
+	assertAPIError(t, "MountReadData negative offset", err, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL")
+	_, err = h.tcpClient.MountWriteData(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, []byte("x"), -1)
+	assertAPIError(t, "MountWriteData negative offset", err, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL")
+
+	newMode := uint32(0o755)
+	newSize := int64(5)
+	tsVal := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	updated, err := h.tcpClient.MountSetAttr(ctx, volA.Volume.ID, mnt.ID, api.MountSetAttrRequest{
+		Ino:   fileAttr.Ino,
+		Mode:  &newMode,
+		Size:  &newSize,
+		Mtime: &tsVal,
+	})
+	if err != nil || updated.Mode != 0o755 || updated.Size != 5 || !updated.Mtime.Equal(tsVal) {
+		t.Fatalf("MountSetAttr: %+v err=%v", updated, err)
+	}
+
+	xval := []byte{0x00, 0x10, 0xff, 'z'}
+	if err := h.tcpClient.MountSetXattr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, "user.bin", xval, layer.XattrCreate); err != nil {
+		t.Fatalf("MountSetXattr create: %v", err)
+	}
+	err = h.tcpClient.MountSetXattr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, "user.bin", xval, layer.XattrCreate)
+	assertAPIError(t, "MountSetXattr duplicate create", err, http.StatusConflict, api.CodeAlreadyExists, "EEXIST")
+
+	gotXval, err := h.tcpClient.MountGetXattr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, "user.bin")
+	if err != nil || !bytes.Equal(gotXval, xval) {
+		t.Fatalf("MountGetXattr: %x err=%v", gotXval, err)
+	}
+	xnames, err := h.tcpClient.MountListXattr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino)
+	if err != nil || !reflect.DeepEqual(xnames, []string{"user.bin"}) {
+		t.Fatalf("MountListXattr: %v err=%v", xnames, err)
+	}
+	if err := h.tcpClient.MountSetXattr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, "user.bin", []byte("v2"), layer.XattrReplace); err != nil {
+		t.Fatalf("MountSetXattr replace: %v", err)
+	}
+	if err := h.tcpClient.MountRemoveXattr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, "user.bin"); err != nil {
+		t.Fatalf("MountRemoveXattr: %v", err)
+	}
+	_, err = h.tcpClient.MountGetXattr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, "user.bin")
+	assertAPIError(t, "MountGetXattr missing", err, http.StatusNotFound, api.CodeNotFound, "ENODATA")
+
+	err = h.tcpClient.MountSetXattr(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, "user.big", make([]byte, maxMountXattrBytes+1), 0)
+	assertAPIError(t, "MountSetXattr oversized", err, http.StatusBadRequest, api.CodeInvalidInput, "EINVAL")
+
+	if err := h.tcpClient.MountSync(ctx, volA.Volume.ID, mnt.ID); err != nil {
+		t.Fatalf("MountSync: %v", err)
+	}
+
+	err = h.tcpClient.MountRmdir(ctx, volA.Volume.ID, mnt.ID, api.MountEntryRequest{DirIno: rootIno, Name: "sub"})
+	assertAPIError(t, "MountRmdir non-empty", err, http.StatusConflict, api.CodeConflict, "ENOTEMPTY")
+
+	if err := h.tcpClient.MountRename(ctx, volA.Volume.ID, mnt.ID, api.MountRenameRequest{
+		OldDirIno: dirAttr.Ino,
+		OldName:   "hard.bin",
+		NewDirIno: rootIno,
+		NewName:   "moved.bin",
+	}); err != nil {
+		t.Fatalf("MountRename: %v", err)
+	}
+	if err := h.tcpClient.MountRmdir(ctx, volA.Volume.ID, mnt.ID, api.MountEntryRequest{DirIno: rootIno, Name: "sub"}); err != nil {
+		t.Fatalf("MountRmdir empty: %v", err)
+	}
+	if err := h.tcpClient.MountUnlink(ctx, volA.Volume.ID, mnt.ID, api.MountEntryRequest{DirIno: rootIno, Name: "moved.bin"}); err != nil {
+		t.Fatalf("MountUnlink: %v", err)
+	}
+
+	_, err = h.tcpClient.MountLookup(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, "x")
+	assertAPIError(t, "MountLookup on non-dir", err, http.StatusBadRequest, api.CodeInvalidInput, "ENOTDIR")
+
+	_, err = h.tcpClient.MountReadData(ctx, volA.Volume.ID, mnt.ID, rootIno, make([]byte, 8), 0)
+	assertAPIError(t, "MountReadData on dir", err, http.StatusBadRequest, api.CodeInvalidInput, "EISDIR")
+
+	_, err = h.tcpClient.MountLookup(ctx, volA.Volume.ID, mnt.ID, rootIno, strings.Repeat("a", layer.MaxEntryNameLength+1))
+	assertAPIError(t, "MountLookup name too long", err, http.StatusBadRequest, api.CodeInvalidInput, "ENAMETOOLONG")
+
+	fm := h.volumes.fuseMounts[volume.MountID(mnt.ID)]
+	fm.mu.Lock()
+	fm.nextErr = layer.ErrLoop
+	fm.mu.Unlock()
+	_, err = h.tcpClient.MountLookup(ctx, volA.Volume.ID, mnt.ID, rootIno, "loop")
+	assertAPIError(t, "MountLookup ELOOP", err, http.StatusBadRequest, api.CodeInvalidInput, "ELOOP")
+
+	fm.mu.Lock()
+	fm.nextErr = volume.ErrQuotaExceeded
+	fm.mu.Unlock()
+	_, err = h.tcpClient.MountWriteData(ctx, volA.Volume.ID, mnt.ID, fileAttr.Ino, []byte("over"), 0)
+	assertAPIError(t, "MountWriteData EDQUOT", err, http.StatusRequestEntityTooLarge, api.CodeQuotaExceeded, "EDQUOT")
+
+	roMnt, err := h.tcpClient.AcquireMount(ctx, volB.Volume.ID, api.AcquireMountRequest{
+		Mode:     "ro",
+		HolderID: "host:ro",
+	})
+	if err != nil {
+		t.Fatalf("AcquireMount RO: %v", err)
+	}
+	_, err = h.tcpClient.MountCreate(ctx, volB.Volume.ID, roMnt.ID, api.MountCreateRequest{
+		DirIno: roMnt.RootIno,
+		Name:   "nope",
+		Mode:   0o644,
+	})
+	assertAPIError(t, "MountCreate on RO mount", err, http.StatusForbidden, api.CodeForbidden, "EROFS")
+
+	if err := h.tcpClient.ReleaseMount(ctx, volA.Volume.ID, mnt.ID); err != nil {
+		t.Fatalf("ReleaseMount A: %v", err)
+	}
+	err = h.tcpClient.ReleaseMount(ctx, volA.Volume.ID, mnt.ID)
+	assertAPIError(t, "ReleaseMount already released", err, http.StatusNotFound, api.CodeNotFound, "ENOENT")
+	_, err = h.tcpClient.MountStatFS(ctx, volA.Volume.ID, mnt.ID)
+	assertAPIError(t, "MountStatFS after release", err, http.StatusNotFound, api.CodeNotFound, "ENOENT")
 }
 
 func TestNilOptionalModulesReturn501(t *testing.T) {
@@ -1978,6 +2990,10 @@ func TestNilOptionalModulesReturn501(t *testing.T) {
 	assert501(t, "ListImages", err)
 	_, err = cli.ListVolumes(ctx)
 	assert501(t, "ListVolumes", err)
+	_, err = cli.AcquireMount(ctx, "vol-1", api.AcquireMountRequest{Mode: "rw", HolderID: "h1"})
+	assert501(t, "AcquireMount", err)
+	_, err = cli.MountStatFS(ctx, "vol-1", "mnt-1")
+	assert501(t, "MountStatFS", err)
 	_, err = cli.ListTasks(ctx, client.TaskListFilter{})
 	assert501(t, "ListTasks", err)
 	_, err = cli.GC(ctx)
@@ -2065,5 +3081,42 @@ func TestPostgresEndToEndOptional(t *testing.T) {
 	_ = rc.Close()
 	if string(got) != "world" {
 		t.Fatalf("ReadFile PG = %q, want world", string(got))
+	}
+
+	mnt, err := cli.AcquireMount(ctx, created.Volume.ID, api.AcquireMountRequest{
+		Mode:     "rw",
+		HolderID: "pg-test:1",
+	})
+	if err != nil {
+		t.Fatalf("AcquireMount PG: %v", err)
+	}
+	fAttr, err := cli.MountCreate(ctx, created.Volume.ID, mnt.ID, api.MountCreateRequest{
+		DirIno: mnt.RootIno,
+		Name:   "fuse.txt",
+		Mode:   0o644,
+	})
+	if err != nil {
+		t.Fatalf("MountCreate PG: %v", err)
+	}
+	if _, err := cli.MountWriteData(ctx, created.Volume.ID, mnt.ID, fAttr.Ino, []byte("from-fuse"), 0); err != nil {
+		t.Fatalf("MountWriteData PG: %v", err)
+	}
+	buf := make([]byte, 32)
+	n, err := cli.MountReadData(ctx, created.Volume.ID, mnt.ID, fAttr.Ino, buf, 0)
+	if err != nil || string(buf[:n]) != "from-fuse" {
+		t.Fatalf("MountReadData PG: %q err=%v", string(buf[:n]), err)
+	}
+	if err := cli.MountSetXattr(ctx, created.Volume.ID, mnt.ID, fAttr.Ino, "user.pg", []byte("ok"), layer.XattrCreate); err != nil {
+		t.Fatalf("MountSetXattr PG: %v", err)
+	}
+	xv, err := cli.MountGetXattr(ctx, created.Volume.ID, mnt.ID, fAttr.Ino, "user.pg")
+	if err != nil || string(xv) != "ok" {
+		t.Fatalf("MountGetXattr PG: %q err=%v", string(xv), err)
+	}
+	if err := cli.MountSync(ctx, created.Volume.ID, mnt.ID); err != nil {
+		t.Fatalf("MountSync PG: %v", err)
+	}
+	if err := cli.ReleaseMount(ctx, created.Volume.ID, mnt.ID); err != nil {
+		t.Fatalf("ReleaseMount PG: %v", err)
 	}
 }

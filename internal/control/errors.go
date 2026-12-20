@@ -23,11 +23,52 @@ var (
 	errUnsupported  = errors.New("control: unsupported")
 )
 
+func errorErrno(err error) string {
+	switch {
+	case errors.Is(err, layer.ErrXattrNotFound):
+		return "ENODATA"
+	case errors.Is(err, layer.ErrNameTooLong):
+		return "ENAMETOOLONG"
+	case errors.Is(err, layer.ErrNotDir):
+		return "ENOTDIR"
+	case errors.Is(err, layer.ErrIsDir):
+		return "EISDIR"
+	case errors.Is(err, layer.ErrLoop):
+		return "ELOOP"
+	case errors.Is(err, layer.ErrNotEmpty):
+		return "ENOTEMPTY"
+	case errors.Is(err, volume.ErrReadOnly),
+		errors.Is(err, layer.ErrReadOnly):
+		return "EROFS"
+	case errors.Is(err, volume.ErrQuotaExceeded):
+		return "EDQUOT"
+	case errors.Is(err, layer.ErrAlreadyExists),
+		errors.Is(err, volume.ErrAlreadyExists):
+		return "EEXIST"
+	case errors.Is(err, layer.ErrNotFound),
+		errors.Is(err, volume.ErrNotFound):
+		return "ENOENT"
+	case errors.Is(err, layer.ErrInvalidInput),
+		errors.Is(err, layer.ErrNotSymlink),
+		errors.Is(err, layer.ErrNotRegular),
+		errors.Is(err, layer.ErrOutOfRange),
+		errors.Is(err, volume.ErrInvalidInput):
+		return "EINVAL"
+	default:
+		return ""
+	}
+}
+
 func mapError(err error) (int, api.ErrorBody) {
 	if err == nil {
 		return http.StatusOK, api.ErrorBody{}
 	}
+	status, body := mapErrorBody(err)
+	body.Errno = errorErrno(err)
+	return status, body
+}
 
+func mapErrorBody(err error) (int, api.ErrorBody) {
 	var conflictErr *volume.ConflictError
 	if errors.As(err, &conflictErr) {
 		conflicts := make([]api.MergeConflict, len(conflictErr.Conflicts))
@@ -121,6 +162,7 @@ func mapError(err error) (int, api.ErrorBody) {
 		errors.Is(err, ingress.ErrForbiddenPort),
 		errors.Is(err, ingress.ErrInvalidHost),
 		errors.Is(err, layer.ErrInvalidInput),
+		errors.Is(err, layer.ErrNameTooLong),
 		errors.Is(err, layer.ErrOutOfRange),
 		errors.Is(err, layer.ErrNotDir),
 		errors.Is(err, layer.ErrIsDir),

@@ -125,14 +125,19 @@ func (s *Service) ensureNoActiveRWMount(ctx context.Context, volID volume.Volume
 	now := s.now()
 	for _, m := range mounts {
 		if m.Branch == branch && m.Mode == volume.MountModeRW && m.ExpiresAt.After(now) {
+			hint := "use sandbox commit or destroy holder first"
+			if m.HolderKind == volume.MountHolderFUSE {
+				hint = "unmount fuse holder first"
+			}
 			return fmt.Errorf(
-				"%w: branch %q on volume %s is mounted rw by %s %s (mount %s); use sandbox commit or destroy holder first",
+				"%w: branch %q on volume %s is mounted rw by %s %s (mount %s); %s",
 				volume.ErrMountActive,
 				branch,
 				volID,
 				m.HolderKind,
 				m.HolderID,
 				m.ID,
+				hint,
 			)
 		}
 	}
@@ -536,6 +541,8 @@ func mountToAPI(m volume.Mount) api.MountInfo {
 		ID:           string(m.ID),
 		VolumeID:     string(m.VolumeID),
 		Branch:       m.Branch,
+		Subpath:      m.Subpath,
+		RootIno:      uint64(m.RootIno),
 		CommitID:     string(m.CommitID),
 		LayerID:      string(m.LayerID),
 		UpperLayerID: string(m.UpperLayerID),
