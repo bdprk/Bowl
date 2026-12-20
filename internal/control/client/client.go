@@ -35,6 +35,7 @@ type APIError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	Errno      string
 	Conflicts  []api.MergeConflict
 }
 
@@ -68,7 +69,10 @@ func New(opts Options) (*Client, error) {
 		}
 		hc := opts.HTTPClient
 		if hc == nil {
-			hc = &http.Client{}
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.MaxIdleConns = 128
+			tr.MaxIdleConnsPerHost = 64
+			hc = &http.Client{Transport: tr}
 		}
 		return &Client{
 			baseURL:    strings.TrimRight(baseURL, "/"),
@@ -89,6 +93,8 @@ func New(opts Options) (*Client, error) {
 	}
 	if tr == nil {
 		tr = http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConns = 128
+		tr.MaxIdleConnsPerHost = 64
 	}
 	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return dialer.DialContext(ctx, "unix", socketPath)
@@ -165,11 +171,12 @@ func decodeAPIError(resp *http.Response) error {
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	var env api.ErrorResponse
 	if len(data) > 0 && json.Unmarshal(data, &env) == nil {
-		if env.Error.Code != "" || env.Error.Message != "" || len(env.Error.Conflicts) > 0 {
+		if env.Error.Code != "" || env.Error.Message != "" || env.Error.Errno != "" || len(env.Error.Conflicts) > 0 {
 			return &APIError{
 				StatusCode: resp.StatusCode,
 				Code:       env.Error.Code,
 				Message:    env.Error.Message,
+				Errno:      env.Error.Errno,
 				Conflicts:  env.Error.Conflicts,
 			}
 		}

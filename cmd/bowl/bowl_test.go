@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/starsrc/bowl/internal/control/api"
+	"github.com/starsrc/bowl/internal/control/client"
+	"github.com/starsrc/bowl/internal/mount"
 )
 
 type recordedReq struct {
@@ -989,5 +991,144 @@ func TestConfigYAMLSearchPathsAndPrecedence(t *testing.T) {
 	code, _, stderr = runCLI(t, []string{"--config", filepath.Join(t.TempDir(), "missing.yaml"), "health"}, nil, nil)
 	if code != ExitUsage {
 		t.Fatalf("expected ExitUsage (%d) for missing explicit --config, got %d (stderr=%q)", ExitUsage, code, stderr)
+	}
+}
+
+func TestVolumeMountCommandAndValidation(t *testing.T) {
+	mp := t.TempDir()
+	var gotOpts mount.Options
+	called := false
+
+	stubMount := func(_ context.Context, _ *client.Client, opts mount.Options) error {
+		called = true
+		gotOpts = opts
+		if opts.OnMounted != nil {
+			mode := "rw"
+			if opts.ReadOnly {
+				mode = "ro"
+			}
+			opts.OnMounted(api.MountInfo{
+				ID:       "mnt-9",
+				VolumeID: opts.VolumeID,
+				Branch:   opts.Branch,
+				Subpath:  opts.Subpath,
+				Mode:     mode,
+			})
+		}
+		return nil
+	}
+
+	code, stdout, stderr := runCLIWithDeps(
+		t,
+		[]string{"--host", "http://127.0.0.1:8080", "vol", "mount", "vol-1", mp},
+		Deps{MountVolume: stubMount},
+	)
+	if code != ExitOK || stderr != "" || !called {
+		t.Fatalf("vol mount defaults failed: code=%d stderr=%q called=%v", code, stderr, called)
+	}
+	if gotOpts.VolumeID != "vol-1" || gotOpts.Branch != "main" || gotOpts.Subpath != "/" || gotOpts.Mountpoint != mp || gotOpts.ReadOnly || gotOpts.WaitReady {
+		t.Fatalf("unexpected default mount options: %+v", gotOpts)
+	}
+	for _, want := range []string{"MOUNT_ID", "mnt-9", "VOLUME_ID", "vol-1", "BRANCH", "main", "SUBPATH", "/", "MODE", "rw", "MOUNTPOINT", mp} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected %q in mount KV output, got:\n%s", want, stdout)
+		}
+	}
+
+	called = false
+	code, stdout, stderr = runCLIWithDeps(
+		t,
+		[]string{"--host", "http://127.0.0.1:8080", "-q", "vol", "mount", "vol-2", mp, "--branch", "dev", "--subpath", "/app", "--ro", "--wait"},
+		Deps{MountVolume: stubMount},
+	)
+	if code != ExitOK || stderr != "" || !called {
+		t.Fatalf("vol mount flags -q failed: code=%d stderr=%q", code, stderr)
+	}
+	if gotOpts.Branch != "dev" || gotOpts.Subpath != "/app" || !gotOpts.ReadOnly || !gotOpts.WaitReady {
+		t.Fatalf("unexpected custom mount options: %+v", gotOpts)
+	}
+	if stdout != "mnt-9\n" {
+		t.Fatalf("expected quiet mount id, got %q", stdout)
+	}
+
+	called = false
+	code, stdout, stderr = runCLIWithDeps(
+		t,
+		[]string{"--host", "http://127.0.0.1:8080", "--json", "vol", "mount", "vol-2", mp, "--subpath", "/sub"},
+		Deps{MountVolume: stubMount},
+	)
+	if code != ExitOK || stderr != "" || !called {
+		t.Fatalf("vol mount --json failed: code=%d stderr=%q", code, stderr)
+	}
+	var mi api.MountInfo
+	if err := json.Unmarshal([]byte(stdout), &mi); err != nil {
+		t.Fatalf("invalid json output: %v\n%s", err, stdout)
+	}
+	if mi.ID != "mnt-9" || mi.Subpath != "/sub" {
+		t.Fatalf("unexpected json mount info: %+v", mi)
+	}
+
+	called = false
+	missingMP := filepath.Join(t.TempDir(), "missing")
+	code, _, stderr = runCLIWithDeps(
+		t,
+		[]string{"--host", "http://127.0.0.1:8080", "vol", "mount", "vol-1", missingMP},
+		Deps{MountVolume: stubMount},
+	)
+	if code != ExitUsage || called || stderr == "" {
+		t.Fatalf("expected ExitUsage without calling MountVolume for missing dir: code=%d called=%v stderr=%q", code, called, stderr)
+	}
+
+	fileMP := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(fileMP, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	code, _, stderr = runCLIWithDeps(
+		t,
+		[]string{"--host", "http://127.0.0.1:8080", "vol", "mount", "vol-1", fileMP},
+		Deps{MountVolume: stubMount},
+	)
+	if code != ExitUsage || called || stderr == "" {
+		t.Fatalf("expected ExitUsage without calling MountVolume for file mountpoint: code=%d called=%v stderr=%q", code, called, stderr)
+	}
+
+	code, _, stderr = runCLIWithDeps(
+		t,
+		[]string{"--host", "http://127.0.0.1:8080", "vol", "mount", "vol-1", mp},
+		Deps{MountVolume: func(_ context.Context, _ *client.Client, _ mount.Options) error {
+			return &client.APIError{StatusCode: http.StatusConflict, Code: api.CodeMountActive, Message: "branch busy"}
+		}},
+	)
+	if code != ExitConflict || !strings.Contains(stderr, "mount_active") {
+		t.Fatalf("expected ExitConflict for mount_active error: code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestVolumeMountsTableIncludesSubpath(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/vol-1/mounts" {
+			writeJSONResp(w, http.StatusOK, []api.MountInfo{
+				{ID: "m1", Branch: "main", Subpath: "/src", Mode: "rw", HolderKind: "fuse", HolderID: "host:1"},
+				{ID: "m2", Branch: "main", Mode: "ro", HolderKind: "sandbox", HolderID: "sb-1"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	code, stdout, stderr := runCLI(t, []string{"--host", srv.URL, "vol", "mounts", "vol-1"}, nil, nil)
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("vol mounts failed: code=%d stderr=%q", code, stderr)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 table lines, got %d:\n%s", len(lines), stdout)
+	}
+	if !strings.Contains(lines[0], "SUBPATH") {
+		t.Fatalf("expected SUBPATH column in header: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "/src") || !strings.Contains(lines[2], "-") {
+		t.Fatalf("unexpected rows:\n%s", stdout)
 	}
 }
