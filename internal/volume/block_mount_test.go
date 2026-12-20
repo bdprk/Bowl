@@ -17,7 +17,6 @@ import (
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume/ext4blk"
 	"github.com/starsrc/bowl/internal/volume/ext4meta"
 )
@@ -48,51 +47,26 @@ func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
 		t.Fatalf("layer.New() error = %v", err)
 	}
 
-	taskStore, err := task.New(ctx, task.Options{
-		DB: pool,
-	})
-	if err != nil {
-		t.Fatalf("task.New() error = %v", err)
-	}
+	outbox := newTestOutbox(true, true)
 
 	blockDir := filepath.Join(t.TempDir(), "block-data")
 	volStore, err := New(ctx, Options{
 		DB:                    pool,
 		Layers:                layerStore,
 		Objects:               objStore,
-		Tasks:                 taskStore,
+		Outbox:                outbox,
 		BlockDataDir:          blockDir,
 		MaxCachedImages:       4,
 		DefaultVolumeMaxBytes: defaultMaxBytes,
 	})
 	if err != nil {
+		outbox.close()
 		t.Fatalf("volume.New() error = %v", err)
 	}
-
-	runner, err := task.NewRunner(task.RunnerOptions{
-		DB:              pool,
-		WorkerID:        "volume-block-test-worker",
-		Concurrency:     2,
-		PollInterval:    20 * time.Millisecond,
-		LeaseTTL:        10 * time.Second,
-		ReclaimInterval: 50 * time.Millisecond,
-		BaseBackoff:     10 * time.Millisecond,
-		MaxBackoff:      50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("task.NewRunner() error = %v", err)
-	}
-	if err := RegisterTaskHandlers(runner, volStore); err != nil {
-		t.Fatalf("RegisterTaskHandlers() error = %v", err)
-	}
-	if err := runner.Start(ctx); err != nil {
-		t.Fatalf("runner.Start() error = %v", err)
-	}
+	outbox.attach(volStore)
 
 	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = runner.Stop(stopCtx)
+		outbox.close()
 		_ = volStore.Close()
 	})
 
@@ -101,8 +75,7 @@ func newBlockTestEnv(t *testing.T, defaultMaxBytes int64) *blockTestEnv {
 			pool:    pool,
 			objects: objStore,
 			layers:  layerStore,
-			tasks:   taskStore,
-			runner:  runner,
+			outbox:  outbox,
 			store:   volStore.(*pgStore),
 		},
 		blockDataDir: blockDir,

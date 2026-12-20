@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/starsrc/bowl/internal/control/api"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume"
 )
 
@@ -262,15 +261,12 @@ func (h *httpServer) handleRetryCommitCache(w http.ResponseWriter, r *http.Reque
 		writeError(w, err)
 		return
 	}
-	c, err := h.svc.volumes.RetryCommitCache(r.Context(), volume.VolumeID(r.PathValue("id")), volume.CommitID(r.PathValue("commit_id")), task.RetryOptions{
-		BypassDependency: req.BypassDependency,
-		ResetAttempts:    req.ResetAttempts,
-	})
+	c, err := h.svc.RetryCommitCache(r.Context(), volume.VolumeID(r.PathValue("id")), volume.CommitID(r.PathValue("commit_id")), req)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, commitToAPI(c))
+	writeJSON(w, http.StatusOK, c)
 }
 
 func (h *httpServer) handleLogCommits(w http.ResponseWriter, r *http.Request) {

@@ -8,7 +8,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume/metadata/sqlcgen"
 )
 
@@ -117,7 +116,13 @@ func (s *pgStore) MarkCommitFailed(ctx context.Context, volID VolumeID, commitID
 	})
 }
 
-func (s *pgStore) RetryCommitCache(ctx context.Context, volID VolumeID, commitID CommitID, opts task.RetryOptions) (Commit, error) {
+func (s *pgStore) ResetCommitForRetry(
+	ctx context.Context,
+	volID VolumeID,
+	commitID CommitID,
+	allowProcessing bool,
+	beforeCommit func(ctx context.Context, tx pgx.Tx, c Commit) error,
+) (Commit, error) {
 	if ctx == nil {
 		return Commit{}, ErrNilContext
 	}
@@ -143,9 +148,6 @@ func (s *pgStore) RetryCommitCache(ctx context.Context, volID VolumeID, commitID
 			}
 			return err
 		}
-		if row.CacheTaskID == "" {
-			return fmt.Errorf("%w: commit %s has no cache task", ErrConflict, commitID)
-		}
 
 		switch CommitStatus(row.Status) {
 		case CommitStatusFailed:
@@ -159,22 +161,21 @@ func (s *pgStore) RetryCommitCache(ctx context.Context, volID VolumeID, commitID
 				}
 				return err
 			}
-			if _, err := s.tasks.RetryTx(ctx, tx, task.TaskID(row.CacheTaskID), opts); err != nil {
-				return mapTaskErr(err)
-			}
-			return nil
 		case CommitStatusProcessing:
-			if !opts.BypassDependency {
-				return fmt.Errorf("%w: commit %s is processing and BypassDependency is false", ErrConflict, commitID)
-			}
-			if _, err := s.tasks.RetryTx(ctx, tx, task.TaskID(row.CacheTaskID), opts); err != nil {
-				return mapTaskErr(err)
+			if !allowProcessing {
+				return fmt.Errorf("%w: commit %s is processing and allowProcessing is false", ErrConflict, commitID)
 			}
 			updated = row
-			return nil
 		default:
 			return fmt.Errorf("%w: commit %s in status %s cannot be retried", ErrConflict, commitID, row.Status)
 		}
+
+		if beforeCommit != nil {
+			if err := beforeCommit(ctx, tx, commitRowToCommit(updated)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return Commit{}, err
@@ -430,12 +431,12 @@ func (s *pgStore) Commit(ctx context.Context, volID VolumeID, branch string, opt
 			return err
 		}
 
-		var dependsOnTaskID task.TaskID
+		var dependsOnTaskID string
 		if parentCommit.Status != string(CommitStatusSuccess) && parentCommit.CacheTaskID != "" {
-			dependsOnTaskID = task.TaskID(parentCommit.CacheTaskID)
+			dependsOnTaskID = parentCommit.CacheTaskID
 		}
 
-		cacheTask, err := s.enqueueBuildCacheTx(
+		cacheTaskID, err := s.enqueueBuildCacheTx(
 			ctx,
 			tx,
 			volID,
@@ -461,7 +462,7 @@ func (s *pgStore) Commit(ctx context.Context, volID VolumeID, branch string, opt
 			SnapshotFiles: branchRow.UpperFiles,
 			CreatedAtNs:   now,
 			Status:        string(CommitStatusProcessing),
-			CacheTaskID:   string(cacheTask.ID),
+			CacheTaskID:   cacheTaskID,
 			StatusError:   "",
 		})
 		if err != nil {
@@ -515,7 +516,7 @@ func (s *pgStore) recoverSealedBranchUpper(volID VolumeID, branch string, oldUpp
 		}); err != nil {
 			return err
 		}
-		if err := s.scheduleReclaimTx(recCtx, tx, []reclaimTarget{{layerID: oldUpperID}}); err != nil {
+		if err := s.scheduleReclaimTx(recCtx, tx, []ReclaimTarget{{LayerID: oldUpperID}}); err != nil {
 			return err
 		}
 		swapped = true
@@ -643,12 +644,12 @@ func (s *pgStore) commitMergedLayer(
 			return err
 		}
 
-		var dependsOnTaskID task.TaskID
+		var dependsOnTaskID string
 		if parentCommit.Status != string(CommitStatusSuccess) && parentCommit.CacheTaskID != "" {
-			dependsOnTaskID = task.TaskID(parentCommit.CacheTaskID)
+			dependsOnTaskID = parentCommit.CacheTaskID
 		}
 
-		cacheTask, err := s.enqueueBuildCacheTx(
+		cacheTaskID, err := s.enqueueBuildCacheTx(
 			ctx,
 			tx,
 			volID,
@@ -679,7 +680,7 @@ func (s *pgStore) commitMergedLayer(
 			SnapshotFiles: upper.usedFiles,
 			CreatedAtNs:   now,
 			Status:        string(CommitStatusProcessing),
-			CacheTaskID:   string(cacheTask.ID),
+			CacheTaskID:   cacheTaskID,
 			StatusError:   "",
 		})
 		if err != nil {
@@ -701,7 +702,7 @@ func (s *pgStore) commitMergedLayer(
 		}
 
 		if oldCleanUpperID != "" {
-			if err := s.scheduleReclaimTx(ctx, tx, []reclaimTarget{{layerID: oldCleanUpperID}}); err != nil {
+			if err := s.scheduleReclaimTx(ctx, tx, []ReclaimTarget{{LayerID: oldCleanUpperID}}); err != nil {
 				return err
 			}
 		}

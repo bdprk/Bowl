@@ -12,8 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/starsrc/bowl/internal/task/metadata"
-	"github.com/starsrc/bowl/internal/task/metadata/sqlcgen"
+	"github.com/starsrc/bowl/internal/control/task/metadata"
+	"github.com/starsrc/bowl/internal/control/task/metadata/sqlcgen"
 )
 
 type Options struct {

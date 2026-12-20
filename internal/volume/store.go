@@ -18,7 +18,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume/ext4blk"
 	"github.com/starsrc/bowl/internal/volume/metadata"
 	"github.com/starsrc/bowl/internal/volume/metadata/sqlcgen"
@@ -27,10 +26,6 @@ import (
 const (
 	DefaultVolumeMaxBytes int64 = 16 << 30
 	DefaultMountTTL             = 60 * time.Second
-
-	TaskModule              = "volume"
-	TaskKindBuildLayerCache = "build_layer_cache"
-	TaskKindReclaimLayer    = "reclaim_layer"
 )
 
 type VolumeKind string
@@ -62,11 +57,31 @@ const (
 	MountHolderFUSE    MountHolderKind = "fuse"
 )
 
+type CommitCacheSpec struct {
+	VolumeID          VolumeID
+	CommitID          CommitID
+	LayerID           layer.LayerID
+	ParentLayerID     layer.LayerID
+	DiskSizeBytes     int64
+	ParentCacheTaskID string
+}
+
+type ReclaimTarget struct {
+	LayerID     layer.LayerID
+	CacheTaskID string
+}
+
+type Outbox interface {
+	OnCommitCreatedTx(ctx context.Context, tx pgx.Tx, spec CommitCacheSpec) (string, error)
+	OnLayersUnreferencedTx(ctx context.Context, tx pgx.Tx, targets []ReclaimTarget) error
+	OnLayerOrphaned(ctx context.Context, layerID layer.LayerID)
+}
+
 type Options struct {
 	DB                    *pgxpool.Pool
 	Layers                layer.Store
 	Objects               objectstore.Store
-	Tasks                 task.Store
+	Outbox                Outbox
 	BlockDataDir          string
 	MaxCachedImages       int
 	DefaultVolumeMaxBytes int64
@@ -110,7 +125,7 @@ type Commit struct {
 	Author        string
 	Usage         Usage
 	Status        CommitStatus
-	CacheTaskID   task.TaskID
+	CacheTaskID   string
 	StatusError   string
 	CreatedAt     time.Time
 }
@@ -216,8 +231,10 @@ type Store interface {
 	Log(ctx context.Context, volID VolumeID, ref string, opts LogOptions) ([]Commit, error)
 	MarkCommitReady(ctx context.Context, volID VolumeID, commitID CommitID) error
 	MarkCommitFailed(ctx context.Context, volID VolumeID, commitID CommitID, reason string) error
-	RetryCommitCache(ctx context.Context, volID VolumeID, commitID CommitID, opts task.RetryOptions) (Commit, error)
+	ResetCommitForRetry(ctx context.Context, volID VolumeID, commitID CommitID, allowProcessing bool, beforeCommit func(ctx context.Context, tx pgx.Tx, c Commit) error) (Commit, error)
 	WaitCommitReady(ctx context.Context, volID VolumeID, commitID CommitID) (Commit, error)
+	BuildLayerCache(ctx context.Context, req LayerCacheBuildRequest) (LayerCacheBuildStats, error)
+	ReclaimLayer(ctx context.Context, layerID layer.LayerID) error
 	ReadExtent(ctx context.Context, ext layer.FileExtent, dst []byte, relOff int64) (int, error)
 	ReadExtentBatch(ctx context.Context, reqs []layer.ExtentReadRequest) ([]layer.ExtentReadResult, error)
 	LoadRawTree(ctx context.Context, layerID layer.LayerID) ([]layer.ExportedInode, error)
@@ -258,7 +275,7 @@ type pgStore struct {
 	db                    *pgxpool.Pool
 	layers                layer.Store
 	objects               objectstore.Store
-	tasks                 task.Store
+	outbox                Outbox
 	blockDataDir          string
 	imgCache              *ext4blk.ImageCache
 	queries               *sqlcgen.Queries
@@ -298,9 +315,6 @@ func New(ctx context.Context, opts Options) (Store, error) {
 	if opts.Objects == nil {
 		return nil, fmt.Errorf("%w: Objects must not be nil", ErrInvalidInput)
 	}
-	if opts.Tasks == nil {
-		return nil, fmt.Errorf("%w: Tasks must not be nil", ErrInvalidInput)
-	}
 	if opts.DefaultVolumeMaxBytes < 0 {
 		return nil, fmt.Errorf("%w: DefaultVolumeMaxBytes must not be negative", ErrInvalidInput)
 	}
@@ -339,7 +353,7 @@ func New(ctx context.Context, opts Options) (Store, error) {
 		db:                    opts.DB,
 		layers:                opts.Layers,
 		objects:               opts.Objects,
-		tasks:                 opts.Tasks,
+		outbox:                opts.Outbox,
 		blockDataDir:          blockDataDir,
 		imgCache:              imgCache,
 		queries:               sqlcgen.New(opts.DB),
@@ -496,22 +510,6 @@ func mapLayerErr(err error) error {
 	}
 }
 
-func mapTaskErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	switch {
-	case errors.Is(err, task.ErrNotFound):
-		return fmt.Errorf("%w: %w", ErrNotFound, err)
-	case errors.Is(err, task.ErrConflict):
-		return fmt.Errorf("%w: %w", ErrConflict, err)
-	case errors.Is(err, task.ErrInvalidInput):
-		return fmt.Errorf("%w: %w", ErrInvalidInput, err)
-	default:
-		return err
-	}
-}
-
 func volumeRowToVolume(row sqlcgen.VolumeVolume) Volume {
 	return Volume{
 		ID:            VolumeID(row.ID),
@@ -546,7 +544,7 @@ func commitRowToCommit(row sqlcgen.VolumeCommit) Commit {
 			Files: row.SnapshotFiles,
 		},
 		Status:      CommitStatus(row.Status),
-		CacheTaskID: task.TaskID(row.CacheTaskID),
+		CacheTaskID: row.CacheTaskID,
 		StatusError: row.StatusError,
 		CreatedAt:   time.Unix(0, row.CreatedAtNs).UTC(),
 	}

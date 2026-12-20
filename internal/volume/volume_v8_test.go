@@ -3,15 +3,14 @@ package volume
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/starsrc/bowl/internal/layer"
-	"github.com/starsrc/bowl/internal/task"
 )
 
 func TestCreateVolumeRootfsAndOutboxPayloads(t *testing.T) {
@@ -95,23 +94,16 @@ func TestCreateVolumeRootfsAndOutboxPayloads(t *testing.T) {
 	if dataCommit.Status != CommitStatusProcessing || dataCommit.CacheTaskID == "" || dataCommit.StatusError != "" {
 		t.Fatalf("unexpected dataCommit: %+v", dataCommit)
 	}
-	dataTask, err := env.tasks.Get(ctx, dataCommit.CacheTaskID)
-	if err != nil {
-		t.Fatalf("tasks.Get(dataCommit.CacheTaskID): %v", err)
+	dataSpec, ok := env.outbox.getSpec(dataCommit.CacheTaskID)
+	if !ok {
+		t.Fatalf("outbox missing spec for %s", dataCommit.CacheTaskID)
 	}
-	if dataTask.Module != TaskModule || dataTask.Kind != TaskKindBuildLayerCache || dataTask.DedupeKey != "volume:layercache:"+string(dataCommit.LayerID) {
-		t.Fatalf("unexpected dataTask: %+v", dataTask)
-	}
-	var dataPayload buildLayerCachePayload
-	if err := json.Unmarshal(dataTask.Payload, &dataPayload); err != nil {
-		t.Fatalf("unmarshal dataTask payload: %v", err)
-	}
-	if dataPayload.VolumeID != string(dataVol.ID) ||
-		dataPayload.CommitID != string(dataCommit.ID) ||
-		dataPayload.LayerID != dataCommit.LayerID ||
-		dataPayload.ParentLayerID != "" ||
-		dataPayload.DiskSizeBytes != DefaultVolumeMaxBytes {
-		t.Fatalf("unexpected dataPayload: %+v", dataPayload)
+	if dataSpec.VolumeID != dataVol.ID ||
+		dataSpec.CommitID != dataCommit.ID ||
+		dataSpec.LayerID != dataCommit.LayerID ||
+		dataSpec.ParentLayerID != "" ||
+		dataSpec.DiskSizeBytes != DefaultVolumeMaxBytes {
+		t.Fatalf("unexpected dataSpec: %+v", dataSpec)
 	}
 
 	rootfsVol, rootfsCommit, err := env.store.CreateVolume(ctx, CreateVolumeOptions{
@@ -137,17 +129,13 @@ func TestCreateVolumeRootfsAndOutboxPayloads(t *testing.T) {
 		t.Fatalf("rootfs /os-release = %q, want ID=alpine\\n", got)
 	}
 
-	rootfsTask, err := env.tasks.Get(ctx, rootfsCommit.CacheTaskID)
-	if err != nil {
-		t.Fatalf("tasks.Get(rootfsCommit.CacheTaskID): %v", err)
-	}
-	var rootfsPayload buildLayerCachePayload
-	if err := json.Unmarshal(rootfsTask.Payload, &rootfsPayload); err != nil {
-		t.Fatalf("unmarshal rootfsTask payload: %v", err)
+	rootfsSpec, ok := env.outbox.getSpec(rootfsCommit.CacheTaskID)
+	if !ok {
+		t.Fatalf("outbox missing spec for %s", rootfsCommit.CacheTaskID)
 	}
 	wantDiskSize := int64(200 << 20)
-	if rootfsPayload.ParentLayerID != baseLayer.ID || rootfsPayload.DiskSizeBytes != wantDiskSize {
-		t.Fatalf("unexpected rootfsPayload: %+v (want parent=%s disk=%d)", rootfsPayload, baseLayer.ID, wantDiskSize)
+	if rootfsSpec.ParentLayerID != baseLayer.ID || rootfsSpec.DiskSizeBytes != wantDiskSize {
+		t.Fatalf("unexpected rootfsSpec: %+v (want parent=%s disk=%d)", rootfsSpec, baseLayer.ID, wantDiskSize)
 	}
 }
 
@@ -224,27 +212,27 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 	c1 := env.mustWriteAndCommit(t, vol.ID, "main", "/f1.txt", []byte("one"), WritePathOptions{}, CommitOptions{})
 	c2 := env.mustWriteAndCommit(t, vol.ID, "main", "/f2.txt", []byte("two"), WritePathOptions{}, CommitOptions{})
 
-	t0, err := env.tasks.Get(ctx, c0.CacheTaskID)
-	if err != nil {
-		t.Fatalf("tasks.Get(t0): %v", err)
+	s0, ok := env.outbox.getSpec(c0.CacheTaskID)
+	if !ok {
+		t.Fatalf("outbox missing spec for c0")
 	}
-	t1, err := env.tasks.Get(ctx, c1.CacheTaskID)
-	if err != nil {
-		t.Fatalf("tasks.Get(t1): %v", err)
+	s1, ok := env.outbox.getSpec(c1.CacheTaskID)
+	if !ok {
+		t.Fatalf("outbox missing spec for c1")
 	}
-	t2, err := env.tasks.Get(ctx, c2.CacheTaskID)
-	if err != nil {
-		t.Fatalf("tasks.Get(t2): %v", err)
+	s2, ok := env.outbox.getSpec(c2.CacheTaskID)
+	if !ok {
+		t.Fatalf("outbox missing spec for c2")
 	}
 
-	if t0.DependsOnTaskID != "" {
-		t.Fatalf("t0.DependsOnTaskID = %q, want empty", t0.DependsOnTaskID)
+	if s0.ParentCacheTaskID != "" {
+		t.Fatalf("s0.ParentCacheTaskID = %q, want empty", s0.ParentCacheTaskID)
 	}
-	if t1.DependsOnTaskID != c0.CacheTaskID || t1.DependsOnMode != task.DependsOnSuccess {
-		t.Fatalf("t1 dependency = (%q, %q), want (%q, success)", t1.DependsOnTaskID, t1.DependsOnMode, c0.CacheTaskID)
+	if s1.ParentCacheTaskID != c0.CacheTaskID {
+		t.Fatalf("s1.ParentCacheTaskID = %q, want %q", s1.ParentCacheTaskID, c0.CacheTaskID)
 	}
-	if t2.DependsOnTaskID != c1.CacheTaskID || t2.DependsOnMode != task.DependsOnSuccess {
-		t.Fatalf("t2 dependency = (%q, %q), want (%q, success)", t2.DependsOnTaskID, t2.DependsOnMode, c1.CacheTaskID)
+	if s2.ParentCacheTaskID != c1.CacheTaskID {
+		t.Fatalf("s2.ParentCacheTaskID = %q, want %q", s2.ParentCacheTaskID, c1.CacheTaskID)
 	}
 
 	if err := env.store.MarkCommitReady(ctx, vol.ID, "nonexistent-commit"); !errors.Is(err, ErrNotFound) {
@@ -268,9 +256,6 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 		t.Fatalf("c0 after MarkCommitFailed on success = (%+v, %v), must NOT regress", gotC0, err)
 	}
 
-	if _, err := env.pool.Exec(ctx, `UPDATE task.tasks SET status = 'failed', last_error = 'disk full' WHERE id = $1`, string(c1.CacheTaskID)); err != nil {
-		t.Fatalf("fail t1 in pg: %v", err)
-	}
 	if err := env.store.MarkCommitFailed(ctx, vol.ID, c1.ID, "disk full"); err != nil {
 		t.Fatalf("MarkCommitFailed(c1): %v", err)
 	}
@@ -287,25 +272,34 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 		t.Fatalf("WaitCommitReady(failed c1) took %v, expected immediate failure return", elapsed)
 	}
 
-	if _, err := env.store.RetryCommitCache(ctx, vol.ID, c2.ID, task.RetryOptions{BypassDependency: false}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("RetryCommitCache(processing c2 without BypassDependency) = %v, want ErrConflict", err)
+	if _, err := env.store.ResetCommitForRetry(ctx, vol.ID, c2.ID, false, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ResetCommitForRetry(processing c2 without allowProcessing) = %v, want ErrConflict", err)
 	}
-	bypassedC2, err := env.store.RetryCommitCache(ctx, vol.ID, c2.ID, task.RetryOptions{BypassDependency: true})
-	if err != nil || bypassedC2.Status != CommitStatusProcessing {
-		t.Fatalf("RetryCommitCache(c2, BypassDependency:true) = (%+v, %v)", bypassedC2, err)
-	}
-	t2After, err := env.tasks.Get(ctx, c2.CacheTaskID)
-	if err != nil || t2After.DependsOnTaskID != "" || t2After.Status != task.StatusPending {
-		t.Fatalf("t2 after BypassDependency = (%+v, %v), want empty DependsOnTaskID and pending", t2After, err)
+	var seenC2TaskID string
+	bypassedC2, err := env.store.ResetCommitForRetry(ctx, vol.ID, c2.ID, true, func(_ context.Context, tx pgx.Tx, c Commit) error {
+		if tx == nil {
+			t.Fatalf("expected non-nil tx in beforeCommit")
+		}
+		seenC2TaskID = c.CacheTaskID
+		return nil
+	})
+	if err != nil || bypassedC2.Status != CommitStatusProcessing || seenC2TaskID != c2.CacheTaskID {
+		t.Fatalf("ResetCommitForRetry(c2, allowProcessing:true) = (%+v, %v, task=%q)", bypassedC2, err, seenC2TaskID)
 	}
 
-	retriedC1, err := env.store.RetryCommitCache(ctx, vol.ID, c1.ID, task.RetryOptions{ResetAttempts: true})
-	if err != nil || retriedC1.Status != CommitStatusProcessing || retriedC1.StatusError != "" {
-		t.Fatalf("RetryCommitCache(failed c1) = (%+v, %v)", retriedC1, err)
+	if _, err := env.store.ResetCommitForRetry(ctx, vol.ID, c1.ID, false, func(_ context.Context, _ pgx.Tx, _ Commit) error {
+		return errors.New("abort retry")
+	}); err == nil {
+		t.Fatalf("expected ResetCommitForRetry to abort when beforeCommit fails")
 	}
-	t1After, err := env.tasks.Get(ctx, c1.CacheTaskID)
-	if err != nil || t1After.Status != task.StatusPending {
-		t.Fatalf("t1 after RetryCommitCache = (%+v, %v), want pending", t1After, err)
+	stillFailedC1, err := env.store.GetCommit(ctx, vol.ID, c1.ID)
+	if err != nil || stillFailedC1.Status != CommitStatusFailed {
+		t.Fatalf("c1 after aborted ResetCommitForRetry = (%+v, %v), want failed", stillFailedC1, err)
+	}
+
+	retriedC1, err := env.store.ResetCommitForRetry(ctx, vol.ID, c1.ID, false, nil)
+	if err != nil || retriedC1.Status != CommitStatusProcessing || retriedC1.StatusError != "" {
+		t.Fatalf("ResetCommitForRetry(failed c1) = (%+v, %v)", retriedC1, err)
 	}
 
 	go func() {
@@ -317,8 +311,8 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 		t.Fatalf("WaitCommitReady(c1) = (%+v, %v), want success", readyC1, err)
 	}
 
-	if _, err := env.store.RetryCommitCache(ctx, vol.ID, c1.ID, task.RetryOptions{}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("RetryCommitCache(success c1) = %v, want ErrConflict", err)
+	if _, err := env.store.ResetCommitForRetry(ctx, vol.ID, c1.ID, false, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ResetCommitForRetry(success c1) = %v, want ErrConflict", err)
 	}
 
 	c3 := env.mustWriteAndCommit(t, vol.ID, "main", "/f3.txt", []byte("three"), WritePathOptions{}, CommitOptions{})
@@ -326,12 +320,12 @@ func TestCommitStatusStateMachineChainAndRetry(t *testing.T) {
 		t.Fatalf("MarkCommitReady(c3): %v", err)
 	}
 	c4 := env.mustWriteAndCommit(t, vol.ID, "main", "/f4.txt", []byte("four"), WritePathOptions{}, CommitOptions{})
-	t4, err := env.tasks.Get(ctx, c4.CacheTaskID)
-	if err != nil {
-		t.Fatalf("tasks.Get(t4): %v", err)
+	s4, ok := env.outbox.getSpec(c4.CacheTaskID)
+	if !ok {
+		t.Fatalf("outbox missing spec for c4")
 	}
-	if t4.DependsOnTaskID != "" {
-		t.Fatalf("t4.DependsOnTaskID when parent c3 is already success = %q, want empty", t4.DependsOnTaskID)
+	if s4.ParentCacheTaskID != "" {
+		t.Fatalf("s4.ParentCacheTaskID when parent c3 is already success = %q, want empty", s4.ParentCacheTaskID)
 	}
 }
 
@@ -759,122 +753,4 @@ func TestUpperWriteFilesBatchNetQuota(t *testing.T) {
 	if got := env.mustReadFile(t, vol.ID, "main", "/f2"); got != "" {
 		t.Fatalf("/f2 = %q, want empty", got)
 	}
-}
-
-func TestDurableReclaimPendingFailedAndProcessing(t *testing.T) {
-	env := newTestEnv(t)
-	ctx := context.Background()
-
-	vol, _, err := env.store.CreateVolume(ctx, CreateVolumeOptions{Name: "reclaim-modes"})
-	if err != nil {
-		t.Fatalf("CreateVolume(): %v", err)
-	}
-
-	if _, err := env.store.CreateBranch(ctx, vol.ID, "b-pending", "main"); err != nil {
-		t.Fatalf("CreateBranch(b-pending): %v", err)
-	}
-	cPending := env.mustWriteAndCommit(t, vol.ID, "b-pending", "/p.txt", []byte("pending"), WritePathOptions{}, CommitOptions{})
-	if err := env.store.DeleteBranch(ctx, vol.ID, "b-pending"); err != nil {
-		t.Fatalf("DeleteBranch(b-pending): %v", err)
-	}
-	tPending, err := env.tasks.Get(ctx, cPending.CacheTaskID)
-	if err != nil || tPending.Status != task.StatusSuccess || !strings.Contains(string(tPending.Result), "commit_deleted") {
-		t.Fatalf("pending cache task after DeleteBranch = (%+v, %v), want canceled success", tPending, err)
-	}
-	env.waitReclaim()
-	env.assertLayerMissing(t, cPending.LayerID)
-	env.assertCacheMissing(t, cPending.LayerID)
-
-	if _, err := env.store.CreateBranch(ctx, vol.ID, "b-failed", "main"); err != nil {
-		t.Fatalf("CreateBranch(b-failed): %v", err)
-	}
-	cFailed := env.mustWriteAndCommit(t, vol.ID, "b-failed", "/f.txt", []byte("failed"), WritePathOptions{}, CommitOptions{})
-	if _, err := env.pool.Exec(ctx, `UPDATE task.tasks SET status = 'failed', last_error = 'boom' WHERE id = $1`, string(cFailed.CacheTaskID)); err != nil {
-		t.Fatalf("mark cFailed task failed: %v", err)
-	}
-	if err := env.store.MarkCommitFailed(ctx, vol.ID, cFailed.ID, "boom"); err != nil {
-		t.Fatalf("MarkCommitFailed(cFailed): %v", err)
-	}
-	if err := env.store.DeleteBranch(ctx, vol.ID, "b-failed"); err != nil {
-		t.Fatalf("DeleteBranch(b-failed): %v", err)
-	}
-	env.waitReclaim()
-	env.assertLayerMissing(t, cFailed.LayerID)
-
-	if _, err := env.store.CreateBranch(ctx, vol.ID, "b-proc", "main"); err != nil {
-		t.Fatalf("CreateBranch(b-proc): %v", err)
-	}
-	cProc := env.mustWriteAndCommit(t, vol.ID, "b-proc", "/proc.txt", []byte("proc"), WritePathOptions{}, CommitOptions{})
-
-	startedCh := make(chan struct{})
-	releaseCh := make(chan struct{})
-	cacheRunner, err := task.NewRunner(task.RunnerOptions{
-		DB:              env.pool,
-		WorkerID:        "fake-cache-worker",
-		Concurrency:     1,
-		PollInterval:    20 * time.Millisecond,
-		LeaseTTL:        5 * time.Second,
-		ReclaimInterval: 50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("task.NewRunner(cache): %v", err)
-	}
-	if err := cacheRunner.RegisterHandler(TaskModule, TaskKindBuildLayerCache, task.Handler{
-		Run: func(ctx context.Context, tk task.Task) (json.RawMessage, error) {
-			if tk.ID == cProc.CacheTaskID {
-				close(startedCh)
-				<-releaseCh
-				return nil, task.Permanent(errors.New("simulated terminal failure"))
-			}
-			return json.RawMessage(`{"ok":true}`), nil
-		},
-	}); err != nil {
-		t.Fatalf("RegisterHandler(cache): %v", err)
-	}
-	if err := cacheRunner.Start(ctx); err != nil {
-		t.Fatalf("cacheRunner.Start(): %v", err)
-	}
-	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = cacheRunner.Stop(stopCtx)
-	}()
-
-	select {
-	case <-startedCh:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for fake cache worker to claim %s", cProc.CacheTaskID)
-	}
-
-	if err := env.store.DeleteBranch(ctx, vol.ID, "b-proc"); err != nil {
-		t.Fatalf("DeleteBranch(b-proc): %v", err)
-	}
-
-	reclaimTasks, err := env.tasks.List(ctx, task.ListFilter{
-		Module: TaskModule,
-		Kind:   TaskKindReclaimLayer,
-	})
-	if err != nil {
-		t.Fatalf("tasks.List(reclaim): %v", err)
-	}
-	var procReclaim *task.Task
-	wantDedupe := "volume:reclaim:" + string(cProc.LayerID)
-	for i := range reclaimTasks {
-		if reclaimTasks[i].DedupeKey == wantDedupe {
-			procReclaim = &reclaimTasks[i]
-			break
-		}
-	}
-	if procReclaim == nil {
-		t.Fatalf("expected reclaim_layer task with dedupe_key %q", wantDedupe)
-	}
-	if procReclaim.DependsOnTaskID != cProc.CacheTaskID || procReclaim.DependsOnMode != task.DependsOnTerminal {
-		t.Fatalf("reclaim task dep = (%q, %q), want (%q, terminal)", procReclaim.DependsOnTaskID, procReclaim.DependsOnMode, cProc.CacheTaskID)
-	}
-	env.assertLayerExists(t, cProc.LayerID)
-
-	close(releaseCh)
-	env.waitReclaim()
-	env.assertLayerMissing(t, cProc.LayerID)
-	env.assertCacheMissing(t, cProc.LayerID)
 }

@@ -5,7 +5,7 @@ import (
 	"net/http"
 
 	"github.com/starsrc/bowl/internal/control/api"
-	"github.com/starsrc/bowl/internal/task"
+	"github.com/starsrc/bowl/internal/control/task"
 )
 
 func (h *httpServer) requireTasks() error {

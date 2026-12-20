@@ -290,9 +290,9 @@ func (s *pgStore) ResetBranch(ctx context.Context, volID VolumeID, name, targetR
 				return err
 			}
 
-			var targets []reclaimTarget
+			var targets []ReclaimTarget
 			if oldUpperID != "" {
-				targets = append(targets, reclaimTarget{layerID: oldUpperID})
+				targets = append(targets, ReclaimTarget{LayerID: oldUpperID})
 			}
 			if opts.Prune {
 				reclaimed, err := q.DeleteUnreachableCommits(ctx, string(volID))
@@ -423,7 +423,7 @@ func (s *pgStore) DiscardUpper(ctx context.Context, volID VolumeID, branch strin
 				return err
 			}
 			if oldUpperID != "" {
-				return s.scheduleReclaimTx(ctx, tx, []reclaimTarget{{layerID: oldUpperID}})
+				return s.scheduleReclaimTx(ctx, tx, []ReclaimTarget{{LayerID: oldUpperID}})
 			}
 			return nil
 		})
@@ -506,9 +506,9 @@ func (s *pgStore) DeleteBranch(ctx context.Context, volID VolumeID, name string)
 		if err != nil {
 			return err
 		}
-		var targets []reclaimTarget
+		var targets []ReclaimTarget
 		if branchRow.UpperLayerID != "" {
-			targets = append(targets, reclaimTarget{layerID: layer.LayerID(branchRow.UpperLayerID)})
+			targets = append(targets, ReclaimTarget{LayerID: layer.LayerID(branchRow.UpperLayerID)})
 		}
 		targets = append(targets, reclaimTargetsFromDeletedCommits(reclaimed)...)
 		return s.scheduleReclaimTx(ctx, tx, targets)

@@ -131,7 +131,7 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 			return err
 		}
 
-		cacheTask, err := s.enqueueBuildCacheTx(ctx, tx, volID, commitID, layerMeta.ID, parentLayerID, quota.MaxBytes, "")
+		cacheTaskID, err := s.enqueueBuildCacheTx(ctx, tx, volID, commitID, layerMeta.ID, parentLayerID, quota.MaxBytes, "")
 		if err != nil {
 			return err
 		}
@@ -148,7 +148,7 @@ func (s *pgStore) CreateVolume(ctx context.Context, opts CreateVolumeOptions) (V
 			SnapshotFiles: initialUsage.Files,
 			CreatedAtNs:   now,
 			Status:        string(CommitStatusProcessing),
-			CacheTaskID:   string(cacheTask.ID),
+			CacheTaskID:   cacheTaskID,
 			StatusError:   "",
 		})
 		if err != nil {
@@ -295,7 +295,7 @@ func (s *pgStore) DeleteVolume(ctx context.Context, id VolumeID) error {
 		if _, err := q.DeleteVolume(ctx, string(id)); err != nil {
 			return err
 		}
-		targets := make([]reclaimTarget, 0, len(upperLayers)+len(commitLayers))
+		targets := make([]ReclaimTarget, 0, len(upperLayers)+len(commitLayers))
 		targets = append(targets, reclaimTargetsFromLayerIDs(upperLayers)...)
 		targets = append(targets, reclaimTargetsFromVolumeLayers(commitLayers)...)
 		return s.scheduleReclaimTx(ctx, tx, targets)

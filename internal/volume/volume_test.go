@@ -4,25 +4,216 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
-	"github.com/starsrc/bowl/internal/task"
 )
+
+type testOutbox struct {
+	runCache   bool
+	runReclaim bool
+
+	seq atomic.Int64
+
+	mu       sync.Mutex
+	store    Store
+	specs    map[string]CommitCacheSpec
+	cacheQ   []CommitCacheSpec
+	reclaimQ []layer.LayerID
+	active   int
+	closed   bool
+	wakeCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+func newTestOutbox(runCache, runReclaim bool) *testOutbox {
+	o := &testOutbox{
+		runCache:   runCache,
+		runReclaim: runReclaim,
+		specs:      make(map[string]CommitCacheSpec),
+		wakeCh:     make(chan struct{}, 1),
+		doneCh:     make(chan struct{}),
+	}
+	go o.loop()
+	return o
+}
+
+func (o *testOutbox) attach(store Store) {
+	o.mu.Lock()
+	o.store = store
+	o.mu.Unlock()
+	o.wake()
+}
+
+func (o *testOutbox) wake() {
+	select {
+	case o.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (o *testOutbox) close() {
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return
+	}
+	o.closed = true
+	o.mu.Unlock()
+	o.wake()
+	<-o.doneCh
+}
+
+func (o *testOutbox) getSpec(id string) (CommitCacheSpec, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	spec, ok := o.specs[id]
+	return spec, ok
+}
+
+func (o *testOutbox) OnCommitCreatedTx(_ context.Context, _ pgx.Tx, spec CommitCacheSpec) (string, error) {
+	id := fmt.Sprintf("test-job-%d", o.seq.Add(1))
+	o.mu.Lock()
+	o.specs[id] = spec
+	if o.runCache {
+		o.cacheQ = append(o.cacheQ, spec)
+	}
+	o.mu.Unlock()
+	if o.runCache {
+		o.wake()
+	}
+	return id, nil
+}
+
+func (o *testOutbox) OnLayersUnreferencedTx(_ context.Context, _ pgx.Tx, targets []ReclaimTarget) error {
+	if !o.runReclaim {
+		return nil
+	}
+	o.mu.Lock()
+	for _, target := range targets {
+		if target.LayerID != "" {
+			o.reclaimQ = append(o.reclaimQ, target.LayerID)
+		}
+	}
+	o.mu.Unlock()
+	o.wake()
+	return nil
+}
+
+func (o *testOutbox) OnLayerOrphaned(_ context.Context, layerID layer.LayerID) {
+	if !o.runReclaim || layerID == "" {
+		return
+	}
+	o.mu.Lock()
+	o.reclaimQ = append(o.reclaimQ, layerID)
+	o.mu.Unlock()
+	o.wake()
+}
+
+func (o *testOutbox) waitReclaim() {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		o.mu.Lock()
+		idle := len(o.reclaimQ) == 0 && o.active == 0
+		o.mu.Unlock()
+		if idle {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (o *testOutbox) loop() {
+	defer close(o.doneCh)
+	for {
+		o.mu.Lock()
+		store := o.store
+		if store == nil {
+			closed := o.closed
+			o.mu.Unlock()
+			if closed {
+				return
+			}
+			<-o.wakeCh
+			continue
+		}
+		if len(o.cacheQ) > 0 {
+			spec := o.cacheQ[0]
+			o.cacheQ = o.cacheQ[1:]
+			o.active++
+			o.mu.Unlock()
+			o.runCacheSpec(store, spec)
+			o.mu.Lock()
+			o.active--
+			o.mu.Unlock()
+			continue
+		}
+		if len(o.reclaimQ) > 0 {
+			layerID := o.reclaimQ[0]
+			o.reclaimQ = o.reclaimQ[1:]
+			o.active++
+			o.mu.Unlock()
+			_ = store.ReclaimLayer(context.Background(), layerID)
+			o.mu.Lock()
+			o.active--
+			o.mu.Unlock()
+			continue
+		}
+		if o.closed {
+			o.mu.Unlock()
+			return
+		}
+		o.mu.Unlock()
+		<-o.wakeCh
+	}
+}
+
+func (o *testOutbox) runCacheSpec(store Store, spec CommitCacheSpec) {
+	ctx := context.Background()
+	_, err := store.BuildLayerCache(ctx, LayerCacheBuildRequest{
+		LayerID:       spec.LayerID,
+		ParentLayerID: spec.ParentLayerID,
+		DiskSizeBytes: spec.DiskSizeBytes,
+	})
+	if err != nil {
+		if errors.Is(err, layer.ErrNotFound) {
+			_ = store.ReclaimLayer(ctx, spec.LayerID)
+			return
+		}
+		for range 20 {
+			merr := store.MarkCommitFailed(ctx, spec.VolumeID, spec.CommitID, err.Error())
+			if merr == nil || !errors.Is(merr, ErrNotFound) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return
+	}
+	for range 20 {
+		merr := store.MarkCommitReady(ctx, spec.VolumeID, spec.CommitID)
+		if merr == nil || !errors.Is(merr, ErrNotFound) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 type testEnv struct {
 	pool    *pgxpool.Pool
 	objects objectstore.Store
 	layers  layer.Store
-	tasks   task.Store
-	runner  *task.Runner
+	outbox  *testOutbox
 	store   *pgStore
 }
 
@@ -47,47 +238,21 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("layer.New() error = %v", err)
 	}
 
-	taskStore, err := task.New(ctx, task.Options{
-		DB: pool,
-	})
-	if err != nil {
-		t.Fatalf("task.New() error = %v", err)
-	}
-
+	outbox := newTestOutbox(false, true)
 	volStore, err := New(ctx, Options{
 		DB:      pool,
 		Layers:  layerStore,
 		Objects: objStore,
-		Tasks:   taskStore,
+		Outbox:  outbox,
 	})
 	if err != nil {
+		outbox.close()
 		t.Fatalf("volume.New() error = %v", err)
 	}
-
-	runner, err := task.NewRunner(task.RunnerOptions{
-		DB:              pool,
-		WorkerID:        "volume-test-reclaim",
-		Concurrency:     2,
-		PollInterval:    20 * time.Millisecond,
-		LeaseTTL:        5 * time.Second,
-		ReclaimInterval: 50 * time.Millisecond,
-		BaseBackoff:     10 * time.Millisecond,
-		MaxBackoff:      50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("task.NewRunner() error = %v", err)
-	}
-	if err := registerReclaimHandler(runner, volStore); err != nil {
-		t.Fatalf("registerReclaimHandler() error = %v", err)
-	}
-	if err := runner.Start(ctx); err != nil {
-		t.Fatalf("runner.Start() error = %v", err)
-	}
+	outbox.attach(volStore)
 
 	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = runner.Stop(stopCtx)
+		outbox.close()
 		_ = volStore.Close()
 	})
 
@@ -95,8 +260,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		pool:    pool,
 		objects: objStore,
 		layers:  layerStore,
-		tasks:   taskStore,
-		runner:  runner,
+		outbox:  outbox,
 		store:   volStore.(*pgStore),
 	}
 }
@@ -111,23 +275,7 @@ func (e *testEnv) countLayers(t *testing.T) int64 {
 }
 
 func (e *testEnv) waitReclaim() {
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		pending, err1 := e.tasks.List(context.Background(), task.ListFilter{
-			Module: TaskModule,
-			Kind:   TaskKindReclaimLayer,
-			Status: task.StatusPending,
-		})
-		processing, err2 := e.tasks.List(context.Background(), task.ListFilter{
-			Module: TaskModule,
-			Kind:   TaskKindReclaimLayer,
-			Status: task.StatusProcessing,
-		})
-		if err1 == nil && err2 == nil && len(pending) == 0 && len(processing) == 0 {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	e.outbox.waitReclaim()
 }
 
 func (e *testEnv) assertLayerMissing(t *testing.T, id layer.LayerID) {
@@ -276,9 +424,6 @@ func TestValidationAndConstructorErrors(t *testing.T) {
 	}
 	if _, err := New(context.Background(), Options{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("New(empty opts) = %v, want ErrInvalidInput", err)
-	}
-	if err := RegisterTaskHandlers(nil, nil); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("RegisterTaskHandlers(nil, nil) = %v, want ErrInvalidInput", err)
 	}
 }
 
@@ -1548,116 +1693,5 @@ func TestPathDirectAPIs(t *testing.T) {
 	env.mustNotExist(t, vol.ID, "main", "/a")
 	if err := env.store.DeletePath(ctx, vol.ID, "main", "/a"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("DeletePath(missing) = %v, want ErrNotFound", err)
-	}
-}
-
-func TestStoreCloseDrainsAsyncReclaimer(t *testing.T) {
-	pool := pgtest.OpenPool(t)
-	ctx := context.Background()
-
-	objStore, err := objectstore.New(ctx, objectstore.Options{
-		DataDir: t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("objectstore.New(): %v", err)
-	}
-	layerStore, err := layer.New(ctx, layer.Options{
-		DB:      pool,
-		Objects: objStore,
-	})
-	if err != nil {
-		t.Fatalf("layer.New(): %v", err)
-	}
-	taskStore, err := task.New(ctx, task.Options{
-		DB: pool,
-	})
-	if err != nil {
-		t.Fatalf("task.New(): %v", err)
-	}
-	volStore, err := New(ctx, Options{
-		DB:      pool,
-		Layers:  layerStore,
-		Objects: objStore,
-		Tasks:   taskStore,
-	})
-	if err != nil {
-		t.Fatalf("volume.New(): %v", err)
-	}
-
-	vol, c0, err := volStore.CreateVolume(ctx, CreateVolumeOptions{Name: "drain"})
-	if err != nil {
-		t.Fatalf("CreateVolume(): %v", err)
-	}
-	if err := volStore.WriteFile(ctx, vol.ID, "main", "/x.txt", []byte("data"), WritePathOptions{}); err != nil {
-		t.Fatalf("WriteFile(): %v", err)
-	}
-	c1, err := volStore.Commit(ctx, vol.ID, "main", CommitOptions{})
-	if err != nil {
-		t.Fatalf("Commit(): %v", err)
-	}
-	mainBr, err := volStore.GetBranch(ctx, vol.ID, "main")
-	if err != nil {
-		t.Fatalf("GetBranch(main): %v", err)
-	}
-	if err := volStore.DeleteVolume(ctx, vol.ID); err != nil {
-		t.Fatalf("DeleteVolume(): %v", err)
-	}
-
-	if err := volStore.Close(); err != nil {
-		t.Fatalf("Close(): %v", err)
-	}
-
-	volStore2, err := New(ctx, Options{
-		DB:          pool,
-		Layers:      layerStore,
-		Objects:     objStore,
-		Tasks:       taskStore,
-		SkipMigrate: true,
-	})
-	if err != nil {
-		t.Fatalf("volume.New() for drain: %v", err)
-	}
-	defer func() { _ = volStore2.Close() }()
-
-	runner, err := task.NewRunner(task.RunnerOptions{
-		DB:              pool,
-		WorkerID:        "volume-drain-worker",
-		Concurrency:     2,
-		PollInterval:    20 * time.Millisecond,
-		LeaseTTL:        5 * time.Second,
-		ReclaimInterval: 50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("task.NewRunner(): %v", err)
-	}
-	if err := RegisterTaskHandlers(runner, volStore2); err != nil {
-		t.Fatalf("RegisterTaskHandlers(): %v", err)
-	}
-	if err := runner.Start(ctx); err != nil {
-		t.Fatalf("runner.Start(): %v", err)
-	}
-	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = runner.Stop(stopCtx)
-	}()
-
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		pending, _ := taskStore.List(ctx, task.ListFilter{Module: TaskModule, Kind: TaskKindReclaimLayer, Status: task.StatusPending})
-		processing, _ := taskStore.List(ctx, task.ListFilter{Module: TaskModule, Kind: TaskKindReclaimLayer, Status: task.StatusProcessing})
-		if len(pending) == 0 && len(processing) == 0 {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	for _, lid := range []layer.LayerID{c0.LayerID, c1.LayerID, mainBr.UpperLayerID} {
-		if _, err := layerStore.StatLayer(ctx, lid); !errors.Is(err, layer.ErrNotFound) {
-			t.Fatalf("StatLayer(%s) after durable reclaim = %v, want layer.ErrNotFound", lid, err)
-		}
-		if _, err := volStore2.(*pgStore).getLayerCache(ctx, lid); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("getLayerCache(%s) after durable reclaim = %v, want ErrNotFound", lid, err)
-		}
 	}
 }

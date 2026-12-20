@@ -3,7 +3,6 @@ package volume
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,13 +11,11 @@ import (
 	"reflect"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume/ext4meta"
 )
 
@@ -26,7 +23,6 @@ type lcTestEnv struct {
 	pool    *pgxpool.Pool
 	objects objectstore.Store
 	layers  layer.Store
-	tasks   task.Store
 	store   *pgStore
 }
 
@@ -47,15 +43,10 @@ func setupLCTestEnv(t *testing.T) *lcTestEnv {
 	if err != nil {
 		t.Fatalf("layer.New: %v", err)
 	}
-	tasks, err := task.New(ctx, task.Options{DB: pool})
-	if err != nil {
-		t.Fatalf("task.New: %v", err)
-	}
 	rawStore, err := New(ctx, Options{
 		DB:                    pool,
 		Layers:                layers,
 		Objects:               objects,
-		Tasks:                 tasks,
 		DefaultVolumeMaxBytes: 128 << 20,
 	})
 	if err != nil {
@@ -68,7 +59,6 @@ func setupLCTestEnv(t *testing.T) *lcTestEnv {
 		pool:    pool,
 		objects: objects,
 		layers:  layers,
-		tasks:   tasks,
 		store:   rawStore.(*pgStore),
 	}
 }
@@ -118,34 +108,17 @@ func lcCountTableRows(t *testing.T, pool *pgxpool.Pool, table string) int64 {
 	return n
 }
 
-func lcWaitForTaskTerminal(t *testing.T, ts task.Store, id task.TaskID) task.Task {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		got, err := ts.Get(context.Background(), id)
-		if err != nil {
-			t.Fatalf("task.Get(%s): %v", id, err)
-		}
-		if got.Status == task.StatusSuccess || got.Status == task.StatusFailed {
-			return got
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for task %s", id)
-	return task.Task{}
-}
-
 func TestLayerCacheBuildFullHitAndLoad(t *testing.T) {
 	env := setupLCTestEnv(t)
 	ctx := context.Background()
 
-	if _, _, err := env.store.buildLayerCache(nil, layerCacheBuildRequest{LayerID: "l1"}); !errors.Is(err, ErrNilContext) {
+	if _, _, err := env.store.buildLayerCache(nil, LayerCacheBuildRequest{LayerID: "l1"}); !errors.Is(err, ErrNilContext) {
 		t.Fatalf("buildLayerCache(nil ctx) = %v, want ErrNilContext", err)
 	}
-	if _, _, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{LayerID: ""}); !errors.Is(err, ErrInvalidInput) {
+	if _, _, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{LayerID: ""}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("buildLayerCache(empty layer) = %v, want ErrInvalidInput", err)
 	}
-	if _, _, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{LayerID: "missing-layer"}); !errors.Is(err, layer.ErrNotFound) {
+	if _, _, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{LayerID: "missing-layer"}); !errors.Is(err, layer.ErrNotFound) {
 		t.Fatalf("buildLayerCache(missing) = %v, want layer.ErrNotFound", err)
 	}
 
@@ -153,17 +126,17 @@ func TestLayerCacheBuildFullHitAndLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create unsealed: %v", err)
 	}
-	if _, _, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{LayerID: unsealed.ID}); !errors.Is(err, layer.ErrNotSealed) {
+	if _, _, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{LayerID: unsealed.ID}); !errors.Is(err, layer.ErrNotSealed) {
 		t.Fatalf("buildLayerCache(unsealed) = %v, want layer.ErrNotSealed", err)
 	}
 
 	baseID := lcCreateBaseLayer(t, env)
-	entry, stats, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{LayerID: baseID})
+	entry, stats, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{LayerID: baseID})
 	if err != nil {
 		t.Fatalf("buildLayerCache(base): %v", err)
 	}
-	if stats.Mode != layerCacheBuildModeFull {
-		t.Fatalf("stats.Mode = %q, want %q", stats.Mode, layerCacheBuildModeFull)
+	if stats.Mode != LayerCacheBuildModeFull {
+		t.Fatalf("stats.Mode = %q, want %q", stats.Mode, LayerCacheBuildModeFull)
 	}
 	if entry.LayerID != baseID || entry.Ext4DiskSizeBytes != 128<<20 || entry.InodeCount == 0 {
 		t.Fatalf("unexpected entry: %+v", entry)
@@ -177,11 +150,11 @@ func TestLayerCacheBuildFullHitAndLoad(t *testing.T) {
 		t.Fatalf("getLayerCache mismatch: got %+v, want %+v", gotEntry, entry)
 	}
 
-	hitEntry, hitStats, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{LayerID: baseID})
+	hitEntry, hitStats, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{LayerID: baseID})
 	if err != nil {
 		t.Fatalf("buildLayerCache(hit): %v", err)
 	}
-	if hitStats.Mode != layerCacheBuildModeHit || !reflect.DeepEqual(hitEntry.RawMetaExtents, entry.RawMetaExtents) {
+	if hitStats.Mode != LayerCacheBuildModeHit || !reflect.DeepEqual(hitEntry.RawMetaExtents, entry.RawMetaExtents) {
 		t.Fatalf("expected hit returning same extents, got mode=%q", hitStats.Mode)
 	}
 
@@ -239,11 +212,11 @@ func TestLayerCacheBuildSameTreeFullSharePartialShareAndDeleteGC(t *testing.T) {
 	ctx := context.Background()
 
 	layerA := lcCreateBaseLayer(t, env)
-	entryA, statsA, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{
+	entryA, statsA, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{
 		LayerID:       layerA,
 		DiskSizeBytes: 128 << 20,
 	})
-	if err != nil || statsA.Mode != layerCacheBuildModeFull {
+	if err != nil || statsA.Mode != LayerCacheBuildModeFull {
 		t.Fatalf("buildLayerCache(A) = (%+v, %v)", statsA, err)
 	}
 
@@ -255,7 +228,7 @@ func TestLayerCacheBuildSameTreeFullSharePartialShareAndDeleteGC(t *testing.T) {
 		t.Fatalf("Seal B: %v", err)
 	}
 
-	entryB, statsB, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{
+	entryB, statsB, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{
 		LayerID:       cloneB.ID,
 		ParentLayerID: layerA,
 		DiskSizeBytes: 128 << 20,
@@ -263,8 +236,8 @@ func TestLayerCacheBuildSameTreeFullSharePartialShareAndDeleteGC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildLayerCache(B): %v", err)
 	}
-	if statsB.Mode != layerCacheBuildModeShared {
-		t.Fatalf("buildLayerCache(B) mode = %q, want %q", statsB.Mode, layerCacheBuildModeShared)
+	if statsB.Mode != LayerCacheBuildModeShared {
+		t.Fatalf("buildLayerCache(B) mode = %q, want %q", statsB.Mode, LayerCacheBuildModeShared)
 	}
 	if !reflect.DeepEqual(entryB.RawMetaExtents, entryA.RawMetaExtents) || !reflect.DeepEqual(entryB.Ext4MetaExtents, entryA.Ext4MetaExtents) {
 		t.Fatalf("expected B to share both raw and ext4 extents with A")
@@ -290,7 +263,7 @@ func TestLayerCacheBuildSameTreeFullSharePartialShareAndDeleteGC(t *testing.T) {
 	if _, err := env.layers.Seal(ctx, cloneC.ID); err != nil {
 		t.Fatalf("Seal C: %v", err)
 	}
-	entryC, statsC, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{
+	entryC, statsC, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{
 		LayerID:       cloneC.ID,
 		ParentLayerID: cloneB.ID,
 		DiskSizeBytes: 256 << 20,
@@ -298,8 +271,8 @@ func TestLayerCacheBuildSameTreeFullSharePartialShareAndDeleteGC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildLayerCache(C): %v", err)
 	}
-	if statsC.Mode != layerCacheBuildModeSharedRaw {
-		t.Fatalf("buildLayerCache(C) mode = %q, want %q", statsC.Mode, layerCacheBuildModeSharedRaw)
+	if statsC.Mode != LayerCacheBuildModeSharedRaw {
+		t.Fatalf("buildLayerCache(C) mode = %q, want %q", statsC.Mode, LayerCacheBuildModeSharedRaw)
 	}
 	if !reflect.DeepEqual(entryC.RawMetaExtents, entryB.RawMetaExtents) {
 		t.Fatalf("expected C to share raw extents with B")
@@ -346,7 +319,7 @@ func TestLayerCacheBuildIncrementalDeltaAndParentObjectMissingFallback(t *testin
 	ctx := context.Background()
 
 	layerA := lcCreateBaseLayer(t, env)
-	entryA, _, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{LayerID: layerA})
+	entryA, _, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{LayerID: layerA})
 	if err != nil {
 		t.Fatalf("buildLayerCache(A): %v", err)
 	}
@@ -387,15 +360,15 @@ func TestLayerCacheBuildIncrementalDeltaAndParentObjectMissingFallback(t *testin
 		t.Fatalf("Seal B: %v", err)
 	}
 
-	_, statsB, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{
+	_, statsB, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{
 		LayerID:       cloneB.ID,
 		ParentLayerID: layerA,
 	})
 	if err != nil {
 		t.Fatalf("buildLayerCache(B incremental): %v", err)
 	}
-	if statsB.Mode != layerCacheBuildModeIncremental {
-		t.Fatalf("buildLayerCache(B) mode = %q, want %q", statsB.Mode, layerCacheBuildModeIncremental)
+	if statsB.Mode != LayerCacheBuildModeIncremental {
+		t.Fatalf("buildLayerCache(B) mode = %q, want %q", statsB.Mode, LayerCacheBuildModeIncremental)
 	}
 
 	wantB, err := env.layers.ExportTree(ctx, cloneB.ID)
@@ -430,15 +403,15 @@ func TestLayerCacheBuildIncrementalDeltaAndParentObjectMissingFallback(t *testin
 	if _, err := env.layers.Seal(ctx, cloneC.ID); err != nil {
 		t.Fatalf("Seal C: %v", err)
 	}
-	_, statsC, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{
+	_, statsC, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{
 		LayerID:       cloneC.ID,
 		ParentLayerID: layerA,
 	})
 	if err != nil {
 		t.Fatalf("buildLayerCache(C fallback): %v", err)
 	}
-	if statsC.Mode != layerCacheBuildModeFull {
-		t.Fatalf("buildLayerCache(C) mode = %q, want %q", statsC.Mode, layerCacheBuildModeFull)
+	if statsC.Mode != LayerCacheBuildModeFull {
+		t.Fatalf("buildLayerCache(C) mode = %q, want %q", statsC.Mode, LayerCacheBuildModeFull)
 	}
 }
 
@@ -448,7 +421,7 @@ func TestLayerCacheConcurrentDeleteParentAndBuildChildNoUAF(t *testing.T) {
 
 	for iter := range 12 {
 		parentID := lcCreateBaseLayer(t, env)
-		if _, _, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{
+		if _, _, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{
 			LayerID:       parentID,
 			DiskSizeBytes: 128 << 20,
 		}); err != nil {
@@ -480,7 +453,7 @@ func TestLayerCacheConcurrentDeleteParentAndBuildChildNoUAF(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, _, buildErr = env.store.buildLayerCache(ctx, layerCacheBuildRequest{
+			_, _, buildErr = env.store.buildLayerCache(ctx, LayerCacheBuildRequest{
 				LayerID:       childMeta.ID,
 				ParentLayerID: parentID,
 				DiskSizeBytes: 128 << 20,
@@ -530,7 +503,7 @@ func TestLayerCacheConcurrentSingleflightSameLayer(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			e, _, err := env.store.buildLayerCache(ctx, layerCacheBuildRequest{LayerID: layerID})
+			e, _, err := env.store.buildLayerCache(ctx, LayerCacheBuildRequest{LayerID: layerID})
 			entries[idx] = e
 			errs[idx] = err
 		}(i)
@@ -551,143 +524,5 @@ func TestLayerCacheConcurrentSingleflightSameLayer(t *testing.T) {
 	}
 	if refs := lcCountTableRows(t, env.pool, "volume.layer_cache_object_refs"); refs != 0 {
 		t.Fatalf("leaked layer_cache_object_refs: %d", refs)
-	}
-}
-
-func TestLayerCacheWorkerTaskRunnerIntegration(t *testing.T) {
-	env := setupLCTestEnv(t)
-	ctx := context.Background()
-
-	vol, c0, err := env.store.CreateVolume(ctx, CreateVolumeOptions{Name: "lc-worker-ok"})
-	if err != nil {
-		t.Fatalf("CreateVolume(ok): %v", err)
-	}
-
-	volFail, cFail, err := env.store.CreateVolume(ctx, CreateVolumeOptions{Name: "lc-worker-fail"})
-	if err != nil {
-		t.Fatalf("CreateVolume(fail): %v", err)
-	}
-	tx, err := env.pool.Begin(ctx)
-	if err != nil {
-		t.Fatalf("Begin tx: %v", err)
-	}
-	if _, err := env.tasks.CancelPendingTx(ctx, tx, []task.TaskID{cFail.CacheTaskID}, "replaced_by_test"); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("CancelPendingTx(cFail): %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("Commit tx: %v", err)
-	}
-
-	runner, err := task.NewRunner(task.RunnerOptions{
-		DB:           env.pool,
-		WorkerID:     "vol-lc-worker-1",
-		Concurrency:  2,
-		PollInterval: 20 * time.Millisecond,
-		BaseBackoff:  10 * time.Millisecond,
-		MaxBackoff:   50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("task.NewRunner: %v", err)
-	}
-	if err := RegisterTaskHandlers(runner, env.store); err != nil {
-		t.Fatalf("RegisterTaskHandlers: %v", err)
-	}
-	if err := runner.Start(ctx); err != nil {
-		t.Fatalf("runner.Start: %v", err)
-	}
-	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = runner.Stop(stopCtx)
-	}()
-
-	done0 := lcWaitForTaskTerminal(t, env.tasks, c0.CacheTaskID)
-	if done0.Status != task.StatusSuccess {
-		t.Fatalf("c0 task = (status=%s err=%s), want success", done0.Status, done0.LastError)
-	}
-	var res0 buildLayerCacheResult
-	if err := json.Unmarshal(done0.Result, &res0); err != nil || res0.LayerID != c0.LayerID || res0.Mode != layerCacheBuildModeFull {
-		t.Fatalf("unexpected c0 result: %s (%v)", string(done0.Result), err)
-	}
-	gotC0, err := env.store.GetCommit(ctx, vol.ID, c0.ID)
-	if err != nil || gotC0.Status != CommitStatusSuccess {
-		t.Fatalf("GetCommit(c0) = (%+v, %v), want success", gotC0, err)
-	}
-
-	payloadHit, _ := json.Marshal(buildLayerCachePayload{
-		VolumeID:      string(vol.ID),
-		CommitID:      "nonexistent-commit-id",
-		LayerID:       c0.LayerID,
-		DiskSizeBytes: 128 << 20,
-	})
-	tHit, err := env.tasks.Enqueue(ctx, task.EnqueueRequest{
-		Module:      TaskModule,
-		Kind:        TaskKindBuildLayerCache,
-		Payload:     payloadHit,
-		MaxAttempts: 3,
-	})
-	if err != nil {
-		t.Fatalf("Enqueue tHit: %v", err)
-	}
-	doneHit := lcWaitForTaskTerminal(t, env.tasks, tHit.ID)
-	if doneHit.Status != task.StatusSuccess {
-		t.Fatalf("tHit = (status=%s err=%s), want success swallowing missing commit", doneHit.Status, doneHit.LastError)
-	}
-	var resHit buildLayerCacheResult
-	if err := json.Unmarshal(doneHit.Result, &resHit); err != nil || resHit.LayerID != c0.LayerID || resHit.Mode != layerCacheBuildModeHit {
-		t.Fatalf("unexpected tHit result: %s (%v)", string(doneHit.Result), err)
-	}
-
-	payloadMissing, _ := json.Marshal(buildLayerCachePayload{
-		VolumeID:      string(vol.ID),
-		CommitID:      "commit-deleted",
-		LayerID:       "nonexistent-layer-id",
-		DiskSizeBytes: 128 << 20,
-	})
-	tMissing, err := env.tasks.Enqueue(ctx, task.EnqueueRequest{
-		Module:      TaskModule,
-		Kind:        TaskKindBuildLayerCache,
-		Payload:     payloadMissing,
-		MaxAttempts: 3,
-	})
-	if err != nil {
-		t.Fatalf("Enqueue tMissing: %v", err)
-	}
-	doneMissing := lcWaitForTaskTerminal(t, env.tasks, tMissing.ID)
-	if doneMissing.Status != task.StatusSuccess {
-		t.Fatalf("tMissing status = %s, want success (skipped)", doneMissing.Status)
-	}
-	var resMissing buildLayerCacheResult
-	if err := json.Unmarshal(doneMissing.Result, &resMissing); err != nil || !resMissing.Skipped || resMissing.Reason != "layer_deleted" {
-		t.Fatalf("unexpected tMissing result: %s", string(doneMissing.Result))
-	}
-
-	unsealed, err := env.layers.Create(ctx)
-	if err != nil {
-		t.Fatalf("Create unsealed: %v", err)
-	}
-	payloadFail, _ := json.Marshal(buildLayerCachePayload{
-		VolumeID:      string(volFail.ID),
-		CommitID:      string(cFail.ID),
-		LayerID:       unsealed.ID,
-		DiskSizeBytes: 128 << 20,
-	})
-	tFail, err := env.tasks.Enqueue(ctx, task.EnqueueRequest{
-		Module:      TaskModule,
-		Kind:        TaskKindBuildLayerCache,
-		Payload:     payloadFail,
-		MaxAttempts: 3,
-	})
-	if err != nil {
-		t.Fatalf("Enqueue tFail: %v", err)
-	}
-	doneFail := lcWaitForTaskTerminal(t, env.tasks, tFail.ID)
-	if doneFail.Status != task.StatusFailed || doneFail.Attempt != 1 {
-		t.Fatalf("tFail = (status=%s attempt=%d), want (failed, 1)", doneFail.Status, doneFail.Attempt)
-	}
-	gotCFail, err := env.store.GetCommit(ctx, volFail.ID, cFail.ID)
-	if err != nil || gotCFail.Status != CommitStatusFailed || gotCFail.StatusError == "" {
-		t.Fatalf("GetCommit(cFail) = (%+v, %v), want failed with status_error", gotCFail, err)
 	}
 }
