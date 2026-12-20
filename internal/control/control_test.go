@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/starsrc/bowl/internal/control/api"
 	"github.com/starsrc/bowl/internal/control/client"
+	"github.com/starsrc/bowl/internal/control/task"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
@@ -32,7 +33,6 @@ import (
 	"github.com/starsrc/bowl/internal/sandbox/ingress"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume"
 )
 
@@ -311,7 +311,7 @@ func (m *mockVolumeStore) CreateVolume(_ context.Context, opts volume.CreateVolu
 		Author:      opts.Author,
 		Usage:       usage,
 		Status:      volume.CommitStatusProcessing,
-		CacheTaskID: task.TaskID(m.nextID("task")),
+		CacheTaskID: m.nextID("task"),
 		CreatedAt:   now,
 	}
 	m.volumes[id] = vol
@@ -489,7 +489,7 @@ func (m *mockVolumeStore) Commit(_ context.Context, volID volume.VolumeID, branc
 		Message:     opts.Message,
 		Author:      opts.Author,
 		Status:      volume.CommitStatusProcessing,
-		CacheTaskID: task.TaskID(m.nextID("task")),
+		CacheTaskID: m.nextID("task"),
 		CreatedAt:   now,
 	}
 	m.commits[volID][cid] = c
@@ -523,16 +523,30 @@ func (m *mockVolumeStore) WaitCommitReady(_ context.Context, volID volume.Volume
 	return c, nil
 }
 
-func (m *mockVolumeStore) RetryCommitCache(_ context.Context, volID volume.VolumeID, commitID volume.CommitID, _ task.RetryOptions) (volume.Commit, error) {
+func (m *mockVolumeStore) ResetCommitForRetry(
+	ctx context.Context,
+	volID volume.VolumeID,
+	commitID volume.CommitID,
+	_ bool,
+	beforeCommit func(ctx context.Context, tx pgx.Tx, c volume.Commit) error,
+) (volume.Commit, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	c, ok := m.commits[volID][commitID]
 	if !ok {
+		m.mu.Unlock()
 		return volume.Commit{}, volume.ErrNotFound
 	}
 	c.Status = volume.CommitStatusProcessing
 	c.StatusError = ""
+	m.mu.Unlock()
+	if beforeCommit != nil {
+		if err := beforeCommit(ctx, nil, c); err != nil {
+			return volume.Commit{}, err
+		}
+	}
+	m.mu.Lock()
 	m.commits[volID][commitID] = c
+	m.mu.Unlock()
 	return c, nil
 }
 
@@ -669,7 +683,7 @@ func (m *mockVolumeStore) doMerge(volID volume.VolumeID, targetBranch, subpath s
 		Message:       opts.Message,
 		Author:        opts.Author,
 		Status:        volume.CommitStatusProcessing,
-		CacheTaskID:   task.TaskID(m.nextID("task")),
+		CacheTaskID:   m.nextID("task"),
 		CreatedAt:     now,
 	}
 	m.commits[volID][cid] = c
@@ -1396,6 +1410,13 @@ func TestVolumesRoundTripWaitBinaryAndGuards(t *testing.T) {
 	if err != nil || cReady.Status != string(volume.CommitStatusSuccess) {
 		t.Fatalf("WaitCommitReady: %+v err=%v", cReady, err)
 	}
+	h.tasks.tasks[task.TaskID(cAsync.CacheTaskID)] = task.Task{
+		ID:          task.TaskID(cAsync.CacheTaskID),
+		Module:      VolumeTaskModule,
+		Kind:        VolumeTaskKindBuildLayerCache,
+		Status:      task.StatusFailed,
+		MaxAttempts: 3,
+	}
 	cRetried, err := h.tcpClient.RetryCommitCache(ctx, volID, cAsync.ID, api.RetryCommitCacheRequest{ResetAttempts: true})
 	if err != nil || cRetried.Status != string(volume.CommitStatusProcessing) {
 		t.Fatalf("RetryCommitCache: %+v err=%v", cRetried, err)
@@ -1976,10 +1997,12 @@ func TestPostgresEndToEndOptional(t *testing.T) {
 	if err != nil {
 		t.Fatalf("layer.New: %v", err)
 	}
-	taskStore, err := task.New(ctx, task.Options{DB: pool})
+	sched, err := NewScheduler(ctx, SchedulerOptions{DB: pool, Concurrency: 2})
 	if err != nil {
-		t.Fatalf("task.New: %v", err)
+		t.Fatalf("NewScheduler: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close(context.Background()) })
+
 	ociStore, err := oci.New(ctx, oci.Options{DB: pool, Layers: layerStore})
 	if err != nil {
 		t.Fatalf("oci.New: %v", err)
@@ -1988,7 +2011,7 @@ func TestPostgresEndToEndOptional(t *testing.T) {
 		DB:           pool,
 		Layers:       layerStore,
 		Objects:      objStore,
-		Tasks:        taskStore,
+		Outbox:       sched.VolumeOutbox(),
 		BlockDataDir: filepath.Join(tmpDir, "blocks"),
 	})
 	if err != nil {
@@ -1996,23 +2019,15 @@ func TestPostgresEndToEndOptional(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = volStore.Close() })
 
-	runner, err := task.NewRunner(task.RunnerOptions{DB: pool, Concurrency: 2})
-	if err != nil {
-		t.Fatalf("task.NewRunner: %v", err)
+	if err := sched.Start(ctx, SchedulerTargets{Volumes: volStore}); err != nil {
+		t.Fatalf("sched.Start: %v", err)
 	}
-	if err := volume.RegisterTaskHandlers(runner, volStore); err != nil {
-		t.Fatalf("RegisterTaskHandlers: %v", err)
-	}
-	if err := runner.Start(ctx); err != nil {
-		t.Fatalf("runner.Start: %v", err)
-	}
-	t.Cleanup(func() { _ = runner.Stop(context.Background()) })
 
 	svc, err := New(Options{
 		DB:         pool,
 		Images:     ociStore,
 		Volumes:    volStore,
-		Tasks:      taskStore,
+		Scheduler:  sched,
 		DriverName: "mock",
 	})
 	if err != nil {

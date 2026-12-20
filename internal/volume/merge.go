@@ -120,7 +120,7 @@ func (s *pgStore) Merge(ctx context.Context, volID VolumeID, targetBranch, sourc
 				return err
 			}
 			if oldCleanUpperID != "" {
-				return s.scheduleReclaimTx(ctx, tx, []reclaimTarget{{layerID: oldCleanUpperID}})
+				return s.scheduleReclaimTx(ctx, tx, []ReclaimTarget{{LayerID: oldCleanUpperID}})
 			}
 			return nil
 		})

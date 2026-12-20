@@ -8,8 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/starsrc/bowl/internal/objectstore/pgtest"
-	"github.com/starsrc/bowl/internal/task/metadata"
-	"github.com/starsrc/bowl/internal/task/metadata/sqlcgen"
+	"github.com/starsrc/bowl/internal/control/task/metadata"
+	"github.com/starsrc/bowl/internal/control/task/metadata/sqlcgen"
 )
 
 func TestMigrateInvalidInputs(t *testing.T) {

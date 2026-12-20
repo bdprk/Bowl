@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/objectstore"
@@ -36,7 +37,6 @@ import (
 	"github.com/starsrc/bowl/internal/sandbox/ingress"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume"
 	"github.com/starsrc/bowl/internal/volume/ext4blk"
 )
@@ -89,11 +89,189 @@ func (r *staticResolver) LookupNetIP(_ context.Context, _, host string) ([]netip
 	return nil, fmt.Errorf("unknown host %s", host)
 }
 
+type sandboxTestOutbox struct {
+	seq atomic.Int64
+
+	mu       sync.Mutex
+	volumes  volume.Store
+	specs    map[string]volume.CommitCacheSpec
+	cacheQ   []volume.CommitCacheSpec
+	reclaimQ []layer.LayerID
+	running  bool
+	closed   bool
+	wakeCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+func newSandboxTestOutbox() *sandboxTestOutbox {
+	o := &sandboxTestOutbox{
+		specs:  make(map[string]volume.CommitCacheSpec),
+		wakeCh: make(chan struct{}, 1),
+		doneCh: make(chan struct{}),
+	}
+	go o.loop()
+	return o
+}
+
+func (o *sandboxTestOutbox) attach(volumes volume.Store) {
+	o.mu.Lock()
+	o.volumes = volumes
+	o.mu.Unlock()
+	o.wake()
+}
+
+func (o *sandboxTestOutbox) wake() {
+	select {
+	case o.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (o *sandboxTestOutbox) start() {
+	o.mu.Lock()
+	o.running = true
+	o.mu.Unlock()
+	o.wake()
+}
+
+func (o *sandboxTestOutbox) stop() {
+	o.mu.Lock()
+	o.running = false
+	o.mu.Unlock()
+}
+
+func (o *sandboxTestOutbox) close() {
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return
+	}
+	o.closed = true
+	o.running = false
+	o.mu.Unlock()
+	o.wake()
+	<-o.doneCh
+}
+
+func (o *sandboxTestOutbox) buildCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.specs)
+}
+
+func (o *sandboxTestOutbox) requeue(jobID string) error {
+	o.mu.Lock()
+	spec, ok := o.specs[jobID]
+	if !ok {
+		o.mu.Unlock()
+		return volume.ErrNotFound
+	}
+	o.cacheQ = append(o.cacheQ, spec)
+	o.mu.Unlock()
+	o.wake()
+	return nil
+}
+
+func (o *sandboxTestOutbox) OnCommitCreatedTx(_ context.Context, _ pgx.Tx, spec volume.CommitCacheSpec) (string, error) {
+	id := fmt.Sprintf("sb-job-%d", o.seq.Add(1))
+	o.mu.Lock()
+	o.specs[id] = spec
+	o.cacheQ = append(o.cacheQ, spec)
+	o.mu.Unlock()
+	o.wake()
+	return id, nil
+}
+
+func (o *sandboxTestOutbox) OnLayersUnreferencedTx(_ context.Context, _ pgx.Tx, targets []volume.ReclaimTarget) error {
+	o.mu.Lock()
+	for _, target := range targets {
+		if target.LayerID != "" {
+			o.reclaimQ = append(o.reclaimQ, target.LayerID)
+		}
+	}
+	o.mu.Unlock()
+	o.wake()
+	return nil
+}
+
+func (o *sandboxTestOutbox) OnLayerOrphaned(_ context.Context, layerID layer.LayerID) {
+	if layerID == "" {
+		return
+	}
+	o.mu.Lock()
+	o.reclaimQ = append(o.reclaimQ, layerID)
+	o.mu.Unlock()
+	o.wake()
+}
+
+func (o *sandboxTestOutbox) loop() {
+	defer close(o.doneCh)
+	for {
+		o.mu.Lock()
+		if o.closed {
+			o.mu.Unlock()
+			return
+		}
+		if !o.running || o.volumes == nil {
+			o.mu.Unlock()
+			<-o.wakeCh
+			continue
+		}
+		volumes := o.volumes
+		if len(o.cacheQ) > 0 {
+			spec := o.cacheQ[0]
+			o.cacheQ = o.cacheQ[1:]
+			o.mu.Unlock()
+			o.runCacheSpec(volumes, spec)
+			continue
+		}
+		if len(o.reclaimQ) > 0 {
+			layerID := o.reclaimQ[0]
+			o.reclaimQ = o.reclaimQ[1:]
+			o.mu.Unlock()
+			_ = volumes.ReclaimLayer(context.Background(), layerID)
+			continue
+		}
+		o.mu.Unlock()
+		<-o.wakeCh
+	}
+}
+
+func (o *sandboxTestOutbox) runCacheSpec(volumes volume.Store, spec volume.CommitCacheSpec) {
+	ctx := context.Background()
+	_, err := volumes.BuildLayerCache(ctx, volume.LayerCacheBuildRequest{
+		LayerID:       spec.LayerID,
+		ParentLayerID: spec.ParentLayerID,
+		DiskSizeBytes: spec.DiskSizeBytes,
+	})
+	if err != nil {
+		if errors.Is(err, layer.ErrNotFound) {
+			_ = volumes.ReclaimLayer(ctx, spec.LayerID)
+			return
+		}
+		for range 20 {
+			merr := volumes.MarkCommitFailed(ctx, spec.VolumeID, spec.CommitID, err.Error())
+			if merr == nil || !errors.Is(merr, volume.ErrNotFound) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return
+	}
+	for range 20 {
+		merr := volumes.MarkCommitReady(ctx, spec.VolumeID, spec.CommitID)
+		if merr == nil || !errors.Is(merr, volume.ErrNotFound) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 type sandboxTestEnv struct {
 	pool         *pgxpool.Pool
 	objects      objectstore.Store
 	layers       layer.Store
-	tasks        task.Store
+	outbox       *sandboxTestOutbox
 	cache        *faultableObjectStore
 	volumes      volume.Store
 	blockDataDir string
@@ -102,22 +280,19 @@ type sandboxTestEnv struct {
 	vmmDriver    *failingVMMDriver
 	blkDriver    vhostblk.Driver
 	mgr          *sandbox.Manager
-	runner       *task.Runner
 	baseLayer    layer.LayerID
 	baseUsage    volume.Usage
-	runnerOn     bool
 }
 
 func (e *sandboxTestEnv) countBuildCacheTasks(t *testing.T) int {
 	t.Helper()
-	tasks, err := e.tasks.List(context.Background(), task.ListFilter{
-		Module: volume.TaskModule,
-		Kind:   volume.TaskKindBuildLayerCache,
+	return e.outbox.buildCount()
+}
+
+func (e *sandboxTestEnv) retryCommitCache(ctx context.Context, volID volume.VolumeID, commitID volume.CommitID) (volume.Commit, error) {
+	return e.volumes.ResetCommitForRetry(ctx, volID, commitID, false, func(_ context.Context, _ pgx.Tx, c volume.Commit) error {
+		return e.outbox.requeue(c.CacheTaskID)
 	})
-	if err != nil {
-		t.Fatalf("tasks.List(build_layer_cache): %v", err)
-	}
-	return len(tasks)
 }
 
 func (e *sandboxTestEnv) branchDeltaDir(volID volume.VolumeID, branch string) string {
@@ -145,10 +320,7 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 		t.Fatalf("layer.New: %v", err)
 	}
 
-	tasks, err := task.New(ctx, task.Options{DB: pool})
-	if err != nil {
-		t.Fatalf("task.New: %v", err)
-	}
+	outbox := newSandboxTestOutbox()
 
 	cache := &faultableObjectStore{Store: objects}
 
@@ -157,15 +329,20 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 		DB:                    pool,
 		Layers:                layers,
 		Objects:               cache,
-		Tasks:                 tasks,
+		Outbox:                outbox,
 		BlockDataDir:          blockDataDir,
 		MaxCachedImages:       8,
 		DefaultVolumeMaxBytes: 128 << 20,
 	})
 	if err != nil {
+		outbox.close()
 		t.Fatalf("volume.New: %v", err)
 	}
-	t.Cleanup(func() { _ = volumes.Close() })
+	outbox.attach(volumes)
+	t.Cleanup(func() {
+		outbox.close()
+		_ = volumes.Close()
+	})
 
 	var egMgr egress.Manager
 	if egressOpts != nil {
@@ -247,7 +424,7 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 		pool:         pool,
 		objects:      objects,
 		layers:       layers,
-		tasks:        tasks,
+		outbox:       outbox,
 		cache:        cache,
 		volumes:      volumes,
 		blockDataDir: blockDataDir,
@@ -263,47 +440,17 @@ func setupSandboxEnv(t *testing.T, startRunner bool, egressOpts *egress.ManagerO
 	if startRunner {
 		env.startRunner(t)
 	}
-	t.Cleanup(func() { env.stopRunner() })
 
 	return env
 }
 
 func (e *sandboxTestEnv) startRunner(t *testing.T) {
 	t.Helper()
-	if e.runnerOn {
-		return
-	}
-	runner, err := task.NewRunner(task.RunnerOptions{
-		DB:           e.pool,
-		WorkerID:     "sandbox-test-worker",
-		Concurrency:  2,
-		PollInterval: 20 * time.Millisecond,
-		LeaseTTL:     10 * time.Second,
-		BaseBackoff:  10 * time.Millisecond,
-		MaxBackoff:   50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("task.NewRunner: %v", err)
-	}
-	if err := volume.RegisterTaskHandlers(runner, e.volumes); err != nil {
-		t.Fatalf("volume.RegisterTaskHandlers: %v", err)
-	}
-	if err := runner.Start(context.Background()); err != nil {
-		t.Fatalf("runner.Start: %v", err)
-	}
-	e.runner = runner
-	e.runnerOn = true
+	e.outbox.start()
 }
 
 func (e *sandboxTestEnv) stopRunner() {
-	if !e.runnerOn || e.runner == nil {
-		return
-	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = e.runner.Stop(stopCtx)
-	e.runner = nil
-	e.runnerOn = false
+	e.outbox.stop()
 }
 
 func mutateSandboxFS(t *testing.T, dev *volume.BlockMount, cmds []string) {
@@ -448,7 +595,7 @@ func TestValidationAndRollbackBehavior(t *testing.T) {
 		t.Fatalf("expected new volume rollback on VMM failure: before=%d after=%d", len(volsBefore), len(volsAfterVMMFail))
 	}
 
-	env.cache.SetFailAll(task.Permanent(errors.New("cache disk offline")))
+	env.cache.SetFailAll(errors.New("cache disk offline"))
 	if _, err := env.mgr.Create(ctx, sandbox.CreateOptions{
 		NewVolume: &sandbox.NewRootfsVolumeSpec{
 			ImageRef:   "alpine:3.20",
@@ -705,7 +852,7 @@ func TestOutboxFailureAndRetryCommitCacheRecovery(t *testing.T) {
 		fmt.Sprintf("write %s /retry.txt", fPath),
 	})
 
-	env.cache.SetFailAll(task.Permanent(errors.New("simulated cache backend outage")))
+	env.cache.SetFailAll(errors.New("simulated cache backend outage"))
 	c2, err := env.mgr.Commit(ctx, sb.ID, sandbox.CommitOptions{Message: "will fail cache"})
 	if err != nil {
 		t.Fatalf("Hot Commit: %v", err)
@@ -736,7 +883,7 @@ func TestOutboxFailureAndRetryCommitCacheRecovery(t *testing.T) {
 	}
 
 	env.cache.SetFailAll(nil)
-	retried, err := env.volumes.RetryCommitCache(ctx, sb.VolumeID, c2.ID, task.RetryOptions{ResetAttempts: true})
+	retried, err := env.retryCommitCache(ctx, sb.VolumeID, c2.ID)
 	if err != nil {
 		t.Fatalf("RetryCommitCache: %v", err)
 	}
@@ -799,7 +946,7 @@ func TestForkDiffMergeAndFailFast(t *testing.T) {
 		fmt.Sprintf("write %s /parent.txt", pFile),
 	})
 
-	env.cache.SetFailAll(task.Permanent(errors.New("outbox boom during fork")))
+	env.cache.SetFailAll(errors.New("outbox boom during fork"))
 	if _, err := env.mgr.Fork(ctx, parent.ID, sandbox.ForkOptions{
 		NewBranch:        "failed-fork",
 		CommitBeforeFork: true,
@@ -816,7 +963,7 @@ func TestForkDiffMergeAndFailFast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get parent: %v", err)
 	}
-	if _, err := env.volumes.RetryCommitCache(ctx, parent.VolumeID, parentInfo.BaseCommitID, task.RetryOptions{ResetAttempts: true}); err != nil {
+	if _, err := env.retryCommitCache(ctx, parent.VolumeID, parentInfo.BaseCommitID); err != nil {
 		t.Fatalf("RetryCommitCache parent: %v", err)
 	}
 	if _, err := env.volumes.WaitCommitReady(ctx, parent.VolumeID, parentInfo.BaseCommitID); err != nil {

@@ -8,13 +8,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/control/api"
+	"github.com/starsrc/bowl/internal/control/task"
 	"github.com/starsrc/bowl/internal/layer"
 	"github.com/starsrc/bowl/internal/oci"
 	"github.com/starsrc/bowl/internal/sandbox"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
-	"github.com/starsrc/bowl/internal/task"
 	"github.com/starsrc/bowl/internal/volume"
 )
 
@@ -26,6 +27,7 @@ type Options struct {
 	Volumes       volume.Store
 	Sandboxes     *sandbox.Manager
 	Egress        egress.Manager
+	Scheduler     *Scheduler
 	Tasks         task.Store
 	SandboxDomain string
 	IngressScheme string
@@ -38,6 +40,7 @@ type Service struct {
 	volumes       volume.Store
 	sandboxes     *sandbox.Manager
 	egress        egress.Manager
+	scheduler     *Scheduler
 	tasks         task.Store
 	sandboxDomain string
 	ingressScheme string
@@ -54,13 +57,18 @@ func New(opts Options) (*Service, error) {
 		return nil, fmt.Errorf("%w: invalid ingress scheme %q", errInvalidInput, opts.IngressScheme)
 	}
 	domain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(opts.SandboxDomain)), ".")
+	tasks := opts.Tasks
+	if tasks == nil && opts.Scheduler != nil {
+		tasks = opts.Scheduler.Store()
+	}
 	return &Service{
 		db:            opts.DB,
 		images:        opts.Images,
 		volumes:       opts.Volumes,
 		sandboxes:     opts.Sandboxes,
 		egress:        opts.Egress,
-		tasks:         opts.Tasks,
+		scheduler:     opts.Scheduler,
+		tasks:         tasks,
 		sandboxDomain: domain,
 		ingressScheme: scheme,
 		driverName:    strings.TrimSpace(opts.DriverName),
@@ -228,6 +236,43 @@ func (s *Service) CommitVolume(ctx context.Context, volID volume.VolumeID, req a
 		}
 	}
 	return commitToAPI(commit), nil
+}
+
+func (s *Service) RetryCommitCache(
+	ctx context.Context,
+	volID volume.VolumeID,
+	commitID volume.CommitID,
+	req api.RetryCommitCacheRequest,
+) (api.CommitInfo, error) {
+	if s.volumes == nil {
+		return api.CommitInfo{}, fmt.Errorf("%w: volume store is not configured", errUnsupported)
+	}
+	if s.tasks == nil {
+		return api.CommitInfo{}, fmt.Errorf("%w: task store is not configured", errUnsupported)
+	}
+	retryOpts := task.RetryOptions{
+		BypassDependency: req.BypassDependency,
+		ResetAttempts:    req.ResetAttempts,
+	}
+	c, err := s.volumes.ResetCommitForRetry(ctx, volID, commitID, req.BypassDependency, func(txCtx context.Context, tx pgx.Tx, commit volume.Commit) error {
+		if commit.CacheTaskID == "" {
+			return fmt.Errorf("%w: commit %s has no cache task", volume.ErrConflict, commit.ID)
+		}
+		if tx != nil {
+			if _, err := s.tasks.RetryTx(txCtx, tx, task.TaskID(commit.CacheTaskID), retryOpts); err != nil {
+				return mapTaskErrForVolume(err)
+			}
+			return nil
+		}
+		if _, err := s.tasks.Retry(txCtx, task.TaskID(commit.CacheTaskID), retryOpts); err != nil {
+			return mapTaskErrForVolume(err)
+		}
+		return nil
+	})
+	if err != nil {
+		return api.CommitInfo{}, err
+	}
+	return commitToAPI(c), nil
 }
 
 func (s *Service) MergeVolume(ctx context.Context, volID volume.VolumeID, req api.MergeRequest, wait bool) (api.MergeResponse, error) {
