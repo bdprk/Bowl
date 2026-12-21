@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -539,4 +541,121 @@ func TestHasMeaningfulUncommittedDelta(t *testing.T) {
 			t.Fatalf("expected false on closed device")
 		}
 	})
+}
+
+func TestCommitSnapshotAdoptAndBatchMerge(t *testing.T) {
+	ic, img := makeInternalBaseImage(t)
+	defer ic.Close()
+	defer img.Release()
+
+	const bs = 4096
+	workDir := t.TempDir()
+
+	dev, err := NewCoWDevice(img, workDir, "adopt-merge", false)
+	if err != nil {
+		t.Fatalf("NewCoWDevice: %v", err)
+	}
+
+	makeBlock := func(tag byte, idx uint64) []byte {
+		b := bytes.Repeat([]byte{tag}, bs)
+		binary.LittleEndian.PutUint64(b[0:8], idx)
+		return b
+	}
+	assertBlock := func(d *CoWDevice, lba uint64, want []byte) {
+		t.Helper()
+		got := make([]byte, bs)
+		if _, err := d.ReadAt(got, int64(lba*bs)); err != nil {
+			t.Fatalf("ReadAt lba %d: %v", lba, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("lba %d content mismatch: got[0..8]=%x want[0..8]=%x", lba, got[:8], want[:8])
+		}
+	}
+
+	const baseLBA uint64 = 6000
+	for i := uint64(0); i < 300; i++ {
+		if _, err := dev.WriteAt(makeBlock(0x11, i), int64((baseLBA+i)*bs)); err != nil {
+			t.Fatalf("WriteAt round1 %d: %v", i, err)
+		}
+	}
+	snap1, err := dev.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot 1: %v", err)
+	}
+	origTarget := snap1.target
+	if err := dev.CommitSnapshot(snap1); err != nil {
+		t.Fatalf("CommitSnapshot 1: %v", err)
+	}
+	if dev.committed != origTarget {
+		t.Fatalf("expected first commit to adopt frozen deltaStore directly")
+	}
+	committedPath := filepath.Join(workDir, committedDeltaFile)
+	if _, err := os.Stat(committedPath); err != nil {
+		t.Fatalf("expected adopted committed.delta at %s: %v", committedPath, err)
+	}
+
+	for i := uint64(50); i < 120; i++ {
+		if _, err := dev.WriteAt(makeBlock(0x22, i), int64((baseLBA+i)*bs)); err != nil {
+			t.Fatalf("WriteAt round2 overwrite %d: %v", i, err)
+		}
+	}
+	for i := uint64(300); i < 620; i++ {
+		if _, err := dev.WriteAt(makeBlock(0x23, i), int64((baseLBA+i)*bs)); err != nil {
+			t.Fatalf("WriteAt round2 new %d: %v", i, err)
+		}
+	}
+	if err := dev.Discard(int64((baseLBA+10)*bs), 5*bs); err != nil {
+		t.Fatalf("Discard round2: %v", err)
+	}
+	if _, err := dev.Snapshot(); err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+
+	for i := uint64(100); i < 150; i++ {
+		if _, err := dev.WriteAt(makeBlock(0x33, i), int64((baseLBA+i)*bs)); err != nil {
+			t.Fatalf("WriteAt round3 %d: %v", i, err)
+		}
+	}
+	if _, err := dev.WriteAt(makeBlock(0x34, 12), int64((baseLBA+12)*bs)); err != nil {
+		t.Fatalf("WriteAt round3 re-write discarded: %v", err)
+	}
+	snap3, err := dev.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot 3: %v", err)
+	}
+	if err := dev.CommitSnapshot(snap3); err != nil {
+		t.Fatalf("CommitSnapshot 3 (stacked): %v", err)
+	}
+
+	verifyAll := func(d *CoWDevice) {
+		t.Helper()
+		zeros := make([]byte, bs)
+		for i := uint64(0); i < 620; i++ {
+			switch {
+			case i == 12:
+				assertBlock(d, baseLBA+i, makeBlock(0x34, 12))
+			case i >= 10 && i < 15:
+				assertBlock(d, baseLBA+i, zeros)
+			case i >= 100 && i < 150:
+				assertBlock(d, baseLBA+i, makeBlock(0x33, i))
+			case i >= 50 && i < 100:
+				assertBlock(d, baseLBA+i, makeBlock(0x22, i))
+			case i < 300:
+				assertBlock(d, baseLBA+i, makeBlock(0x11, i))
+			default:
+				assertBlock(d, baseLBA+i, makeBlock(0x23, i))
+			}
+		}
+	}
+	verifyAll(dev)
+
+	if err := dev.Detach(); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	dev2, err := OpenCoWDevice(img, workDir, "adopt-merge-reopen", false)
+	if err != nil {
+		t.Fatalf("OpenCoWDevice reopen: %v", err)
+	}
+	defer dev2.Close()
+	verifyAll(dev2)
 }
