@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/starsrc/bowl/internal/control/api"
 	"github.com/starsrc/bowl/internal/control/task"
 	"github.com/starsrc/bowl/internal/layer"
+	"github.com/starsrc/bowl/internal/obs"
 	"github.com/starsrc/bowl/internal/oci"
 	"github.com/starsrc/bowl/internal/sandbox"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
@@ -22,30 +24,35 @@ import (
 const healthPingTimeout = 3 * time.Second
 
 type Options struct {
-	DB            *pgxpool.Pool
-	Images        oci.Store
-	Volumes       volume.Store
-	Sandboxes     *sandbox.Manager
-	Egress        egress.Manager
-	Scheduler     *Scheduler
-	Tasks         task.Store
-	SandboxDomain string
-	IngressScheme string
-	DriverName    string
+	DB                *pgxpool.Pool
+	Images            oci.Store
+	Volumes           volume.Store
+	Sandboxes         *sandbox.Manager
+	Egress            egress.Manager
+	Scheduler         *Scheduler
+	Tasks             task.Store
+	SandboxDomain     string
+	IngressScheme     string
+	DriverName        string
+	Logger            *slog.Logger
+	SlowFUSEThreshold time.Duration
 }
 
 type Service struct {
-	db            *pgxpool.Pool
-	images        oci.Store
-	volumes       volume.Store
-	sandboxes     *sandbox.Manager
-	egress        egress.Manager
-	scheduler     *Scheduler
-	tasks         task.Store
-	sandboxDomain string
-	ingressScheme string
-	driverName    string
-	now           func() time.Time
+	db                *pgxpool.Pool
+	images            oci.Store
+	volumes           volume.Store
+	sandboxes         *sandbox.Manager
+	egress            egress.Manager
+	scheduler         *Scheduler
+	tasks             task.Store
+	sandboxDomain     string
+	ingressScheme     string
+	driverName        string
+	logger            *slog.Logger
+	slowFUSEThreshold time.Duration
+	httpMetrics       *httpMetrics
+	now               func() time.Time
 }
 
 func New(opts Options) (*Service, error) {
@@ -61,19 +68,51 @@ func New(opts Options) (*Service, error) {
 	if tasks == nil && opts.Scheduler != nil {
 		tasks = opts.Scheduler.Store()
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = obs.DiscardLogger()
+	}
 	return &Service{
-		db:            opts.DB,
-		images:        opts.Images,
-		volumes:       opts.Volumes,
-		sandboxes:     opts.Sandboxes,
-		egress:        opts.Egress,
-		scheduler:     opts.Scheduler,
-		tasks:         tasks,
-		sandboxDomain: domain,
-		ingressScheme: scheme,
-		driverName:    strings.TrimSpace(opts.DriverName),
-		now:           time.Now,
+		db:                opts.DB,
+		images:            opts.Images,
+		volumes:           opts.Volumes,
+		sandboxes:         opts.Sandboxes,
+		egress:            opts.Egress,
+		scheduler:         opts.Scheduler,
+		tasks:             tasks,
+		sandboxDomain:     domain,
+		ingressScheme:     scheme,
+		driverName:        strings.TrimSpace(opts.DriverName),
+		logger:            logger,
+		slowFUSEThreshold: opts.SlowFUSEThreshold,
+		httpMetrics:       newHTTPMetrics(),
+		now:               time.Now,
 	}, nil
+}
+
+func (s *Service) log() *slog.Logger {
+	if s == nil || s.logger == nil {
+		return obs.DiscardLogger()
+	}
+	return s.logger
+}
+
+func (s *Service) fuseSlowThreshold() time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.slowFUSEThreshold
+}
+
+func (s *Service) WriteMetrics(tw *obs.TextWriter) {
+	if s == nil || s.httpMetrics == nil || tw == nil {
+		return
+	}
+	s.httpMetrics.writePrometheus(tw)
+}
+
+type activeSandboxCounter interface {
+	ActiveCount() int
 }
 
 func (s *Service) Health(ctx context.Context) (api.HealthResponse, error) {
@@ -93,6 +132,42 @@ func (s *Service) Health(ctx context.Context) (api.HealthResponse, error) {
 			return resp, fmt.Errorf("database ping failed: %w", err)
 		}
 		resp.Database = "ok"
+		if stat := s.db.Stat(); stat != nil {
+			resp.DBPool = &api.HealthDBPoolInfo{
+				AcquiredConns: stat.AcquiredConns(),
+				IdleConns:     stat.IdleConns(),
+				TotalConns:    stat.TotalConns(),
+				MaxConns:      stat.MaxConns(),
+				EmptyAcquire:  stat.EmptyAcquireCount(),
+			}
+		}
+	}
+	if s.tasks != nil {
+		taskCtx, taskCancel := context.WithTimeout(ctx, healthPingTimeout)
+		counts, err := s.tasks.CountByStatus(taskCtx)
+		taskCancel()
+		if err != nil {
+			s.log().WarnContext(ctx, "health.tasks_count_failed", "error", err)
+		} else if len(counts) > 0 {
+			byStatus := make(map[string]int64, len(counts))
+			for st, n := range counts {
+				byStatus[string(st)] = n
+			}
+			resp.TasksByStatus = byStatus
+		}
+	}
+	if s.volumes != nil {
+		if sp, ok := s.volumes.(volume.StatsProvider); ok {
+			total, idle := sp.ImageCacheStats()
+			resp.ImageCacheTotal = total
+			resp.ImageCacheIdle = idle
+			resp.ActiveMounts = sp.ActiveFuseMountCount()
+		}
+	}
+	if s.sandboxes != nil {
+		if ac, ok := any(s.sandboxes).(activeSandboxCounter); ok {
+			resp.ActiveSandboxes = ac.ActiveCount()
+		}
 	}
 	return resp, nil
 }

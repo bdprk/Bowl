@@ -133,13 +133,20 @@ func watchConnContext(ctx context.Context, conn any) func() {
 }
 
 type Client struct {
-	dial DialFunc
+	dial             DialFunc
+	traceIDExtractor func(context.Context) string
 
 	mu     sync.Mutex
 	conn   io.ReadWriteCloser
 	closed bool
 
 	nextID atomic.Uint64
+}
+
+func (c *Client) SetTraceIDExtractor(fn func(context.Context) string) {
+	c.mu.Lock()
+	c.traceIDExtractor = fn
+	c.mu.Unlock()
 }
 
 func NewClient(conn io.ReadWriteCloser) *Client {
@@ -272,10 +279,20 @@ func (c *Client) Call(ctx context.Context, method Method, reqPayload any, respPa
 	}
 
 	reqID := c.nextID.Add(1)
+	traceID := TraceIDFromContext(ctx)
+	if traceID == "" {
+		c.mu.Lock()
+		extract := c.traceIDExtractor
+		c.mu.Unlock()
+		if extract != nil {
+			traceID = extract(ctx)
+		}
+	}
 	rawReq, err := json.Marshal(Request{
-		ID:     reqID,
-		Method: method,
-		Params: params,
+		ID:      reqID,
+		Method:  method,
+		TraceID: traceID,
+		Params:  params,
 	})
 	if err != nil {
 		return err

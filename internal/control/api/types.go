@@ -5,13 +5,27 @@ import (
 	"time"
 )
 
+type HealthDBPoolInfo struct {
+	AcquiredConns int32 `json:"acquired_conns"`
+	IdleConns     int32 `json:"idle_conns"`
+	TotalConns    int32 `json:"total_conns"`
+	MaxConns      int32 `json:"max_conns"`
+	EmptyAcquire  int64 `json:"empty_acquire_count"`
+}
+
 type HealthResponse struct {
-	Status         string `json:"status"`
-	Driver         string `json:"driver,omitempty"`
-	Database       string `json:"database,omitempty"`
-	EgressEnabled  bool   `json:"egress_enabled"`
-	IngressEnabled bool   `json:"ingress_enabled"`
-	SandboxDomain  string `json:"sandbox_domain,omitempty"`
+	Status          string            `json:"status"`
+	Driver          string            `json:"driver,omitempty"`
+	Database        string            `json:"database,omitempty"`
+	EgressEnabled   bool              `json:"egress_enabled"`
+	IngressEnabled  bool              `json:"ingress_enabled"`
+	SandboxDomain   string            `json:"sandbox_domain,omitempty"`
+	DBPool          *HealthDBPoolInfo `json:"db_pool,omitempty"`
+	TasksByStatus   map[string]int64  `json:"tasks_by_status,omitempty"`
+	ActiveSandboxes int               `json:"active_sandboxes,omitempty"`
+	ActiveMounts    int               `json:"active_mounts,omitempty"`
+	ImageCacheTotal int               `json:"image_cache_total,omitempty"`
+	ImageCacheIdle  int               `json:"image_cache_idle,omitempty"`
 }
 
 type GCResponse struct {

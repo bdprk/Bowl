@@ -36,10 +36,28 @@ const (
 	MethodThaw      Method = "thaw"
 )
 
+type traceIDKey struct{}
+
+func WithTraceID(ctx context.Context, traceID string) context.Context {
+	if ctx == nil || traceID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, traceIDKey{}, traceID)
+}
+
+func TraceIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(traceIDKey{}).(string)
+	return v
+}
+
 type Request struct {
-	ID     uint64          `json:"id,omitempty"`
-	Method Method          `json:"method"`
-	Params json.RawMessage `json:"params,omitempty"`
+	ID      uint64          `json:"id,omitempty"`
+	Method  Method          `json:"method"`
+	TraceID string          `json:"trace_id,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
 }
 
 type Response struct {
@@ -379,6 +397,9 @@ func (s *Server) dispatch(ctx context.Context, frame []byte) Response {
 	var req Request
 	if err := json.Unmarshal(frame, &req); err != nil {
 		return errorResponse(0, "invalid_request", err.Error())
+	}
+	if req.TraceID != "" {
+		ctx = WithTraceID(ctx, req.TraceID)
 	}
 
 	var (

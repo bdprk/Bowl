@@ -282,3 +282,79 @@ func TestClientContextCancel(t *testing.T) {
 		t.Fatalf("got %v, want DeadlineExceeded", err)
 	}
 }
+
+func TestTraceIDRoundTripAndExtractor(t *testing.T) {
+	type customTraceKey struct{}
+
+	var (
+		mu       sync.Mutex
+		observed []string
+	)
+	srv := NewServer(HandlerFuncs{
+		HealthFunc: func(ctx context.Context, req HealthRequest) (HealthResponse, error) {
+			mu.Lock()
+			observed = append(observed, TraceIDFromContext(ctx))
+			mu.Unlock()
+			return HealthResponse{Ready: true}, nil
+		},
+		ExecFunc: func(ctx context.Context, req ExecRequest) (ExecResponse, error) {
+			return ExecResponse{Stdout: []byte(TraceIDFromContext(ctx))}, nil
+		},
+	})
+
+	clientConn, serverConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeConn(ctx, serverConn)
+	}()
+
+	cli := NewClient(clientConn)
+	defer cli.Close()
+
+	if _, err := cli.Health(ctx); err != nil {
+		t.Fatalf("Health without trace: %v", err)
+	}
+
+	ctxDirect := WithTraceID(ctx, "4bf92f3577b34da6a3ce929d0e0e4736")
+	resp, err := cli.Exec(ctxDirect, ExecRequest{Command: "echo"})
+	if err != nil {
+		t.Fatalf("Exec with direct trace: %v", err)
+	}
+	if string(resp.Stdout) != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Fatalf("direct trace_id = %q, want %q", resp.Stdout, "4bf92f3577b34da6a3ce929d0e0e4736")
+	}
+
+	cli.SetTraceIDExtractor(func(c context.Context) string {
+		v, _ := c.Value(customTraceKey{}).(string)
+		return v
+	})
+
+	ctxExtracted := context.WithValue(ctx, customTraceKey{}, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	if _, err := cli.Health(ctxExtracted); err != nil {
+		t.Fatalf("Health with extractor: %v", err)
+	}
+
+	ctxBoth := WithTraceID(ctxExtracted, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	respBoth, err := cli.Exec(ctxBoth, ExecRequest{Command: "echo"})
+	if err != nil {
+		t.Fatalf("Exec with both traces: %v", err)
+	}
+	if string(respBoth.Stdout) != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("precedence trace_id = %q, want direct value", respBoth.Stdout)
+	}
+
+	mu.Lock()
+	gotObs := append([]string(nil), observed...)
+	mu.Unlock()
+	if len(gotObs) != 2 || gotObs[0] != "" || gotObs[1] != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("observed health trace IDs = %#v, want [\"\", \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]", gotObs)
+	}
+
+	_ = cli.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("ServeConn: %v", err)
+	}
+}

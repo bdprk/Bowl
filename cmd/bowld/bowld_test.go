@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"flag"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,7 +20,11 @@ import (
 	"github.com/starsrc/bowl/internal/config"
 	"github.com/starsrc/bowl/internal/control"
 	"github.com/starsrc/bowl/internal/control/client"
+	"github.com/starsrc/bowl/internal/objectstore"
+	"github.com/starsrc/bowl/internal/obs"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
+	"github.com/starsrc/bowl/internal/sandbox/ingress"
+	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 )
 
 func TestParseConfigEnvAndFlagPrecedence(t *testing.T) {
@@ -423,7 +430,7 @@ func TestParseOCIPlatform(t *testing.T) {
 }
 
 func TestDriverResolutionAndDevMasterKey(t *testing.T) {
-	bundle, err := resolveDrivers(Config{Driver: "auto"})
+	bundle, err := resolveDrivers(Config{Driver: "auto"}, nil)
 	if err != nil {
 		t.Fatalf("resolveDrivers(auto): %v", err)
 	}
@@ -431,7 +438,7 @@ func TestDriverResolutionAndDevMasterKey(t *testing.T) {
 		t.Fatalf("unexpected auto bundle: %+v", bundle)
 	}
 
-	bundleNoEgress, err := resolveDrivers(Config{Driver: "mock", Egress: config.EgressConfig{Disabled: true}})
+	bundleNoEgress, err := resolveDrivers(Config{Driver: "mock", Egress: config.EgressConfig{Disabled: true}}, nil)
 	if err != nil {
 		t.Fatalf("resolveDrivers(mock, disable-egress): %v", err)
 	}
@@ -440,7 +447,7 @@ func TestDriverResolutionAndDevMasterKey(t *testing.T) {
 	}
 
 	if runtime.GOOS != "linux" {
-		if _, err := resolveDrivers(Config{Driver: "firecracker"}); err == nil {
+		if _, err := resolveDrivers(Config{Driver: "firecracker"}, nil); err == nil {
 			t.Fatalf("expected error requesting firecracker on %s", runtime.GOOS)
 		}
 	}
@@ -653,5 +660,292 @@ func TestParseConfigVolumeBlockDirectIO(t *testing.T) {
 	}
 	if !cfgFlagTrue.Volume.BlockDirectIO {
 		t.Fatalf("expected --volume-block-direct-io to enable BlockDirectIO")
+	}
+}
+
+func TestParseConfigLoggingAndObservabilityValidation(t *testing.T) {
+	emptyEnv := func(string) (string, bool) { return "", false }
+
+	cfg, err := parseConfig([]string{
+		"--log-level", "debug",
+		"--log-format", "text",
+		"--observability-admin-addr", "127.0.0.1:9090",
+		"--observability-slow-fuse-threshold", "250ms",
+		"--observability-slow-block-threshold", "50ms",
+		"--observability-flight-recorder-enabled",
+		"--observability-flight-recorder-min-age", "15s",
+		"--observability-flight-recorder-max-bytes", "8388608",
+	}, emptyEnv)
+	if err != nil {
+		t.Fatalf("parseConfig observability flags: %v", err)
+	}
+	if cfg.Logging.Level != "debug" ||
+		cfg.Logging.Format != "text" ||
+		cfg.Observability.AdminAddr != "127.0.0.1:9090" ||
+		cfg.Observability.SlowFUSEThreshold != 250*time.Millisecond ||
+		cfg.Observability.SlowBlockThreshold != 50*time.Millisecond ||
+		!cfg.Observability.FlightRecorderEnabled ||
+		cfg.Observability.FlightRecorderMinAge != 15*time.Second ||
+		cfg.Observability.FlightRecorderMaxBytes != 8388608 {
+		t.Fatalf("unexpected observability config: log=%+v obs=%+v", cfg.Logging, cfg.Observability)
+	}
+
+	invalidCases := [][]string{
+		{"--log-level", "verbose"},
+		{"--log-format", "xml"},
+		{"--observability-slow-fuse-threshold", "-1ms"},
+		{"--observability-slow-block-threshold", "-1ms"},
+		{"--observability-flight-recorder-min-age", "-1s"},
+		{"--observability-flight-recorder-max-bytes", "-1"},
+	}
+	for _, args := range invalidCases {
+		if _, err := parseConfig(args, emptyEnv); err == nil {
+			t.Fatalf("expected validation error for args %v", args)
+		}
+	}
+}
+
+func TestAdminServerTCPEndpointsAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	logger := obs.DiscardLogger()
+
+	objStore, err := objectstore.New(ctx, objectstore.Options{
+		DataDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("objectstore.New: %v", err)
+	}
+
+	svc, err := control.New(control.Options{
+		DriverName:    "mock",
+		SandboxDomain: "sandbox.local",
+		IngressScheme: "http",
+		Logger:        logger,
+	})
+	if err != nil {
+		t.Fatalf("control.New: %v", err)
+	}
+
+	ingressProxy, err := ingress.NewProxy(ingress.ServerOptions{
+		SandboxDomain:     "sandbox.local",
+		Store:             ingress.NewMemoryRouteStore(),
+		Dialer:            ingress.GuestDialerFunc(func(context.Context, string, uint16) (net.Conn, error) { return nil, errors.New("unused") }),
+		AllowInsecureHTTP: true,
+		Logger:            logger,
+	})
+	if err != nil {
+		t.Fatalf("ingress.NewProxy: %v", err)
+	}
+	ingressSrv := ingress.NewHTTPServer("127.0.0.1:0", ingressProxy, nil)
+
+	fr := obs.NewFlightRecorder(obs.FlightRecorderOptions{
+		MinAge:   time.Second,
+		MaxBytes: 1 << 20,
+		Cooldown: -1,
+	})
+	if err := fr.Start(); err != nil {
+		t.Fatalf("FlightRecorder.Start: %v", err)
+	}
+	t.Cleanup(fr.Stop)
+
+	reg := buildObsRegistry(metricsSources{
+		logger:       logger,
+		service:      svc,
+		objStore:     objStore,
+		blockServer:  vhostblk.NewDriver(vhostblk.WithLogger(logger)),
+		ingressProxy: ingressProxy,
+	})
+	adminHandler := newAdminHandler(reg, fr)
+
+	cfg := Config{
+		ListenAddr: "127.0.0.1:0",
+		Observability: config.ObservabilityConfig{
+			AdminAddr: "127.0.0.1:0",
+		},
+	}
+	sg, err := startServers(cfg, control.NewHTTPHandler(svc), ingressSrv, ingressProxy, adminHandler, logger)
+	if err != nil {
+		t.Fatalf("startServers: %v", err)
+	}
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = sg.Shutdown(shutdownCtx)
+	})
+
+	if sg.AdminAddr() == "" {
+		t.Fatalf("expected non-empty AdminAddr")
+	}
+
+	httpCli := &http.Client{Timeout: 5 * time.Second}
+
+	resp, err := httpCli.Get("http://" + sg.TCPAddr() + "/v1/health")
+	if err != nil {
+		t.Fatalf("GET /v1/health: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/health status = %d, want 200", resp.StatusCode)
+	}
+
+	metricsResp, err := httpCli.Get("http://" + sg.AdminAddr() + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	metricsBody, _ := io.ReadAll(metricsResp.Body)
+	_ = metricsResp.Body.Close()
+	if metricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", metricsResp.StatusCode)
+	}
+	if ct := metricsResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/plain") {
+		t.Fatalf("unexpected /metrics Content-Type: %q", ct)
+	}
+	bodyStr := string(metricsBody)
+	for _, want := range []string{
+		"bowl_go_goroutines",
+		"bowl_http_requests_total",
+		"bowl_http_request_duration_seconds",
+		"bowl_objectstore_ops_total",
+		"bowl_vhostblk_ops_total",
+		"bowl_ingress_requests_total",
+	} {
+		if !strings.Contains(bodyStr, want) {
+			t.Fatalf("expected %q in /metrics output:\n%s", want, bodyStr)
+		}
+	}
+
+	pprofResp, err := httpCli.Get("http://" + sg.AdminAddr() + "/debug/pprof/")
+	if err != nil {
+		t.Fatalf("GET /debug/pprof/: %v", err)
+	}
+	pprofBody, _ := io.ReadAll(pprofResp.Body)
+	_ = pprofResp.Body.Close()
+	if pprofResp.StatusCode != http.StatusOK || !strings.Contains(string(pprofBody), "goroutine") {
+		t.Fatalf("unexpected /debug/pprof/ response: status=%d body=%q", pprofResp.StatusCode, string(pprofBody))
+	}
+
+	frGetResp, err := httpCli.Get("http://" + sg.AdminAddr() + "/debug/flight-recorder")
+	if err != nil {
+		t.Fatalf("GET /debug/flight-recorder: %v", err)
+	}
+	_ = frGetResp.Body.Close()
+	if frGetResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /debug/flight-recorder status = %d, want 405", frGetResp.StatusCode)
+	}
+
+	frResp, err := httpCli.Post("http://"+sg.AdminAddr()+"/debug/flight-recorder", "", nil)
+	if err != nil {
+		t.Fatalf("POST /debug/flight-recorder: %v", err)
+	}
+	frBytes, _ := io.ReadAll(frResp.Body)
+	_ = frResp.Body.Close()
+	if frResp.StatusCode != http.StatusOK || len(frBytes) == 0 {
+		t.Fatalf("POST /debug/flight-recorder status=%d bytes=%d", frResp.StatusCode, len(frBytes))
+	}
+
+	for _, endpoint := range []string{"/metrics", "/debug/pprof/", "/debug/flight-recorder"} {
+		ctrlResp, err := httpCli.Get("http://" + sg.TCPAddr() + endpoint)
+		if err != nil {
+			t.Fatalf("control GET %s: %v", endpoint, err)
+		}
+		_ = ctrlResp.Body.Close()
+		if ctrlResp.StatusCode == http.StatusOK {
+			t.Fatalf("control server must not expose %s (got 200)", endpoint)
+		}
+
+		ingResp, err := httpCli.Get("http://" + sg.IngressAddr() + endpoint)
+		if err != nil {
+			t.Fatalf("ingress GET %s: %v", endpoint, err)
+		}
+		_ = ingResp.Body.Close()
+		if ingResp.StatusCode == http.StatusOK {
+			t.Fatalf("ingress server must not expose %s (got 200)", endpoint)
+		}
+	}
+
+	disabledAdmin := newAdminHandler(reg, nil)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/debug/flight-recorder", nil)
+	disabledAdmin.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("disabled flight-recorder status = %d, want 503", rec.Code)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := sg.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+}
+
+func TestAdminServerUnixSocketAndCleanup(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("/tmp", "bowld-admin-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+	adminSock := filepath.Join(tmpDir, "admin.sock")
+	reg := buildObsRegistry(metricsSources{})
+	adminHandler := newAdminHandler(reg, nil)
+
+	cfg := Config{
+		ListenAddr: "127.0.0.1:0",
+		Observability: config.ObservabilityConfig{
+			AdminAddr: "unix://" + adminSock,
+		},
+	}
+	sg, err := startServers(cfg, http.NewServeMux(), nil, nil, adminHandler, obs.DiscardLogger())
+	if err != nil {
+		t.Fatalf("startServers unix admin: %v", err)
+	}
+
+	if sg.AdminAddr() != adminSock {
+		t.Fatalf("AdminAddr() = %q, want %q", sg.AdminAddr(), adminSock)
+	}
+	fi, err := os.Lstat(adminSock)
+	if err != nil {
+		t.Fatalf("Lstat admin unix socket: %v", err)
+	}
+	if fi.Mode()&os.ModeSocket == 0 || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected admin socket mode: %v", fi.Mode())
+	}
+
+	unixClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", adminSock)
+			},
+		},
+	}
+
+	resp, err := unixClient.Get("http://admin/metrics")
+	if err != nil {
+		t.Fatalf("GET unix /metrics: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "bowl_go_goroutines") {
+		t.Fatalf("unexpected unix /metrics: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	pprofResp, err := unixClient.Get("http://admin/debug/pprof/")
+	if err != nil {
+		t.Fatalf("GET unix /debug/pprof/: %v", err)
+	}
+	_ = pprofResp.Body.Close()
+	if pprofResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET unix /debug/pprof/ status = %d, want 200", pprofResp.StatusCode)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sg.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if _, err := os.Lstat(adminSock); !os.IsNotExist(err) {
+		t.Fatalf("expected admin unix socket removed on shutdown, err=%v", err)
 	}
 }

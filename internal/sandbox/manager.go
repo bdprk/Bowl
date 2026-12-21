@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"os"
@@ -308,6 +309,8 @@ type Manager struct {
 	workDir            string
 	leaseTTL           time.Duration
 	ingressRateBytesPS int64
+	logger             *slog.Logger
+	traceIDExtractor   func(context.Context) string
 	cids               *cidPool
 
 	mu        sync.RWMutex
@@ -363,6 +366,11 @@ func NewManager(opts Options) (*Manager, error) {
 		}
 	}
 
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
 	return &Manager{
 		db:                 opts.DB,
 		queries:            queries,
@@ -375,9 +383,44 @@ func NewManager(opts Options) (*Manager, error) {
 		workDir:            opts.WorkDir,
 		leaseTTL:           leaseTTL,
 		ingressRateBytesPS: ingressRate,
+		logger:             logger,
+		traceIDExtractor:   opts.TraceIDExtractor,
 		cids:               newCIDPool(),
 		sandboxes:          make(map[SandboxID]*instance),
 	}, nil
+}
+
+func (m *Manager) ActiveCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	count := 0
+	for _, inst := range m.sandboxes {
+		if inst != nil {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Manager) log() *slog.Logger {
+	if m.logger == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return m.logger
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 func (m *Manager) Egress() egress.Manager {
@@ -412,7 +455,48 @@ func validateExposedPorts(ports []uint16, agentPort uint32) ([]uint16, map[uint1
 	return out, set, nil
 }
 
-func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, error) {
+func (m *Manager) Create(ctx context.Context, opts CreateOptions) (res Sandbox, retErr error) {
+	totalStart := time.Now()
+	var (
+		id                SandboxID
+		volID             volume.VolumeID
+		storageStart      time.Time
+		storageDone       bool
+		storagePrepareDur time.Duration
+		vmmBootDur        time.Duration
+		agentReadyDur     time.Duration
+		bootstrapDur      time.Duration
+	)
+	defer func() {
+		if !storageDone && !storageStart.IsZero() {
+			storagePrepareDur = time.Since(storageStart)
+		}
+		logCtx := nonNilContext(ctx)
+		if retErr != nil {
+			m.log().ErrorContext(logCtx, "sandbox.create",
+				"sandbox_id", string(id),
+				"volume_id", string(volID),
+				"storage_prepare_ms", storagePrepareDur.Milliseconds(),
+				"vmm_boot_ms", vmmBootDur.Milliseconds(),
+				"agent_ready_ms", agentReadyDur.Milliseconds(),
+				"bootstrap_ms", bootstrapDur.Milliseconds(),
+				"total_ms", time.Since(totalStart).Milliseconds(),
+				"error", errString(retErr),
+			)
+			return
+		}
+		m.log().InfoContext(logCtx, "sandbox.create",
+			"sandbox_id", string(id),
+			"volume_id", string(volID),
+			"storage_prepare_ms", storagePrepareDur.Milliseconds(),
+			"vmm_boot_ms", vmmBootDur.Milliseconds(),
+			"agent_ready_ms", agentReadyDur.Milliseconds(),
+			"bootstrap_ms", bootstrapDur.Milliseconds(),
+			"total_ms", time.Since(totalStart).Milliseconds(),
+			"error", "",
+		)
+	}()
+
 	if ctx == nil {
 		return Sandbox{}, ErrNilContext
 	}
@@ -444,7 +528,6 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		return Sandbox{}, err
 	}
 
-	var id SandboxID
 	if opts.ID != "" {
 		if err := ValidateSandboxID(opts.ID); err != nil {
 			return Sandbox{}, err
@@ -509,11 +592,11 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	}
 
 	var (
-		volID        volume.VolumeID
 		branch       string
 		readOnly     bool
 		createdVolID volume.VolumeID
 	)
+	storageStart = time.Now()
 
 	if opts.Existing != nil {
 		if err := volume.ValidateVolumeID(opts.Existing.VolumeID); err != nil {
@@ -611,22 +694,34 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		cleanCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
 		if dbInserted && m.queries != nil {
-			_, _ = m.queries.DeleteSandbox(cleanCtx, string(id))
+			if _, err := m.queries.DeleteSandbox(cleanCtx, string(id)); err != nil {
+				m.log().Warn("sandbox.create_rollback_failed", "sandbox_id", string(id), "step", "delete_db", "error", err)
+			}
 		}
 		if agentCli != nil {
-			_ = agentCli.Close()
+			if err := agentCli.Close(); err != nil {
+				m.log().Warn("sandbox.create_rollback_failed", "sandbox_id", string(id), "step", "close_agent", "error", err)
+			}
 		}
 		if vmInst != nil {
-			_ = vmInst.Stop(cleanCtx)
+			if err := vmInst.Stop(cleanCtx); err != nil {
+				m.log().Warn("sandbox.create_rollback_failed", "sandbox_id", string(id), "step", "stop_vm", "error", err)
+			}
 		}
 		if blkSrv != nil {
-			_ = blkSrv.Close()
+			if err := blkSrv.Close(); err != nil {
+				m.log().Warn("sandbox.create_rollback_failed", "sandbox_id", string(id), "step", "close_block_server", "error", err)
+			}
 		}
 		if egressAtt != nil && m.egressMgr != nil {
-			_ = m.egressMgr.Detach(cleanCtx, string(id))
+			if err := m.egressMgr.Detach(cleanCtx, string(id)); err != nil {
+				m.log().Warn("sandbox.create_rollback_failed", "sandbox_id", string(id), "step", "detach_egress", "error", err)
+			}
 		}
 		if blk != nil {
-			_ = blk.Close(cleanCtx)
+			if err := blk.Close(cleanCtx); err != nil {
+				m.log().Warn("sandbox.create_rollback_failed", "sandbox_id", string(id), "step", "close_block_mount", "error", err)
+			}
 		}
 		if vhostSock != "" {
 			_ = os.Remove(vhostSock)
@@ -759,7 +854,12 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 		startCfg.HostIP = egressAtt.HostIP
 	}
 
+	storagePrepareDur = time.Since(storageStart)
+	storageDone = true
+
+	vmmStart := time.Now()
 	vmInst, err = m.vmmDriver.Start(ctx, startCfg)
+	vmmBootDur = time.Since(vmmStart)
 	if err != nil {
 		return Sandbox{}, err
 	}
@@ -767,7 +867,13 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	agentCli = agentproto.NewDialClient(func(dialCtx context.Context) (io.ReadWriteCloser, error) {
 		return vmInst.DialGuest(dialCtx, agentPort)
 	})
-	if _, err := agentCli.WaitReady(ctx, agentPollInterval); err != nil {
+	if m.traceIDExtractor != nil {
+		agentCli.SetTraceIDExtractor(m.traceIDExtractor)
+	}
+	agentStart := time.Now()
+	_, err = agentCli.WaitReady(ctx, agentPollInterval)
+	agentReadyDur = time.Since(agentStart)
+	if err != nil {
 		return Sandbox{}, err
 	}
 
@@ -777,7 +883,9 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 	if egressAtt != nil && len(egressAtt.CACertPEM) > 0 {
 		bootReq.CACertPEM = egressAtt.CACertPEM
 	}
+	bootStart := time.Now()
 	bootResp, err := agentCli.Bootstrap(ctx, bootReq)
+	bootstrapDur = time.Since(bootStart)
 	if err != nil {
 		return Sandbox{}, err
 	}
@@ -838,7 +946,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Sandbox, erro
 
 	hbCtx, hbCancel := context.WithCancel(context.Background())
 	hbDone := make(chan struct{})
-	go m.heartbeatLoop(hbCtx, hbDone, blk)
+	go m.heartbeatLoop(hbCtx, hbDone, id, blk)
 	inst.hbCancel = hbCancel
 	inst.hbDone = hbDone
 
@@ -942,7 +1050,7 @@ func mergeExecEnv(reqEnv []string, egressAtt *egress.Attachment, caCertPath stri
 	return out
 }
 
-func (m *Manager) heartbeatLoop(ctx context.Context, done chan struct{}, blk *volume.BlockMount) {
+func (m *Manager) heartbeatLoop(ctx context.Context, done chan struct{}, id SandboxID, blk *volume.BlockMount) {
 	defer close(done)
 	if blk == nil {
 		return
@@ -959,7 +1067,9 @@ func (m *Manager) heartbeatLoop(ctx context.Context, done chan struct{}, blk *vo
 			return
 		case <-ticker.C:
 			hbCtx, cancel := context.WithTimeout(ctx, interval)
-			_, _ = blk.Heartbeat(hbCtx, m.leaseTTL)
+			if _, err := blk.Heartbeat(hbCtx, m.leaseTTL); err != nil && ctx.Err() == nil {
+				m.log().Warn("sandbox.heartbeat_failed", "sandbox_id", string(id), "error", err)
+			}
 			cancel()
 		}
 	}
@@ -971,7 +1081,9 @@ func (m *Manager) rollbackNewVolume(volID volume.VolumeID) {
 	}
 	cleanCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	_ = m.volumes.DeleteVolume(cleanCtx, volID)
+	if err := m.volumes.DeleteVolume(cleanCtx, volID); err != nil {
+		m.log().Warn("sandbox.rollback_volume_failed", "volume_id", string(volID), "error", err)
+	}
 }
 
 func (m *Manager) lookupPersistedNotRunning(ctx context.Context, id SandboxID) error {
@@ -1204,7 +1316,27 @@ func (m *Manager) BlockDevice(id SandboxID) (*volume.BlockMount, error) {
 	return inst.blk, nil
 }
 
-func (m *Manager) Exec(ctx context.Context, id SandboxID, req ExecRequest) (ExecResponse, error) {
+func (m *Manager) Exec(ctx context.Context, id SandboxID, req ExecRequest) (res ExecResponse, retErr error) {
+	start := time.Now()
+	defer func() {
+		logCtx := nonNilContext(ctx)
+		if retErr != nil {
+			m.log().ErrorContext(logCtx, "sandbox.exec",
+				"sandbox_id", string(id),
+				"exit_code", res.ExitCode,
+				"duration_ms", time.Since(start).Milliseconds(),
+				"error", errString(retErr),
+			)
+			return
+		}
+		m.log().InfoContext(logCtx, "sandbox.exec",
+			"sandbox_id", string(id),
+			"exit_code", res.ExitCode,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"error", "",
+		)
+	}()
+
 	if ctx == nil {
 		return ExecResponse{}, ErrNilContext
 	}
@@ -1331,7 +1463,27 @@ func readLineExactBounded(r io.Reader, limit int) (string, error) {
 	return string(out), errors.New("handshake line too long")
 }
 
-func (m *Manager) Commit(ctx context.Context, id SandboxID, opts CommitOptions) (volume.Commit, error) {
+func (m *Manager) Commit(ctx context.Context, id SandboxID, opts CommitOptions) (res volume.Commit, retErr error) {
+	start := time.Now()
+	defer func() {
+		logCtx := nonNilContext(ctx)
+		if retErr != nil {
+			m.log().ErrorContext(logCtx, "sandbox.commit",
+				"sandbox_id", string(id),
+				"commit_id", string(res.ID),
+				"duration_ms", time.Since(start).Milliseconds(),
+				"error", errString(retErr),
+			)
+			return
+		}
+		m.log().InfoContext(logCtx, "sandbox.commit",
+			"sandbox_id", string(id),
+			"commit_id", string(res.ID),
+			"duration_ms", time.Since(start).Milliseconds(),
+			"error", "",
+		)
+	}()
+
 	if ctx == nil {
 		return volume.Commit{}, ErrNilContext
 	}
@@ -1381,7 +1533,27 @@ func (m *Manager) Commit(ctx context.Context, id SandboxID, opts CommitOptions) 
 	return commit, nil
 }
 
-func (m *Manager) Fork(ctx context.Context, id SandboxID, opts ForkOptions) (Sandbox, error) {
+func (m *Manager) Fork(ctx context.Context, id SandboxID, opts ForkOptions) (res Sandbox, retErr error) {
+	start := time.Now()
+	defer func() {
+		logCtx := nonNilContext(ctx)
+		if retErr != nil {
+			m.log().ErrorContext(logCtx, "sandbox.fork",
+				"sandbox_id", string(id),
+				"child_sandbox_id", string(res.ID),
+				"duration_ms", time.Since(start).Milliseconds(),
+				"error", errString(retErr),
+			)
+			return
+		}
+		m.log().InfoContext(logCtx, "sandbox.fork",
+			"sandbox_id", string(id),
+			"child_sandbox_id", string(res.ID),
+			"duration_ms", time.Since(start).Milliseconds(),
+			"error", "",
+		)
+	}()
+
 	if ctx == nil {
 		return Sandbox{}, ErrNilContext
 	}
@@ -1452,14 +1624,34 @@ func (m *Manager) Fork(ctx context.Context, id SandboxID, opts ForkOptions) (San
 	})
 	if err != nil {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		_ = m.volumes.DeleteBranch(cleanCtx, inst.volumeID, opts.NewBranch)
+		if delErr := m.volumes.DeleteBranch(cleanCtx, inst.volumeID, opts.NewBranch); delErr != nil {
+			m.log().Warn("sandbox.fork_rollback_branch_failed", "sandbox_id", string(id), "volume_id", string(inst.volumeID), "branch", opts.NewBranch, "error", delErr)
+		}
 		cancel()
 		return Sandbox{}, err
 	}
 	return child, nil
 }
 
-func (m *Manager) Destroy(ctx context.Context, id SandboxID) error {
+func (m *Manager) Destroy(ctx context.Context, id SandboxID) (retErr error) {
+	start := time.Now()
+	defer func() {
+		logCtx := nonNilContext(ctx)
+		if retErr != nil {
+			m.log().ErrorContext(logCtx, "sandbox.destroy",
+				"sandbox_id", string(id),
+				"duration_ms", time.Since(start).Milliseconds(),
+				"error", errString(retErr),
+			)
+			return
+		}
+		m.log().InfoContext(logCtx, "sandbox.destroy",
+			"sandbox_id", string(id),
+			"duration_ms", time.Since(start).Milliseconds(),
+			"error", "",
+		)
+	}()
+
 	if ctx == nil {
 		return ErrNilContext
 	}

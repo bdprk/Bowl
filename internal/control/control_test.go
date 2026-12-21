@@ -1790,6 +1790,16 @@ func (m *mockTaskStore) RetryTx(_ context.Context, _ pgx.Tx, _ task.TaskID, _ ta
 	return task.Task{}, nil
 }
 
+func (m *mockTaskStore) CountByStatus(_ context.Context) (map[task.Status]int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[task.Status]int64)
+	for _, t := range m.tasks {
+		out[t.Status]++
+	}
+	return out, nil
+}
+
 type fakeSockBlockServer struct {
 	sockPath string
 }

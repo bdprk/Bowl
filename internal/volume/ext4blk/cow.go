@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/starsrc/bowl/internal/volume/ext4meta"
@@ -510,26 +512,150 @@ func persistDeltaStore(workDir, deltaName, idxName string, blockSize int64, ds *
 	return nil
 }
 
-func mergeDeltaFallback(receiver, src *deltaStore, buf []byte) error {
-	for lba, slot := range src.slots {
-		if receiver.hasBlock(lba) {
-			continue
-		}
-		if slot < 0 {
-			receiver.discardBlock(lba)
-			continue
-		}
-		found, err := src.readBlock(lba, buf)
-		if err != nil {
-			return err
-		}
-		if found {
-			if err := receiver.writeBlock(lba, buf); err != nil {
+func adoptDeltaStore(workDir, fixedName string, src *deltaStore) error {
+	src.fixedName = fixedName
+	if src.path != "" {
+		dstPath := filepath.Join(workDir, fixedName)
+		if src.path != dstPath {
+			if err := os.Rename(src.path, dstPath); err != nil {
 				return err
 			}
+			src.path = dstPath
 		}
 	}
 	return nil
+}
+
+func mergeDeltaStore(dst, src *deltaStore, overwrite bool) error {
+	if src == nil || len(src.slots) == 0 {
+		return nil
+	}
+	type copyItem struct {
+		lba     uint64
+		srcSlot int64
+	}
+	items := make([]copyItem, 0, len(src.slots))
+	for lba, slot := range src.slots {
+		if !overwrite && dst.hasBlock(lba) {
+			continue
+		}
+		if slot < 0 {
+			dst.discardBlock(lba)
+			continue
+		}
+		items = append(items, copyItem{lba: lba, srcSlot: slot})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	if src.file == nil {
+		return fmt.Errorf("%w: delta store missing backing file", ErrInvalidFormat)
+	}
+	if err := dst.ensureFile(); err != nil {
+		return err
+	}
+
+	slices.SortFunc(items, func(a, b copyItem) int {
+		return cmp.Compare(a.srcSlot, b.srcSlot)
+	})
+
+	bs := dst.blockSize
+	maxBatchBlocks := max(1, int(directIOBounceSize/bs))
+	batchBytes := maxBatchBlocks * int(bs)
+	readBuf := allocAligned4K(batchBytes)
+	var stageBuf []byte
+
+	for i := 0; i < len(items); {
+		runEnd := i + 1
+		for runEnd < len(items) &&
+			runEnd-i < maxBatchBlocks &&
+			items[runEnd].srcSlot == items[runEnd-1].srcSlot+1 {
+			runEnd++
+		}
+		run := items[i:runEnd]
+		runBytes := len(run) * int(bs)
+		if err := readDeltaRange(src.file, readBuf[:runBytes], run[0].srcSlot*bs, src.directIO); err != nil {
+			return err
+		}
+
+		allNew := true
+		for _, it := range run {
+			if oldSlot, ok := dst.slots[it.lba]; ok && oldSlot >= 0 {
+				allNew = false
+				break
+			}
+		}
+		if allNew {
+			dstStart := dst.nextSlot
+			if err := writeDeltaRange(dst.file, readBuf[:runBytes], dstStart*bs, dst.directIO); err != nil {
+				return err
+			}
+			dst.nextSlot += int64(len(run))
+			for k, it := range run {
+				dst.slots[it.lba] = dstStart + int64(k)
+			}
+			i = runEnd
+			continue
+		}
+
+		if stageBuf == nil {
+			stageBuf = allocAligned4K(batchBytes)
+		}
+		type existWrite struct {
+			dstSlot int64
+			srcIdx  int
+		}
+		appendLBAs := make([]uint64, 0, len(run))
+		var existing []existWrite
+		for k, it := range run {
+			if oldSlot, ok := dst.slots[it.lba]; ok && oldSlot >= 0 {
+				existing = append(existing, existWrite{dstSlot: oldSlot, srcIdx: k})
+			} else {
+				dstOff := len(appendLBAs) * int(bs)
+				copy(stageBuf[dstOff:dstOff+int(bs)], readBuf[k*int(bs):(k+1)*int(bs)])
+				appendLBAs = append(appendLBAs, it.lba)
+			}
+		}
+		if len(appendLBAs) > 0 {
+			dstStart := dst.nextSlot
+			if err := writeDeltaRange(dst.file, stageBuf[:len(appendLBAs)*int(bs)], dstStart*bs, dst.directIO); err != nil {
+				return err
+			}
+			dst.nextSlot += int64(len(appendLBAs))
+			for k, lba := range appendLBAs {
+				dst.slots[lba] = dstStart + int64(k)
+			}
+		}
+		if len(existing) > 0 {
+			slices.SortFunc(existing, func(a, b existWrite) int {
+				return cmp.Compare(a.dstSlot, b.dstSlot)
+			})
+			for j := 0; j < len(existing); {
+				wEnd := j + 1
+				for wEnd < len(existing) &&
+					wEnd-j < maxBatchBlocks &&
+					existing[wEnd].dstSlot == existing[wEnd-1].dstSlot+1 {
+					wEnd++
+				}
+				wLen := wEnd - j
+				for k := 0; k < wLen; k++ {
+					srcOff := existing[j+k].srcIdx * int(bs)
+					dstOff := k * int(bs)
+					copy(stageBuf[dstOff:dstOff+int(bs)], readBuf[srcOff:srcOff+int(bs)])
+				}
+				if err := writeDeltaRange(dst.file, stageBuf[:wLen*int(bs)], existing[j].dstSlot*bs, dst.directIO); err != nil {
+					return err
+				}
+				j = wEnd
+			}
+		}
+		i = runEnd
+	}
+	return nil
+}
+
+func mergeDeltaFallback(receiver, src *deltaStore) error {
+	return mergeDeltaStore(receiver, src, false)
 }
 
 func removeIfExists(p string) error {
@@ -540,18 +666,24 @@ func removeIfExists(p string) error {
 }
 
 type CoWDeviceOptions struct {
-	DirectIO bool
+	DirectIO           bool
+	Logger             *slog.Logger
+	SlowBlockThreshold time.Duration
+	Stats              *IOStats
 }
 
 type CoWDevice struct {
-	id        string
-	workDir   string
-	readOnly  bool
-	directIO  bool
-	blockSize int64
-	diskSize  int64
-	base      *SharedImage
-	seq       atomic.Uint64
+	id            string
+	workDir       string
+	readOnly      bool
+	directIO      bool
+	blockSize     int64
+	diskSize      int64
+	base          *SharedImage
+	logger        *slog.Logger
+	slowThreshold time.Duration
+	stats         *IOStats
+	seq           atomic.Uint64
 
 	lifecycleMu sync.RWMutex
 	stripes     [cowStripeCount]sync.RWMutex
@@ -664,14 +796,25 @@ func NewCoWDeviceWithOptions(base *SharedImage, workDir, id string, readOnly boo
 	if id == "" {
 		id = "bowl-rootfs"
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	stats := opts.Stats
+	if stats == nil && base.cache != nil {
+		stats = &base.cache.ioStats
+	}
 	dev := &CoWDevice{
-		id:        id,
-		workDir:   workDir,
-		readOnly:  readOnly,
-		directIO:  opts.DirectIO,
-		blockSize: int64(base.BlockSize()),
-		diskSize:  base.Size(),
-		base:      base,
+		id:            id,
+		workDir:       workDir,
+		readOnly:      readOnly,
+		directIO:      opts.DirectIO,
+		blockSize:     int64(base.BlockSize()),
+		diskSize:      base.Size(),
+		base:          base,
+		logger:        logger,
+		slowThreshold: opts.SlowBlockThreshold,
+		stats:         stats,
 	}
 	if !readOnly {
 		dev.active = dev.newFixedDelta(activeDeltaFile)
@@ -716,16 +859,27 @@ func OpenCoWDeviceWithOptions(base *SharedImage, workDir, id string, readOnly bo
 		}
 	}
 
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	stats := opts.Stats
+	if stats == nil && base.cache != nil {
+		stats = &base.cache.ioStats
+	}
 	dev := &CoWDevice{
-		id:        id,
-		workDir:   workDir,
-		readOnly:  readOnly,
-		directIO:  opts.DirectIO,
-		blockSize: blockSize,
-		diskSize:  base.Size(),
-		base:      base,
-		committed: committed,
-		active:    active,
+		id:            id,
+		workDir:       workDir,
+		readOnly:      readOnly,
+		directIO:      opts.DirectIO,
+		blockSize:     blockSize,
+		diskSize:      base.Size(),
+		base:          base,
+		logger:        logger,
+		slowThreshold: opts.SlowBlockThreshold,
+		stats:         stats,
+		committed:     committed,
+		active:        active,
 	}
 	if !readOnly && dev.active == nil {
 		dev.active = dev.newFixedDelta(activeDeltaFile)
@@ -1142,12 +1296,18 @@ func (d *CoWDevice) readRangeStriped(p []byte, off int64, includeActive bool, sn
 			if err := readDeltaRange(seg.file, dst, seg.startSlot*d.blockSize, d.directIO); err != nil {
 				return done, err
 			}
+			if d.stats != nil {
+				d.stats.readDeltaHitOps.Add(1)
+			}
 		case readSegDeltaPartial:
 			if rmwBuf == nil {
 				rmwPtr, rmwBuf = acquireRMWBuf(d.blockSize)
 			}
 			if err := readDeltaRange(seg.file, rmwBuf, seg.startSlot*d.blockSize, d.directIO); err != nil {
 				return done, err
+			}
+			if d.stats != nil {
+				d.stats.readDeltaHitOps.Add(1)
 			}
 			copy(dst, rmwBuf[seg.inBlkOff:seg.inBlkOff+int64(len(dst))])
 		}
@@ -1210,6 +1370,9 @@ func (d *CoWDevice) writeSingleBlockOutsideMu(lba uint64, data []byte) error {
 		slot = active.nextSlot
 		active.nextSlot++
 		active.slots[lba] = slot
+		if d.stats != nil {
+			d.stats.cowFaults.Add(1)
+		}
 	}
 	file := active.file
 	d.mu.Unlock()
@@ -1230,7 +1393,11 @@ func (d *CoWDevice) writeSingleBlockOutsideMu(lba uint64, data []byte) error {
 }
 
 func (d *CoWDevice) ReadAt(p []byte, off int64) (int, error) {
+	start := time.Now()
 	if off < 0 {
+		if d.stats != nil {
+			d.stats.readErrors.Add(1)
+		}
 		return 0, ErrOutOfRange
 	}
 	if len(p) == 0 {
@@ -1248,10 +1415,46 @@ func (d *CoWDevice) ReadAt(p []byte, off int64) (int, error) {
 	sr.rlock(d)
 	defer sr.runlock(d)
 
-	return d.readRangeStriped(p, off, true, nil)
+	n, err := d.readRangeStriped(p, off, true, nil)
+	elapsed := time.Since(start)
+	if d.stats != nil {
+		if n > 0 {
+			d.stats.readBytes.Add(int64(n))
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			d.stats.readErrors.Add(1)
+		} else {
+			d.stats.readDur.observe(elapsed)
+		}
+	}
+	if d.slowThreshold > 0 && elapsed >= d.slowThreshold {
+		d.logger.Warn("ext4blk.slow_io", "op", "read", "device_id", d.id, "offset", off, "bytes", n, "duration_ms", elapsed.Milliseconds(), "error", err)
+	}
+	return n, err
 }
 
 func (d *CoWDevice) WriteAt(p []byte, off int64) (int, error) {
+	start := time.Now()
+	n, err := d.writeAtTracked(p, off)
+	elapsed := time.Since(start)
+	if d.stats != nil {
+		if n > 0 {
+			d.stats.writeBytes.Add(int64(n))
+		}
+		if err != nil {
+			d.stats.writeErrors.Add(1)
+		} else {
+			d.stats.writeOps.Add(1)
+			d.stats.writeDur.observe(elapsed)
+		}
+	}
+	if d.slowThreshold > 0 && elapsed >= d.slowThreshold {
+		d.logger.Warn("ext4blk.slow_io", "op", "write", "device_id", d.id, "offset", off, "bytes", n, "duration_ms", elapsed.Milliseconds(), "error", err)
+	}
+	return n, err
+}
+
+func (d *CoWDevice) writeAtTracked(p []byte, off int64) (int, error) {
 	if d.readOnly {
 		return 0, ErrReadOnly
 	}
@@ -1342,6 +1545,9 @@ func (d *CoWDevice) WriteAt(p []byte, off int64) (int, error) {
 				slot = active.nextSlot
 				active.nextSlot++
 				active.slots[lba] = slot
+				if d.stats != nil {
+					d.stats.cowFaults.Add(1)
+				}
 			}
 			srcStart := done + i*int(d.blockSize)
 			srcEnd := srcStart + int(d.blockSize)
@@ -1583,32 +1789,33 @@ func (d *CoWDevice) CommitSnapshot(snap *FrozenSnapshot) error {
 		return fmt.Errorf("%w: snapshot not active", ErrInvalidInput)
 	}
 
-	buf := allocAligned4K(int(d.blockSize))
+	adoptedIdx := -1
 	for i := 0; i <= idx; i++ {
 		layerDelta := d.frozen[i]
-		if len(layerDelta.slots) > 0 {
-			if d.committed == nil {
-				d.committed = d.newFixedDelta(committedDeltaFile)
+		if len(layerDelta.slots) == 0 {
+			continue
+		}
+		if d.committed == nil || len(d.committed.slots) == 0 {
+			if d.committed != nil {
+				_ = d.committed.closeAndDelete()
+				d.committed = nil
 			}
-			for lba, slot := range layerDelta.slots {
-				if slot < 0 {
-					d.committed.discardBlock(lba)
-					continue
-				}
-				found, err := layerDelta.readBlock(lba, buf)
-				if err != nil {
-					return err
-				}
-				if found {
-					if err := d.committed.writeBlock(lba, buf); err != nil {
-						return err
-					}
-				}
+			if err := adoptDeltaStore(d.workDir, committedDeltaFile, layerDelta); err != nil {
+				return err
 			}
+			d.committed = layerDelta
+			adoptedIdx = i
+			continue
+		}
+		if err := mergeDeltaStore(d.committed, layerDelta, true); err != nil {
+			return err
 		}
 	}
 
 	for i := 0; i <= idx; i++ {
+		if i == adoptedIdx {
+			continue
+		}
 		_ = d.frozen[i].closeAndDelete()
 	}
 	d.frozen = d.frozen[idx+1:]
@@ -1641,8 +1848,7 @@ func (d *CoWDevice) AbortSnapshot(snap *FrozenSnapshot) error {
 		receiver = d.active
 	}
 
-	buf := allocAligned4K(int(d.blockSize))
-	if err := mergeDeltaFallback(receiver, snap.target, buf); err != nil {
+	if err := mergeDeltaFallback(receiver, snap.target); err != nil {
 		return err
 	}
 
@@ -1677,9 +1883,8 @@ func (d *CoWDevice) Detach() error {
 		if active == nil {
 			active = d.newTempDelta("active")
 		}
-		buf := allocAligned4K(int(d.blockSize))
 		for i := len(frozen) - 1; i >= 0; i-- {
-			if err := mergeDeltaFallback(active, frozen[i], buf); err != nil && firstErr == nil {
+			if err := mergeDeltaFallback(active, frozen[i]); err != nil && firstErr == nil {
 				firstErr = err
 			}
 			if err := frozen[i].closeAndDelete(); err != nil && firstErr == nil {

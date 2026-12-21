@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/starsrc/bowl/internal/control/task"
 	"github.com/starsrc/bowl/internal/layer"
+	"github.com/starsrc/bowl/internal/obs"
 	"github.com/starsrc/bowl/internal/volume"
 )
 
@@ -24,6 +26,7 @@ type buildLayerCachePayload struct {
 	LayerID       layer.LayerID `json:"layer_id"`
 	ParentLayerID layer.LayerID `json:"parent_layer_id,omitempty"`
 	DiskSizeBytes int64         `json:"disk_size_bytes"`
+	TraceID       string        `json:"trace_id,omitempty"`
 }
 
 type buildLayerCacheResult struct {
@@ -41,11 +44,20 @@ type buildLayerCacheResult struct {
 
 type reclaimLayerPayload struct {
 	LayerID layer.LayerID `json:"layer_id"`
+	TraceID string        `json:"trace_id,omitempty"`
 }
 
 type volumeOutbox struct {
-	tasks task.Store
-	sched *Scheduler
+	tasks  task.Store
+	sched  *Scheduler
+	logger *slog.Logger
+}
+
+func (o *volumeOutbox) log() *slog.Logger {
+	if o == nil || o.logger == nil {
+		return obs.DiscardLogger()
+	}
+	return o.logger
 }
 
 func (o *volumeOutbox) OnCommitCreatedTx(ctx context.Context, tx pgx.Tx, spec volume.CommitCacheSpec) (string, error) {
@@ -55,6 +67,7 @@ func (o *volumeOutbox) OnCommitCreatedTx(ctx context.Context, tx pgx.Tx, spec vo
 		LayerID:       spec.LayerID,
 		ParentLayerID: spec.ParentLayerID,
 		DiskSizeBytes: spec.DiskSizeBytes,
+		TraceID:       obs.TraceIDFromContext(ctx),
 	})
 	if err != nil {
 		return "", fmt.Errorf("control: marshal build_layer_cache payload: %w", err)
@@ -118,8 +131,17 @@ func (o *volumeOutbox) OnLayerOrphaned(ctx context.Context, layerID layer.LayerI
 		return
 	}
 	if _, err := o.enqueueReclaimTask(ctx, nil, layerID, ""); err != nil {
+		o.log().WarnContext(ctx, "volume.outbox_reclaim_enqueue_failed",
+			"layer_id", string(layerID),
+			"error", err,
+		)
 		if vols := o.sched.getVolumes(); vols != nil {
-			_ = vols.ReclaimLayer(ctx, layerID)
+			if reclaimErr := vols.ReclaimLayer(ctx, layerID); reclaimErr != nil {
+				o.log().WarnContext(ctx, "volume.outbox_reclaim_fallback_failed",
+					"layer_id", string(layerID),
+					"error", reclaimErr,
+				)
+			}
 		}
 	}
 }
@@ -130,7 +152,10 @@ func (o *volumeOutbox) enqueueReclaimTask(
 	layerID layer.LayerID,
 	dependsOnTaskID task.TaskID,
 ) (task.Task, error) {
-	payloadBytes, err := json.Marshal(reclaimLayerPayload{LayerID: layerID})
+	payloadBytes, err := json.Marshal(reclaimLayerPayload{
+		LayerID: layerID,
+		TraceID: obs.TraceIDFromContext(ctx),
+	})
 	if err != nil {
 		return task.Task{}, fmt.Errorf("control: marshal reclaim_layer payload: %w", err)
 	}
@@ -175,24 +200,34 @@ func mapTaskErrForVolume(err error) error {
 }
 
 func registerVolumeTaskHandlers(runner *task.Runner, store volume.Store) error {
+	return registerVolumeTaskHandlersWithLogger(runner, store, nil)
+}
+
+func registerVolumeTaskHandlersWithLogger(runner *task.Runner, store volume.Store, logger *slog.Logger) error {
 	if runner == nil {
 		return fmt.Errorf("%w: runner must not be nil", errInvalidInput)
 	}
 	if store == nil {
 		return fmt.Errorf("%w: volume store must not be nil", errInvalidInput)
 	}
-	if err := registerBuildLayerCacheHandler(runner, store); err != nil {
+	if logger == nil {
+		logger = obs.DiscardLogger()
+	}
+	if err := registerBuildLayerCacheHandler(runner, store, logger); err != nil {
 		return err
 	}
 	return registerReclaimLayerHandler(runner, store)
 }
 
-func registerBuildLayerCacheHandler(runner *task.Runner, store volume.Store) error {
+func registerBuildLayerCacheHandler(runner *task.Runner, store volume.Store, logger *slog.Logger) error {
 	return runner.RegisterHandler(VolumeTaskModule, VolumeTaskKindBuildLayerCache, task.Handler{
 		Run: func(ctx context.Context, t task.Task) (json.RawMessage, error) {
 			var payload buildLayerCachePayload
 			if err := json.Unmarshal(t.Payload, &payload); err != nil {
 				return nil, task.Permanent(fmt.Errorf("%w: decode build_layer_cache payload: %w", volume.ErrInvalidInput, err))
+			}
+			if payload.TraceID != "" {
+				ctx = obs.WithTraceID(ctx, payload.TraceID)
 			}
 			if err := layer.ValidateLayerID(payload.LayerID); err != nil {
 				return nil, task.Permanent(fmt.Errorf("%w: %w", volume.ErrInvalidInput, err))
@@ -213,7 +248,12 @@ func registerBuildLayerCacheHandler(runner *task.Runner, store volume.Store) err
 			})
 			if err != nil {
 				if errors.Is(err, layer.ErrNotFound) {
-					_ = store.ReclaimLayer(ctx, payload.LayerID)
+					if reclaimErr := store.ReclaimLayer(ctx, payload.LayerID); reclaimErr != nil {
+						logger.WarnContext(ctx, "volume.build_cache_reclaim_deleted_layer_failed",
+							"layer_id", string(payload.LayerID),
+							"error", reclaimErr,
+						)
+					}
 					return marshalBuildCacheResult(buildLayerCacheResult{
 						Skipped: true,
 						Reason:  "layer_deleted",
@@ -252,6 +292,9 @@ func registerBuildLayerCacheHandler(runner *task.Runner, store volume.Store) err
 			if err := json.Unmarshal(t.Payload, &payload); err != nil {
 				return nil
 			}
+			if payload.TraceID != "" {
+				ctx = obs.WithTraceID(ctx, payload.TraceID)
+			}
 			if payload.VolumeID == "" || payload.CommitID == "" {
 				return nil
 			}
@@ -273,6 +316,9 @@ func registerReclaimLayerHandler(runner *task.Runner, store volume.Store) error 
 			var payload reclaimLayerPayload
 			if err := json.Unmarshal(t.Payload, &payload); err != nil {
 				return nil, task.Permanent(fmt.Errorf("%w: decode reclaim_layer payload: %w", volume.ErrInvalidInput, err))
+			}
+			if payload.TraceID != "" {
+				ctx = obs.WithTraceID(ctx, payload.TraceID)
 			}
 			if err := layer.ValidateLayerID(payload.LayerID); err != nil {
 				return nil, task.Permanent(fmt.Errorf("%w: invalid layer_id: %w", volume.ErrInvalidInput, err))

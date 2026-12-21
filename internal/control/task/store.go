@@ -30,6 +30,7 @@ type Store interface {
 	ListLogs(ctx context.Context, id TaskID, limit int) ([]TaskLog, error)
 	Retry(ctx context.Context, id TaskID, opts RetryOptions) (Task, error)
 	RetryTx(ctx context.Context, tx pgx.Tx, id TaskID, opts RetryOptions) (Task, error)
+	CountByStatus(ctx context.Context) (map[Status]int64, error)
 }
 
 type pgStore struct {
@@ -507,6 +508,31 @@ func (s *pgStore) RetryTx(ctx context.Context, tx pgx.Tx, id TaskID, opts RetryO
 		return Task{}, err
 	}
 	return taskRowToTask(updated), nil
+}
+
+func (s *pgStore) CountByStatus(ctx context.Context) (map[Status]int64, error) {
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	rows, err := s.db.Query(ctx, `SELECT status, COUNT(*) FROM task.tasks GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := make(map[Status]int64)
+	for rows.Next() {
+		var status string
+		var count int64
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		counts[Status(status)] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
 
 func isUniqueViolation(err error) bool {

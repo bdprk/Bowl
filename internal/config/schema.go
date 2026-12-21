@@ -47,6 +47,14 @@ const (
 	DefaultIngressResponseHeaderTimeout        = 15 * time.Second
 	DefaultIngressIdleConnTimeout              = 60 * time.Second
 	DefaultIngressMaxResponseHeaderBytes int64 = 64 << 10
+
+	DefaultLogLevel  = "info"
+	DefaultLogFormat = "json"
+
+	DefaultSlowFUSEThreshold            = 100 * time.Millisecond
+	DefaultSlowBlockThreshold           = 100 * time.Millisecond
+	DefaultFlightRecorderMinAge         = 10 * time.Second
+	DefaultFlightRecorderMaxBytes int64 = 10 << 20
 )
 
 type Config struct {
@@ -64,9 +72,11 @@ type Config struct {
 	Sandbox     SandboxConfig     `mapstructure:"sandbox"`
 	Firecracker FirecrackerConfig `mapstructure:"firecracker"`
 	Vhostblk    VhostblkConfig    `mapstructure:"vhostblk"`
-	Egress      EgressConfig      `mapstructure:"egress"`
-	Ingress     IngressConfig     `mapstructure:"ingress"`
-	Client      ClientConfig      `mapstructure:"client"`
+	Egress        EgressConfig        `mapstructure:"egress"`
+	Ingress       IngressConfig       `mapstructure:"ingress"`
+	Logging       LoggingConfig       `mapstructure:"logging"`
+	Observability ObservabilityConfig `mapstructure:"observability"`
+	Client        ClientConfig        `mapstructure:"client"`
 }
 
 type ServerConfig struct {
@@ -180,6 +190,20 @@ type IngressConfig struct {
 	MaxResponseHeaderBytes int64         `mapstructure:"max_response_header_bytes"`
 }
 
+type LoggingConfig struct {
+	Level  string `mapstructure:"level"`
+	Format string `mapstructure:"format"`
+}
+
+type ObservabilityConfig struct {
+	AdminAddr              string        `mapstructure:"admin_addr"`
+	SlowFUSEThreshold      time.Duration `mapstructure:"slow_fuse_threshold"`
+	SlowBlockThreshold     time.Duration `mapstructure:"slow_block_threshold"`
+	FlightRecorderEnabled  bool          `mapstructure:"flight_recorder_enabled"`
+	FlightRecorderMinAge   time.Duration `mapstructure:"flight_recorder_min_age"`
+	FlightRecorderMaxBytes int64         `mapstructure:"flight_recorder_max_bytes"`
+}
+
 type ClientConfig struct {
 	Host   string `mapstructure:"host"`
 	Socket string `mapstructure:"socket"`
@@ -236,6 +260,16 @@ func Default() Config {
 			IdleConnTimeout:        DefaultIngressIdleConnTimeout,
 			MaxResponseHeaderBytes: DefaultIngressMaxResponseHeaderBytes,
 		},
+		Logging: LoggingConfig{
+			Level:  DefaultLogLevel,
+			Format: DefaultLogFormat,
+		},
+		Observability: ObservabilityConfig{
+			SlowFUSEThreshold:      DefaultSlowFUSEThreshold,
+			SlowBlockThreshold:     DefaultSlowBlockThreshold,
+			FlightRecorderMinAge:   DefaultFlightRecorderMinAge,
+			FlightRecorderMaxBytes: DefaultFlightRecorderMaxBytes,
+		},
 	}
 }
 
@@ -261,6 +295,14 @@ func (c *Config) Normalize() {
 	c.Driver = strings.ToLower(c.Driver)
 	if c.Driver == "" {
 		c.Driver = DefaultDriver
+	}
+	c.Logging.Level = strings.ToLower(c.Logging.Level)
+	if c.Logging.Level == "" {
+		c.Logging.Level = DefaultLogLevel
+	}
+	c.Logging.Format = strings.ToLower(c.Logging.Format)
+	if c.Logging.Format == "" {
+		c.Logging.Format = DefaultLogFormat
 	}
 }
 
@@ -289,6 +331,9 @@ func (c *Config) trimStrings() {
 	c.Ingress.SandboxDomain = strings.TrimSpace(c.Ingress.SandboxDomain)
 	c.Ingress.TLSCert = strings.TrimSpace(c.Ingress.TLSCert)
 	c.Ingress.TLSKey = strings.TrimSpace(c.Ingress.TLSKey)
+	c.Logging.Level = strings.TrimSpace(c.Logging.Level)
+	c.Logging.Format = strings.TrimSpace(c.Logging.Format)
+	c.Observability.AdminAddr = strings.TrimSpace(c.Observability.AdminAddr)
 	c.Client.Host = strings.TrimSpace(c.Client.Host)
 	c.Client.Socket = strings.TrimSpace(c.Client.Socket)
 }

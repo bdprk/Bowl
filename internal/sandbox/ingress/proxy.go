@@ -1,10 +1,12 @@
 package ingress
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -37,7 +39,8 @@ type ServerOptions struct {
 	IdleConnTimeout        time.Duration
 	MaxResponseHeaderBytes int64
 
-	Now func() time.Time
+	Now    func() time.Time
+	Logger *slog.Logger
 }
 
 type Proxy struct {
@@ -49,12 +52,16 @@ type Proxy struct {
 	idleConnTimeout        time.Duration
 	maxResponseHeaderBytes int64
 	nowFn                  func() time.Time
+	logger                 *slog.Logger
+	stats                  proxyStats
 
 	replays *replayCache
 
 	mu    sync.Mutex
 	pools map[string]*sandboxPool
 }
+
+var _ StatsProvider = (*Proxy)(nil)
 
 type sandboxPool struct {
 	sandboxID      string
@@ -95,6 +102,10 @@ func NewProxy(opts ServerOptions) (*Proxy, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 
 	p := &Proxy{
 		parser:                 parser,
@@ -105,6 +116,7 @@ func NewProxy(opts ServerOptions) (*Proxy, error) {
 		idleConnTimeout:        idleConnTimeout,
 		maxResponseHeaderBytes: maxRespHeaderBytes,
 		nowFn:                  nowFn,
+		logger:                 logger,
 		replays:                newReplayCache(),
 		pools:                  make(map[string]*sandboxPool),
 	}
@@ -118,6 +130,10 @@ func NewProxy(opts ServerOptions) (*Proxy, error) {
 
 func (p *Proxy) Store() RouteStore {
 	return p.store
+}
+
+func (p *Proxy) Stats() Stats {
+	return p.stats.snapshot()
 }
 
 func (p *Proxy) UnregisterSandbox(sandboxID string) {
@@ -225,7 +241,75 @@ func (p *Proxy) getOrCreatePool(route Route) *sandboxPool {
 	return pool
 }
 
+type metricsResponseWriter struct {
+	w           http.ResponseWriter
+	status      int
+	wroteHeader bool
+	bytes       int64
+}
+
+func (mw *metricsResponseWriter) Header() http.Header {
+	return mw.w.Header()
+}
+
+func (mw *metricsResponseWriter) WriteHeader(code int) {
+	if !mw.wroteHeader && (code < 100 || code >= 200 || code == http.StatusSwitchingProtocols) {
+		mw.status = code
+		mw.wroteHeader = true
+	}
+	mw.w.WriteHeader(code)
+}
+
+func (mw *metricsResponseWriter) Write(p []byte) (int, error) {
+	if !mw.wroteHeader {
+		mw.status = http.StatusOK
+		mw.wroteHeader = true
+	}
+	n, err := mw.w.Write(p)
+	mw.bytes += int64(n)
+	return n, err
+}
+
+func (mw *metricsResponseWriter) Flush() {
+	if f, ok := mw.w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (mw *metricsResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := mw.w.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	return h.Hijack()
+}
+
+func (mw *metricsResponseWriter) Unwrap() http.ResponseWriter {
+	return mw.w
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	mw := &metricsResponseWriter{w: w}
+	defer func() {
+		if mw.bytes > 0 {
+			p.stats.bytesOut.Add(mw.bytes)
+		}
+		status := mw.status
+		switch {
+		case status >= 200 && status < 300:
+			p.stats.requests2xx.Add(1)
+		case status >= 300 && status < 400:
+			p.stats.requests3xx.Add(1)
+		case status >= 400 && status < 500:
+			p.stats.requests4xx.Add(1)
+		case status >= 500:
+			p.stats.requests5xx.Add(1)
+		}
+	}()
+	p.serveHTTP(mw, r)
+}
+
+func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.requireTLS && r.TLS == nil {
 		http.Error(w, "TLS required", http.StatusForbidden)
 		return
@@ -371,12 +455,27 @@ func (p *Proxy) handleProxyError(w http.ResponseWriter, r *http.Request, err err
 	if r.Context().Err() != nil && errors.Is(err, context.Canceled) {
 		return
 	}
+	status := http.StatusBadGateway
+	msg := "bad gateway"
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-		http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
-		return
+		status = http.StatusGatewayTimeout
+		msg = "gateway timeout"
 	}
-	http.Error(w, "bad gateway", http.StatusBadGateway)
+	p.stats.upstreamErrors.Add(1)
+	if _, wrapped := w.(*metricsResponseWriter); !wrapped {
+		p.stats.requests5xx.Add(1)
+	}
+	if p.logger != nil {
+		p.logger.Warn("ingress.proxy_error",
+			"host", r.Host,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", status,
+			"error", err,
+		)
+	}
+	http.Error(w, msg, status)
 }
 
 func NewHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config) *http.Server {

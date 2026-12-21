@@ -603,3 +603,173 @@ func TestVolumeBlockDirectIOPrecedence(t *testing.T) {
 		t.Fatalf("--volume-block-direct-io should override env=false: cfg=%+v err=%v", resFlag.Config.Volume, err)
 	}
 }
+
+func TestLoggingAndObservabilityConfig(t *testing.T) {
+	def := Default()
+	if def.Logging.Level != DefaultLogLevel || def.Logging.Format != DefaultLogFormat {
+		t.Fatalf("unexpected logging defaults: %+v", def.Logging)
+	}
+	if def.Observability.AdminAddr != "" ||
+		def.Observability.SlowFUSEThreshold != DefaultSlowFUSEThreshold ||
+		def.Observability.SlowBlockThreshold != DefaultSlowBlockThreshold ||
+		def.Observability.FlightRecorderEnabled ||
+		def.Observability.FlightRecorderMinAge != DefaultFlightRecorderMinAge ||
+		def.Observability.FlightRecorderMaxBytes != DefaultFlightRecorderMaxBytes {
+		t.Fatalf("unexpected observability defaults: %+v", def.Observability)
+	}
+
+	dir := t.TempDir()
+	yamlPath := writeYAML(t, dir, "bowl.yaml", `
+logging:
+  level: "WARN"
+  format: "TEXT"
+observability:
+  admin_addr: "127.0.0.1:9090"
+  slow_fuse_threshold: "250ms"
+  slow_block_threshold: "150ms"
+  flight_recorder_enabled: true
+  flight_recorder_min_age: "20s"
+  flight_recorder_max_bytes: 20971520
+`)
+
+	resYAML, err := Load(LoadOptions{
+		ConfigPath:    yamlPath,
+		ConfigPathSet: true,
+		LookupEnv:     emptyLookup,
+	})
+	if err != nil {
+		t.Fatalf("Load YAML: %v", err)
+	}
+	if resYAML.Config.Logging.Level != "warn" || resYAML.Config.Logging.Format != "text" {
+		t.Fatalf("unexpected YAML logging config: %+v", resYAML.Config.Logging)
+	}
+	if resYAML.Config.Observability.AdminAddr != "127.0.0.1:9090" ||
+		resYAML.Config.Observability.SlowFUSEThreshold != 250*time.Millisecond ||
+		resYAML.Config.Observability.SlowBlockThreshold != 150*time.Millisecond ||
+		!resYAML.Config.Observability.FlightRecorderEnabled ||
+		resYAML.Config.Observability.FlightRecorderMinAge != 20*time.Second ||
+		resYAML.Config.Observability.FlightRecorderMaxBytes != 20971520 {
+		t.Fatalf("unexpected YAML observability config: %+v", resYAML.Config.Observability)
+	}
+
+	resEnvCanonical, err := Load(LoadOptions{
+		ConfigPath:    yamlPath,
+		ConfigPathSet: true,
+		LookupEnv: mapLookup(map[string]string{
+			"BOWL_LOGGING_LEVEL":                       "debug",
+			"BOWL_LOGGING_FORMAT":                      "json",
+			"BOWL_OBSERVABILITY_ADMIN_ADDR":            "unix:///tmp/obs-admin.sock",
+			"BOWL_OBSERVABILITY_SLOW_FUSE_THRESHOLD":   "50ms",
+			"BOWL_OBSERVABILITY_SLOW_BLOCK_THRESHOLD":  "75ms",
+			"BOWL_OBSERVABILITY_FLIGHT_RECORDER_ENABLED": "false",
+			"BOWL_OBSERVABILITY_FLIGHT_RECORDER_MIN_AGE": "30s",
+			"BOWL_OBSERVABILITY_FLIGHT_RECORDER_MAX_BYTES": "4194304",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("Load canonical env: %v", err)
+	}
+	if resEnvCanonical.Config.Logging.Level != "debug" || resEnvCanonical.Config.Logging.Format != "json" {
+		t.Fatalf("unexpected canonical env logging: %+v", resEnvCanonical.Config.Logging)
+	}
+	if resEnvCanonical.Config.Observability.AdminAddr != "unix:///tmp/obs-admin.sock" ||
+		resEnvCanonical.Config.Observability.SlowFUSEThreshold != 50*time.Millisecond ||
+		resEnvCanonical.Config.Observability.SlowBlockThreshold != 75*time.Millisecond ||
+		resEnvCanonical.Config.Observability.FlightRecorderEnabled ||
+		resEnvCanonical.Config.Observability.FlightRecorderMinAge != 30*time.Second ||
+		resEnvCanonical.Config.Observability.FlightRecorderMaxBytes != 4194304 {
+		t.Fatalf("unexpected canonical env observability: %+v", resEnvCanonical.Config.Observability)
+	}
+
+	resEnvShort, err := Load(LoadOptions{
+		ConfigPath:    yamlPath,
+		ConfigPathSet: true,
+		LookupEnv: mapLookup(map[string]string{
+			"BOWL_LOG_LEVEL":               "error",
+			"BOWL_LOGGING_LEVEL":           "debug",
+			"BOWL_LOG_FORMAT":              "json",
+			"BOWL_LOGGING_FORMAT":          "text",
+			"BOWL_ADMIN_ADDR":              "127.0.0.1:9191",
+			"BOWL_OBSERVABILITY_ADMIN_ADDR": "127.0.0.1:9292",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("Load short env aliases: %v", err)
+	}
+	if resEnvShort.Config.Logging.Level != "error" ||
+		resEnvShort.Config.Logging.Format != "json" ||
+		resEnvShort.Config.Observability.AdminAddr != "127.0.0.1:9191" {
+		t.Fatalf("expected short env aliases to take priority: log=%+v obs=%+v", resEnvShort.Config.Logging, resEnvShort.Config.Observability)
+	}
+
+	fs := flag.NewFlagSet("bowld", flag.ContinueOnError)
+	var (
+		logLevel       string
+		logFormat      string
+		adminAddr      string
+		slowFuse       time.Duration
+		slowBlock      time.Duration
+		frEnabled      bool
+		frMinAge       time.Duration
+		frMaxBytes     int64
+	)
+	fs.StringVar(&logLevel, "log-level", DefaultLogLevel, "")
+	fs.StringVar(&logFormat, "log-format", DefaultLogFormat, "")
+	fs.StringVar(&adminAddr, "observability-admin-addr", "", "")
+	fs.DurationVar(&slowFuse, "observability-slow-fuse-threshold", DefaultSlowFUSEThreshold, "")
+	fs.DurationVar(&slowBlock, "observability-slow-block-threshold", DefaultSlowBlockThreshold, "")
+	fs.BoolVar(&frEnabled, "observability-flight-recorder-enabled", false, "")
+	fs.DurationVar(&frMinAge, "observability-flight-recorder-min-age", DefaultFlightRecorderMinAge, "")
+	fs.Int64Var(&frMaxBytes, "observability-flight-recorder-max-bytes", DefaultFlightRecorderMaxBytes, "")
+	if err := fs.Parse([]string{
+		"--log-level", "info",
+		"--observability-admin-addr", "127.0.0.1:9999",
+		"--observability-flight-recorder-enabled=true",
+	}); err != nil {
+		t.Fatalf("fs.Parse: %v", err)
+	}
+
+	resFlag, err := Load(LoadOptions{
+		ConfigPath:    yamlPath,
+		ConfigPathSet: true,
+		LookupEnv: mapLookup(map[string]string{
+			"BOWL_LOG_LEVEL":                             "error",
+			"BOWL_LOG_FORMAT":                            "json",
+			"BOWL_ADMIN_ADDR":                            "127.0.0.1:9191",
+			"BOWL_OBSERVABILITY_FLIGHT_RECORDER_ENABLED": "false",
+		}),
+		FlagValues: NewStdlibFlagValues(fs, map[string]string{
+			"log-level":                               "logging.level",
+			"log-format":                              "logging.format",
+			"observability-admin-addr":                "observability.admin_addr",
+			"observability-slow-fuse-threshold":       "observability.slow_fuse_threshold",
+			"observability-slow-block-threshold":      "observability.slow_block_threshold",
+			"observability-flight-recorder-enabled":   "observability.flight_recorder_enabled",
+			"observability-flight-recorder-min-age":   "observability.flight_recorder_min_age",
+			"observability-flight-recorder-max-bytes": "observability.flight_recorder_max_bytes",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("Load flag>env>yaml: %v", err)
+	}
+	if resFlag.Config.Logging.Level != "info" ||
+		resFlag.Config.Logging.Format != "json" ||
+		resFlag.Config.Observability.AdminAddr != "127.0.0.1:9999" ||
+		resFlag.Config.Observability.SlowFUSEThreshold != 250*time.Millisecond ||
+		!resFlag.Config.Observability.FlightRecorderEnabled {
+		t.Fatalf("unexpected flag>env>yaml precedence: log=%+v obs=%+v", resFlag.Config.Logging, resFlag.Config.Observability)
+	}
+
+	invalidEnvCases := []map[string]string{
+		{"BOWL_OBSERVABILITY_SLOW_FUSE_THRESHOLD": "notaduration"},
+		{"BOWL_OBSERVABILITY_SLOW_BLOCK_THRESHOLD": "bad"},
+		{"BOWL_OBSERVABILITY_FLIGHT_RECORDER_ENABLED": "notabool"},
+		{"BOWL_OBSERVABILITY_FLIGHT_RECORDER_MIN_AGE": "10zz"},
+		{"BOWL_OBSERVABILITY_FLIGHT_RECORDER_MAX_BYTES": "notanint"},
+	}
+	for _, envCase := range invalidEnvCases {
+		if _, err := Load(LoadOptions{LookupEnv: mapLookup(envCase)}); err == nil {
+			t.Fatalf("expected error for invalid env %v", envCase)
+		}
+	}
+}

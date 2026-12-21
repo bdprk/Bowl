@@ -16,6 +16,7 @@ import (
 
 	"github.com/starsrc/bowl/internal/config"
 	"github.com/starsrc/bowl/internal/objectstore"
+	"github.com/starsrc/bowl/internal/obs"
 	"github.com/starsrc/bowl/internal/oci"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
@@ -94,7 +95,15 @@ var bowldFlagKeyMap = map[string]string{
 	"ingress-allow-insecure":             "ingress.allow_insecure",
 	"ingress-response-header-timeout":    "ingress.response_header_timeout",
 	"ingress-idle-conn-timeout":          "ingress.idle_conn_timeout",
-	"ingress-max-response-header-bytes":  "ingress.max_response_header_bytes",
+	"ingress-max-response-header-bytes":         "ingress.max_response_header_bytes",
+	"log-level":                                 "logging.level",
+	"log-format":                                "logging.format",
+	"observability-admin-addr":                  "observability.admin_addr",
+	"observability-slow-fuse-threshold":         "observability.slow_fuse_threshold",
+	"observability-slow-block-threshold":        "observability.slow_block_threshold",
+	"observability-flight-recorder-enabled":     "observability.flight_recorder_enabled",
+	"observability-flight-recorder-min-age":     "observability.flight_recorder_min_age",
+	"observability-flight-recorder-max-bytes":   "observability.flight_recorder_max_bytes",
 }
 
 func parseConfig(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
@@ -186,6 +195,16 @@ func parseConfigWithOptions(args []string, lookupEnv func(string) (string, bool)
 	fs.DurationVar(&cfg.Ingress.ResponseHeaderTimeout, "ingress-response-header-timeout", defaults.Ingress.ResponseHeaderTimeout, "Ingress upstream response header timeout")
 	fs.DurationVar(&cfg.Ingress.IdleConnTimeout, "ingress-idle-conn-timeout", defaults.Ingress.IdleConnTimeout, "Ingress upstream idle connection timeout")
 	fs.Int64Var(&cfg.Ingress.MaxResponseHeaderBytes, "ingress-max-response-header-bytes", defaults.Ingress.MaxResponseHeaderBytes, "Ingress upstream max response header bytes")
+
+	fs.StringVar(&cfg.Logging.Level, "log-level", defaults.Logging.Level, "Log level: debug, info, warn, or error")
+	fs.StringVar(&cfg.Logging.Format, "log-format", defaults.Logging.Format, "Log format: json or text")
+
+	fs.StringVar(&cfg.Observability.AdminAddr, "observability-admin-addr", defaults.Observability.AdminAddr, "Optional admin HTTP listen address (tcp host:port or unix:///path) for /metrics and /debug/pprof")
+	fs.DurationVar(&cfg.Observability.SlowFUSEThreshold, "observability-slow-fuse-threshold", defaults.Observability.SlowFUSEThreshold, "Duration threshold for slow FUSE operation warnings")
+	fs.DurationVar(&cfg.Observability.SlowBlockThreshold, "observability-slow-block-threshold", defaults.Observability.SlowBlockThreshold, "Duration threshold for slow block I/O warnings")
+	fs.BoolVar(&cfg.Observability.FlightRecorderEnabled, "observability-flight-recorder-enabled", defaults.Observability.FlightRecorderEnabled, "Enable Go runtime/trace FlightRecorder")
+	fs.DurationVar(&cfg.Observability.FlightRecorderMinAge, "observability-flight-recorder-min-age", defaults.Observability.FlightRecorderMinAge, "Minimum age of trace events kept by FlightRecorder")
+	fs.Int64Var(&cfg.Observability.FlightRecorderMaxBytes, "observability-flight-recorder-max-bytes", defaults.Observability.FlightRecorderMaxBytes, "Approximate maximum memory in bytes for FlightRecorder")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) && opts.usageOut != nil {
@@ -319,6 +338,18 @@ func validateCommon(c Config) error {
 	}
 	if c.Ingress.MaxResponseHeaderBytes < 0 {
 		return fmt.Errorf("bowld: ingress.max_response_header_bytes must be >= 0, got %d", c.Ingress.MaxResponseHeaderBytes)
+	}
+	if _, err := obs.ParseLogLevel(c.Logging.Level); err != nil {
+		return fmt.Errorf("bowld: %w", err)
+	}
+	if _, err := obs.NormalizeLogFormat(c.Logging.Format); err != nil {
+		return fmt.Errorf("bowld: %w", err)
+	}
+	if c.Observability.SlowFUSEThreshold < 0 || c.Observability.SlowBlockThreshold < 0 {
+		return errors.New("bowld: observability slow thresholds must be >= 0")
+	}
+	if c.Observability.FlightRecorderMinAge < 0 || c.Observability.FlightRecorderMaxBytes < 0 {
+		return errors.New("bowld: observability flight recorder settings must be >= 0")
 	}
 	return nil
 }

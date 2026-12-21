@@ -122,12 +122,15 @@ func NewHTTPHandler(svc *Service) http.Handler {
 	mux.HandleFunc("GET /v1/tasks/{id}/logs", h.handleListTaskLogs)
 	mux.HandleFunc("POST /v1/tasks/{id}/retry", h.handleRetryTask)
 
-	return mux
+	return wrapObservability(svc, mux)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
+		if rec, ok := w.(errorRecorder); ok {
+			rec.recordError(err, api.CodeInternal)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"error":{"code":"internal","message":"failed to encode response"}}`))
@@ -140,6 +143,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, err error) {
 	status, body := mapError(err)
+	if rec, ok := w.(errorRecorder); ok {
+		rec.recordError(err, body.Code)
+	}
 	writeJSON(w, status, api.ErrorResponse{Error: body})
 }
 

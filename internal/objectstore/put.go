@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const writeBufSize = 32 << 10
@@ -31,40 +32,54 @@ func (cr ctxReader) Read(p []byte) (int, error) {
 }
 
 func (s *localStore) Put(ctx context.Context, payload io.Reader) ([]Extent, error) {
+	start := time.Now()
 	if ctx == nil {
+		s.stats.putErrors.Add(1)
 		return nil, ErrNilContext
 	}
 	if payload == nil {
+		s.stats.putErrors.Add(1)
 		return nil, fmt.Errorf("%w: payload must not be nil", ErrInvalidInput)
 	}
 	if err := ctx.Err(); err != nil {
+		s.stats.putErrors.Add(1)
 		return nil, err
 	}
 
 	br := bufio.NewReaderSize(ctxReader{ctx: ctx, r: payload}, writeBufSize)
 	copyBuf := make([]byte, writeBufSize)
 	var extents []Extent
+	var totalBytes int64
 
 	for {
 		if err := ctx.Err(); err != nil {
 			s.rollbackExtents(extents)
+			s.stats.putErrors.Add(1)
 			return nil, err
 		}
 
 		_, err := br.Peek(1)
 		if errors.Is(err, io.EOF) {
+			s.stats.putOps.Add(1)
+			if totalBytes > 0 {
+				s.stats.putBytes.Add(totalBytes)
+			}
+			s.stats.putDur.observe(time.Since(start))
 			return extents, nil
 		}
 		if err != nil {
 			s.rollbackExtents(extents)
+			s.stats.putErrors.Add(1)
 			return nil, err
 		}
 
 		ext, err := s.writeSingleObject(ctx, br, copyBuf)
 		if err != nil {
 			s.rollbackExtents(extents)
+			s.stats.putErrors.Add(1)
 			return nil, err
 		}
+		totalBytes += ext.Length
 		extents = append(extents, ext)
 	}
 }

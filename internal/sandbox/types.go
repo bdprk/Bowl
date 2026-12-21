@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -36,6 +37,8 @@ type Options struct {
 	WorkDir                string
 	LeaseTTL               time.Duration
 	IngressRateBytesPerSec int64
+	Logger                 *slog.Logger
+	TraceIDExtractor       func(context.Context) string
 }
 
 type IngressSummary struct {

@@ -346,6 +346,7 @@ func handleIngressConn(ctx context.Context, conn net.Conn, allowPort func(uint16
 	target, err := dialTarget(dialCtx, port)
 	cancel()
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "bowl-agent: ingress dial port=%d failed: %v\n", port, err)
 		_, _ = conn.Write([]byte("ERR unavailable\n"))
 		return
 	}

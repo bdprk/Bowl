@@ -111,7 +111,12 @@ func (s *pgStore) OpenBlockMount(ctx context.Context, opts AcquireMountOptions) 
 		return nil, err
 	}
 
-	cowOpts := ext4blk.CoWDeviceOptions{DirectIO: s.blockDirectIO}
+	cowOpts := ext4blk.CoWDeviceOptions{
+		DirectIO:           s.blockDirectIO,
+		Logger:             s.logger,
+		SlowBlockThreshold: s.slowBlockThreshold,
+		Stats:              s.imgCache.IOStatsPtr(),
+	}
 	if reuseDelta {
 		cow, err = ext4blk.OpenCoWDeviceWithOptions(sharedImg, deltaDir, devID, readOnly, cowOpts)
 	} else {

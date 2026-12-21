@@ -33,6 +33,9 @@ export BOWL_TASK_POLL_INTERVAL="${BOWL_TASK_POLL_INTERVAL:-10ms}"
 export BOWL_VOLUME_MAX_BYTES="${BOWL_VOLUME_MAX_BYTES:-68719476736}"
 export BOWL_VOLUME_BLOCK_DIRECT_IO="${BOWL_VOLUME_BLOCK_DIRECT_IO:-false}"
 export BENCH_BOWLD_NUMA_NODE="${BENCH_BOWLD_NUMA_NODE:-0}"
+export BOWL_ADMIN_ADDR="${BOWL_ADMIN_ADDR-127.0.0.1:9090}"
+export BOWL_LOG_LEVEL="${BOWL_LOG_LEVEL:-info}"
+export BOWL_LOG_FORMAT="${BOWL_LOG_FORMAT:-json}"
 
 log_info() {
   printf '[%s] [INFO] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
@@ -82,10 +85,18 @@ normalize_bool() {
   esac
 }
 
+detect_mpi_flags() {
+  if command -v mpirun >/dev/null 2>&1 && mpirun --version 2>&1 | grep -qE 'Open MPI\) [5-9]\.'; then
+    printf '%s\n' '--allow-run-as-root --oversubscribe --mca btl self,sm,tcp --mca btl_tcp_if_include lo'
+  else
+    printf '%s\n' '--allow-run-as-root --oversubscribe --mca btl self,vader,tcp --mca oob_tcp_if_include lo --mca btl_tcp_if_include lo'
+  fi
+}
+
 ensure_bowld_running() {
   local want_direct desired_mode current_mode=""
   want_direct="$(normalize_bool "${BOWL_VOLUME_BLOCK_DIRECT_IO}")"
-  desired_mode="block_direct_io=${want_direct}"
+  desired_mode="block_direct_io=${want_direct},admin_addr=${BOWL_ADMIN_ADDR}"
   if [[ -f "${BOWLD_MODE_FILE}" ]]; then
     current_mode="$(tr -d '[:space:]' < "${BOWLD_MODE_FILE}" 2>/dev/null || true)"
   fi
@@ -132,9 +143,14 @@ ensure_bowld_running() {
     --vhostblk-max-queue-size "${BOWL_VHOSTBLK_MAX_QUEUE_SIZE}"
     --task-concurrency "${BOWL_TASK_CONCURRENCY}"
     --task-poll-interval "${BOWL_TASK_POLL_INTERVAL}"
+    --log-level "${BOWL_LOG_LEVEL}"
+    --log-format "${BOWL_LOG_FORMAT}"
   )
   if [[ "${want_direct}" == "true" ]]; then
     bowld_args+=(--volume-block-direct-io)
+  fi
+  if [[ -n "${BOWL_ADMIN_ADDR}" ]]; then
+    bowld_args+=(--observability-admin-addr "${BOWL_ADMIN_ADDR}")
   fi
 
   local numa_prefix=()
@@ -202,6 +218,29 @@ stop_bowld() {
   rm -f "${BOWLD_PID_FILE}" "${BOWLD_MODE_FILE}" "${BOWL_SOCK}"
 }
 
+fetch_bowld_metrics() {
+  local out_file="$1"
+  if [[ -z "${BOWL_ADMIN_ADDR:-}" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "${out_file}")"
+  local tmp_file="${out_file}.tmp"
+  local rc=0
+  if [[ "${BOWL_ADMIN_ADDR}" == unix://* ]]; then
+    local sock_path="${BOWL_ADMIN_ADDR#unix://}"
+    curl -fsS --max-time 5 --unix-socket "${sock_path}" "http://localhost/metrics" -o "${tmp_file}" 2>/dev/null || rc=$?
+  else
+    curl -fsS --max-time 5 "http://${BOWL_ADMIN_ADDR}/metrics" -o "${tmp_file}" 2>/dev/null || rc=$?
+  fi
+  if [[ "${rc}" -eq 0 && -s "${tmp_file}" ]]; then
+    mv "${tmp_file}" "${out_file}"
+  else
+    rm -f "${tmp_file}" "${out_file}"
+    log_info "skipping bowld metrics capture (admin_addr=${BOWL_ADMIN_ADDR} unreachable, curl exit=${rc})"
+  fi
+  return 0
+}
+
 drop_caches_raw() {
   sync
   echo 3 > /proc/sys/vm/drop_caches
@@ -266,11 +305,20 @@ collect_machine_spec() {
   local out_md="${results_dir}/machine_spec.md"
 
   local imds="http://100.100.100.200/latest/meta-data"
-  local region az instance_type instance_id
+  local provider region az instance_type instance_id
   region="$(curl -fsS --max-time 2 "${imds}/region-id" 2>/dev/null || echo "unknown")"
   az="$(curl -fsS --max-time 2 "${imds}/zone-id" 2>/dev/null || echo "unknown")"
   instance_type="$(curl -fsS --max-time 2 "${imds}/instance/instance-type" 2>/dev/null || echo "unknown")"
   instance_id="$(curl -fsS --max-time 2 "${imds}/instance-id" 2>/dev/null || echo "unknown")"
+  if [[ "${instance_id}" != "unknown" && -n "${instance_id}" ]]; then
+    provider="Alibaba Cloud"
+  else
+    provider="${BENCH_HOST_PROVIDER:-Self-Hosted}"
+    region="${BENCH_REGION_LABEL:-local}"
+    az="n/a"
+    instance_type="${BENCH_INSTANCE_LABEL:-$(systemd-detect-virt 2>/dev/null || echo "host")}"
+    instance_id="$(hostname -s 2>/dev/null || echo "unknown")"
+  fi
 
   local os_pretty host_kernel arch cpu_model vcpus numa_nodes governor mem_total_kb kvm_status
   os_pretty="$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknown}" || echo "unknown")"
@@ -316,6 +364,7 @@ collect_machine_spec() {
   jfs_ver="$(juicefs --version 2>/dev/null | head -n1 || echo "unknown")"
   pjdfs_sha="$(git -C /opt/bench/pjdfstest rev-parse --short=12 HEAD 2>/dev/null || cat /opt/bench/pjdfstest/.bench_commit 2>/dev/null || echo "unknown")"
 
+  SPEC_PROVIDER="${provider}" \
   SPEC_REGION="${region}" \
   SPEC_AZ="${az}" \
   SPEC_INSTANCE_TYPE="${instance_type}" \
@@ -368,7 +417,7 @@ disk_gib = round(to_int("SPEC_DATA_SIZE_BYTES") / (1024 ** 3), 2)
 spec = {
     "collected_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "cloud": {
-        "provider": "Alibaba Cloud",
+        "provider": e.get("SPEC_PROVIDER", "unknown"),
         "region": e.get("SPEC_REGION", "unknown"),
         "zone": e.get("SPEC_AZ", "unknown"),
         "instance_type": e.get("SPEC_INSTANCE_TYPE", "unknown"),
@@ -429,12 +478,12 @@ lines = [
     "## Test Environment & Hardware Specification",
     "",
     f"- **Collected At (UTC)**: `{spec['collected_at_utc']}`",
-    f"- **Cloud / Region / Zone**: Alibaba Cloud / `{spec['cloud']['region']}` / `{spec['cloud']['zone']}`",
+    f"- **Host / Region / Zone**: `{spec['cloud']['provider']}` / `{spec['cloud']['region']}` / `{spec['cloud']['zone']}`",
     f"- **Instance Type / ID**: `{spec['cloud']['instance_type']}` (`{spec['cloud']['instance_id']}`)",
     f"- **OS / Host Kernel / Arch**: `{spec['compute']['os']}` / `{spec['compute']['host_kernel']}` / `{spec['compute']['arch']}`",
     f"- **CPU / vCPUs / NUMA / Governor**: `{spec['compute']['cpu_model']}` / `{spec['compute']['vcpus']}` vCPUs / NUMA `{spec['compute']['numa_nodes']}` / governor `{spec['compute']['cpu_governor']}`",
     f"- **Host Memory / KVM**: `{spec['compute']['mem_total_gib']} GiB` / `{spec['compute']['kvm']}`",
-    f"- **Dedicated Data Cloud Disk**: `{spec['storage']['source_device']}` (`{spec['storage']['capacity_gib']} GiB`), FS `{spec['storage']['fstype']}` (`{spec['storage']['mount_options']}`)",
+    f"- **Data Disk / Mount**: `{spec['storage']['source_device']}` (`{spec['storage']['capacity_gib']} GiB`), FS `{spec['storage']['fstype']}` (`{spec['storage']['mount_options']}`)",
     f"- **Block Queue**: scheduler=`{spec['storage']['queue_scheduler']}`, nr_requests=`{spec['storage']['queue_nr_requests']}`, read_ahead_kb=`{spec['storage']['queue_read_ahead_kb']}`, lbs=`{spec['storage']['logical_block_size']}`, pbs=`{spec['storage']['physical_block_size']}`, rotational=`{spec['storage']['rotational']}`",
     f"- **Bowl / Go / PostgreSQL**: commit `{spec['stack']['bowl_commit']}` / `{spec['stack']['go_version']}` / PostgreSQL `{spec['stack']['postgres_version']}`",
     f"- **Firecracker / Guest Kernel**: `{spec['stack']['firecracker_version']}` / `{spec['stack']['guest_kernel']}`",

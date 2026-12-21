@@ -4,20 +4,28 @@ package main
 
 import (
 	"fmt"
-	"log"
+	"log/slog"
 
+	"github.com/starsrc/bowl/internal/obs"
 	"github.com/starsrc/bowl/internal/sandbox/egress"
 	"github.com/starsrc/bowl/internal/sandbox/vhostblk"
 	"github.com/starsrc/bowl/internal/sandbox/vmm"
 )
 
-func resolveDriverMode(cfg Config) (string, error) {
+func resolveDriverMode(cfg Config, logger *slog.Logger) (string, error) {
+	if logger == nil {
+		logger = obs.DiscardLogger()
+	}
 	switch cfg.Driver {
 	case "", "auto":
 		if cfg.Firecracker.Bin != "" && cfg.Firecracker.KernelImage != "" {
 			return "firecracker", nil
 		}
-		log.Printf("bowld: --driver=auto falling back to mock driver (set --firecracker-bin and --kernel-image to enable firecracker)")
+		logger.Warn("bowld.driver_fallback",
+			"requested_driver", "auto",
+			"selected_driver", "mock",
+			"reason", "missing firecracker_bin or kernel_image",
+		)
 		return "mock", nil
 	case "firecracker", "mock":
 		return cfg.Driver, nil
@@ -26,8 +34,11 @@ func resolveDriverMode(cfg Config) (string, error) {
 	}
 }
 
-func resolveDrivers(cfg Config) (DriverBundle, error) {
-	mode, err := resolveDriverMode(cfg)
+func resolveDrivers(cfg Config, logger *slog.Logger) (DriverBundle, error) {
+	if logger == nil {
+		logger = obs.DiscardLogger()
+	}
+	mode, err := resolveDriverMode(cfg, logger)
 	if err != nil {
 		return DriverBundle{}, err
 	}
@@ -65,6 +76,10 @@ func resolveDrivers(cfg Config) (DriverBundle, error) {
 	})
 
 	var blkOpts []vhostblk.Option
+	blkOpts = append(blkOpts,
+		vhostblk.WithLogger(logger),
+		vhostblk.WithSlowBlockThreshold(cfg.Observability.SlowBlockThreshold),
+	)
 	if cfg.Vhostblk.NumQueues > 0 {
 		blkOpts = append(blkOpts, vhostblk.WithNumQueues(uint32(cfg.Vhostblk.NumQueues)))
 	}

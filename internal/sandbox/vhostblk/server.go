@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"sync"
@@ -14,6 +15,11 @@ import (
 type udsDriver struct {
 	cfg   driverConfig
 	ioSem chan struct{}
+	stats driverStats
+}
+
+func (d *udsDriver) Stats() Stats {
+	return d.stats.snapshot()
 }
 
 func (d *udsDriver) Serve(ctx context.Context, socketPath string, backend BlockBackend) (Server, error) {
@@ -65,6 +71,7 @@ func (d *udsDriver) Serve(ctx context.Context, socketPath string, backend BlockB
 		backend:    backend,
 		cfg:        d.cfg,
 		ioSem:      d.ioSem,
+		stats:      &d.stats,
 		ln:         ln,
 		cancel:     cancel,
 		activeConn: make(map[*net.UnixConn]struct{}),
@@ -83,6 +90,7 @@ type udsServer struct {
 	backend    BlockBackend
 	cfg        driverConfig
 	ioSem      chan struct{}
+	stats      *driverStats
 	ln         *net.UnixListener
 	cancel     context.CancelFunc
 
@@ -142,7 +150,7 @@ func (s *udsServer) acceptLoop(ctx context.Context) {
 }
 
 func (s *udsServer) serveConn(ctx context.Context, conn *net.UnixConn) {
-	sess := newVhostSession(conn, s.backend, s.cfg, s.ioSem)
+	sess := newVhostSession(conn, s.backend, s.cfg, s.ioSem, s.stats)
 	defer sess.close()
 	for {
 		if ctx.Err() != nil {
@@ -219,14 +227,21 @@ type vhostSession struct {
 	ownerSet         bool
 }
 
-func newVhostSession(conn *net.UnixConn, backend BlockBackend, cfg driverConfig, ioSem chan struct{}) *vhostSession {
+func newVhostSession(conn *net.UnixConn, backend BlockBackend, cfg driverConfig, ioSem chan struct{}, stats *driverStats) *vhostSession {
 	mem := NewMemoryTable()
 	limiter := newIORateLimiter(cfg.iopsPerSec, cfg.bytesPerSec)
+	logger := cfg.logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	queues := make([]*virtQueue, cfg.numQueues)
 	for i := uint32(0); i < cfg.numQueues; i++ {
 		q := newVirtQueue(i, backend, mem, cfg.maxQueueSize)
 		q.limiter = limiter
 		q.ioSem = ioSem
+		q.stats = stats
+		q.logger = logger
+		q.slowThreshold = cfg.slowBlockThreshold
 		queues[i] = q
 	}
 	return &vhostSession{
@@ -642,3 +657,4 @@ func (m *mockServer) Close() error {
 
 var _ io.ReaderAt = BlockBackend(nil)
 var _ io.WriterAt = BlockBackend(nil)
+var _ StatsProvider = (*udsDriver)(nil)

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,6 +88,8 @@ type Options struct {
 	MaxCachedImages       int
 	DefaultVolumeMaxBytes int64
 	SkipMigrate           bool
+	Logger                *slog.Logger
+	SlowBlockThreshold    time.Duration
 }
 
 type Usage struct {
@@ -286,6 +289,8 @@ type pgStore struct {
 	imgCache              *ext4blk.ImageCache
 	queries               *sqlcgen.Queries
 	defaultVolumeMaxBytes int64
+	logger                *slog.Logger
+	slowBlockThreshold    time.Duration
 	now                   func() time.Time
 
 	buildMu    sync.Mutex
@@ -359,6 +364,10 @@ func New(ctx context.Context, opts Options) (Store, error) {
 			return nil, err
 		}
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &pgStore{
 		db:                    opts.DB,
 		layers:                opts.Layers,
@@ -369,6 +378,8 @@ func New(ctx context.Context, opts Options) (Store, error) {
 		imgCache:              imgCache,
 		queries:               sqlcgen.New(opts.DB),
 		defaultVolumeMaxBytes: defaultMaxBytes,
+		logger:                logger,
+		slowBlockThreshold:    opts.SlowBlockThreshold,
 		now:                   time.Now,
 		buildLocks:            make(map[layer.LayerID]*buildLockEntry),
 		fuseMounts:            make(map[MountID]*fuseSession),

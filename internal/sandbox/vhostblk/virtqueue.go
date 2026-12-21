@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -133,12 +134,15 @@ func (l *ioRateLimiter) wait(ops, bytes int64, stopCh <-chan struct{}) bool {
 }
 
 type virtQueue struct {
-	index        uint32
-	backend      BlockBackend
-	mem          *MemoryTable
-	maxQueueSize uint16
-	limiter      *ioRateLimiter
-	ioSem        chan struct{}
+	index         uint32
+	backend       BlockBackend
+	mem           *MemoryTable
+	maxQueueSize  uint16
+	limiter       *ioRateLimiter
+	ioSem         chan struct{}
+	stats         *driverStats
+	logger        *slog.Logger
+	slowThreshold time.Duration
 
 	mu             sync.Mutex
 	size           uint16
@@ -171,6 +175,7 @@ func newVirtQueue(index uint32, backend BlockBackend, mem *MemoryTable, maxQueue
 		backend:      backend,
 		mem:          mem,
 		maxQueueSize: maxQueueSize,
+		logger:       slog.New(slog.DiscardHandler),
 		enabled:      true,
 		kickFD:       -1,
 		callFD:       -1,
@@ -403,6 +408,9 @@ func (q *virtQueue) runWorker(
 	q.drainLoop(callFD, qSize, descAddr, availAddr, usedAddr, eventIdx)
 	for {
 		kicked, stopped, err := waiter.wait()
+		if err != nil && !stopped && q.logger != nil {
+			q.logger.Error("vhostblk.kick_wait_failed", "queue", q.index, "error", err)
+		}
 		if stopped || err != nil {
 			return
 		}
@@ -766,21 +774,92 @@ func (q *virtQueue) executeRequest(req *parsedBlkReq) completedReq {
 		return completedReq{head: req.head, usedLen: 1}
 	}
 
+	stats := q.stats
+	if stats != nil {
+		stats.inflight.Add(1)
+	}
+	var start time.Time
+	if stats != nil || q.slowThreshold > 0 {
+		start = time.Now()
+	}
+
+	var res completedReq
+	var ioBytes int64
+	var opName string
 	switch req.header.reqType {
 	case VirtioBlkTIn:
-		return q.handleRead(req)
+		opName = "read"
+		res = q.handleRead(req)
+		if res.usedLen > 1 {
+			ioBytes = int64(res.usedLen - 1)
+		}
 	case VirtioBlkTOut:
-		return q.handleWrite(req)
+		opName = "write"
+		ioBytes = totalChunkBytes(req.readChunks)
+		res = q.handleWrite(req)
 	case VirtioBlkTFlush:
-		return q.handleFlush(req)
+		opName = "flush"
+		res = q.handleFlush(req)
 	case VirtioBlkTGetID:
-		return q.handleGetID(req)
+		opName = "get_id"
+		res = q.handleGetID(req)
 	case VirtioBlkTDiscard:
-		return q.handleDiscard(req)
+		opName = "discard"
+		res = q.handleDiscard(req)
 	default:
+		opName = "unknown"
 		req.statusByte[0] = VirtioBlkSUnsupp
-		return completedReq{head: req.head, usedLen: 1}
+		res = completedReq{head: req.head, usedLen: 1}
 	}
+
+	var elapsed time.Duration
+	if stats != nil || q.slowThreshold > 0 {
+		elapsed = time.Since(start)
+	}
+	statusByte := req.statusByte[0]
+	if stats != nil {
+		stats.inflight.Add(-1)
+		isErr := statusByte != VirtioBlkSOK
+		switch req.header.reqType {
+		case VirtioBlkTIn:
+			stats.readOps.Add(1)
+			if isErr {
+				stats.readErrors.Add(1)
+			} else if ioBytes > 0 {
+				stats.readBytes.Add(ioBytes)
+			}
+			stats.readDur.observe(elapsed)
+		case VirtioBlkTOut:
+			stats.writeOps.Add(1)
+			if isErr {
+				stats.writeErrors.Add(1)
+			} else if ioBytes > 0 {
+				stats.writeBytes.Add(ioBytes)
+			}
+			stats.writeDur.observe(elapsed)
+		case VirtioBlkTFlush:
+			stats.flushOps.Add(1)
+			if isErr {
+				stats.flushErrors.Add(1)
+			}
+			stats.flushDur.observe(elapsed)
+		case VirtioBlkTDiscard:
+			stats.discardOps.Add(1)
+			if isErr {
+				stats.discardErrors.Add(1)
+			}
+		}
+	}
+	if q.slowThreshold > 0 && elapsed >= q.slowThreshold && q.logger != nil {
+		q.logger.Warn("vhostblk.slow_io",
+			"queue", q.index,
+			"op", opName,
+			"bytes", ioBytes,
+			"duration_ms", elapsed.Milliseconds(),
+			"status", statusByte,
+		)
+	}
+	return res
 }
 
 func totalChunkBytes(chunks [][]byte) int64 {

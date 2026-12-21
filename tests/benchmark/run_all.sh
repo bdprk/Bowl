@@ -21,6 +21,16 @@ record_suite_run() {
 run_suite() {
   local suite="$1"
   local start_ts end_ts rc=0
+  local metrics_before="${BENCH_RESULTS_DIR}/${suite}_metrics_before.prom"
+  local metrics_after="${BENCH_RESULTS_DIR}/${suite}_metrics_after.prom"
+  local metrics_json="${BENCH_RESULTS_DIR}/${suite}_metrics.json"
+  local metrics_md="${BENCH_RESULTS_DIR}/${suite}_metrics.md"
+  rm -f "${metrics_before}" "${metrics_after}" "${metrics_json}" "${metrics_md}"
+
+  if [[ -n "${BOWL_ADMIN_ADDR:-}" ]]; then
+    fetch_bowld_metrics "${metrics_before}" || true
+  fi
+
   start_ts="$(date +%s)"
   log_info "=== starting suite: ${suite} ==="
 
@@ -39,6 +49,19 @@ run_suite() {
   esac
 
   end_ts="$(date +%s)"
+  if [[ -n "${BOWL_ADMIN_ADDR:-}" ]]; then
+    fetch_bowld_metrics "${metrics_after}" || true
+    if [[ -s "${metrics_before}" && -s "${metrics_after}" ]]; then
+      if ! python3 "${BENCH_DIR}/common/metrics_diff.py" \
+        "${metrics_before}" "${metrics_after}" "${metrics_json}" "${metrics_md}" \
+        --suite "${suite}"; then
+        log_info "metrics diff failed for suite ${suite} (non-fatal)"
+        rm -f "${metrics_json}" "${metrics_md}"
+      fi
+    fi
+    rm -f "${metrics_before}" "${metrics_after}"
+  fi
+
   local dur=$((end_ts - start_ts))
   if [[ "${rc}" -eq 0 ]]; then
     log_info "=== completed suite: ${suite} (${dur}s) ==="
@@ -82,6 +105,10 @@ build_summary() {
     for suite in ${summary_suites}; do
       if [[ -f "${BENCH_RESULTS_DIR}/${suite}.md" ]]; then
         cat "${BENCH_RESULTS_DIR}/${suite}.md"
+        printf '\n'
+      fi
+      if [[ -f "${BENCH_RESULTS_DIR}/${suite}_metrics.md" ]]; then
+        cat "${BENCH_RESULTS_DIR}/${suite}_metrics.md"
         printf '\n'
       fi
     done

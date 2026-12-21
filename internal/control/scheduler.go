@@ -3,11 +3,13 @@ package control
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/starsrc/bowl/internal/control/task"
+	"github.com/starsrc/bowl/internal/obs"
 	"github.com/starsrc/bowl/internal/volume"
 )
 
@@ -21,6 +23,7 @@ type SchedulerOptions struct {
 	ReclaimInterval time.Duration
 	BaseBackoff     time.Duration
 	MaxBackoff      time.Duration
+	Logger          *slog.Logger
 }
 
 type SchedulerTargets struct {
@@ -30,6 +33,7 @@ type SchedulerTargets struct {
 type Scheduler struct {
 	tasks  task.Store
 	runner *task.Runner
+	logger *slog.Logger
 
 	mu      sync.Mutex
 	volumes volume.Store
@@ -48,6 +52,10 @@ func NewScheduler(ctx context.Context, opts SchedulerOptions) (*Scheduler, error
 	if err != nil {
 		return nil, err
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = obs.DiscardLogger()
+	}
 	runner, err := task.NewRunner(task.RunnerOptions{
 		DB:              opts.DB,
 		WorkerID:        opts.WorkerID,
@@ -57,6 +65,7 @@ func NewScheduler(ctx context.Context, opts SchedulerOptions) (*Scheduler, error
 		ReclaimInterval: opts.ReclaimInterval,
 		BaseBackoff:     opts.BaseBackoff,
 		MaxBackoff:      opts.MaxBackoff,
+		Logger:          logger,
 	})
 	if err != nil {
 		return nil, err
@@ -64,7 +73,15 @@ func NewScheduler(ctx context.Context, opts SchedulerOptions) (*Scheduler, error
 	return &Scheduler{
 		tasks:  taskStore,
 		runner: runner,
+		logger: logger,
 	}, nil
+}
+
+func (s *Scheduler) RunnerStats() task.RunnerStatsSnapshot {
+	if s == nil || s.runner == nil {
+		return task.RunnerStatsSnapshot{}
+	}
+	return s.runner.Stats()
 }
 
 func (s *Scheduler) Store() task.Store {
@@ -79,8 +96,9 @@ func (s *Scheduler) VolumeOutbox() volume.Outbox {
 		return nil
 	}
 	return &volumeOutbox{
-		tasks: s.tasks,
-		sched: s,
+		tasks:  s.tasks,
+		sched:  s,
+		logger: s.logger,
 	}
 }
 
@@ -113,7 +131,7 @@ func (s *Scheduler) Start(ctx context.Context, targets SchedulerTargets) error {
 		s.mu.Unlock()
 		return fmt.Errorf("%w: scheduler already started", task.ErrConflict)
 	}
-	if err := registerVolumeTaskHandlers(s.runner, targets.Volumes); err != nil {
+	if err := registerVolumeTaskHandlersWithLogger(s.runner, targets.Volumes, s.logger); err != nil {
 		s.mu.Unlock()
 		return err
 	}

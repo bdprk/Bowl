@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -41,6 +42,7 @@ type RunnerOptions struct {
 	ReclaimInterval time.Duration
 	BaseBackoff     time.Duration
 	MaxBackoff      time.Duration
+	Logger          *slog.Logger
 }
 
 type handlerKey struct {
@@ -57,6 +59,8 @@ type Runner struct {
 	reclaimInterval time.Duration
 	baseBackoff     time.Duration
 	maxBackoff      time.Duration
+	logger          *slog.Logger
+	stats           *runnerStats
 	now             func() time.Time
 
 	mu          sync.Mutex
@@ -131,6 +135,11 @@ func NewRunner(opts RunnerOptions) (*Runner, error) {
 		maxBackoff = baseBackoff
 	}
 
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
 	return &Runner{
 		db:              opts.DB,
 		workerID:        workerID,
@@ -140,10 +149,19 @@ func NewRunner(opts RunnerOptions) (*Runner, error) {
 		reclaimInterval: reclaimInterval,
 		baseBackoff:     baseBackoff,
 		maxBackoff:      maxBackoff,
+		logger:          logger,
+		stats:           newRunnerStats(),
 		now:             time.Now,
 		handlers:        make(map[handlerKey]Handler),
 		wakeCh:          make(chan struct{}, concurrency),
 	}, nil
+}
+
+func (r *Runner) Stats() RunnerStatsSnapshot {
+	if r == nil || r.stats == nil {
+		return RunnerStatsSnapshot{}
+	}
+	return r.stats.snapshot()
 }
 
 func (r *Runner) RegisterHandler(module, kind string, h Handler) error {
@@ -293,6 +311,7 @@ func (r *Runner) listenLoop(ctx context.Context) {
 			return
 		}
 		if err := r.listenOnce(ctx); err != nil && ctx.Err() == nil {
+			r.logger.Warn("task.listen_error", "worker_id", r.workerID, "error", err)
 			timer := time.NewTimer(retryWait)
 			select {
 			case <-ctx.Done():
@@ -315,6 +334,7 @@ func (r *Runner) listenOnce(ctx context.Context) error {
 		_, uerr := conn.Conn().Exec(unlistenCtx, "UNLISTEN "+NotifyChannel)
 		cancel()
 		if uerr != nil {
+			r.logger.Warn("task.unlisten_error", "worker_id", r.workerID, "error", uerr)
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = conn.Conn().Close(closeCtx)
 			closeCancel()
@@ -351,6 +371,9 @@ func (r *Runner) workerLoop(
 		}
 
 		t, ok, err := r.claimNext(claimCtx, modules, kinds)
+		if err != nil && claimCtx.Err() == nil {
+			r.logger.Warn("task.claim_error", "worker_id", r.workerID, "error", err)
+		}
 		if err == nil && ok {
 			r.triggerWake()
 			h := handlers[handlerKey{module: t.Module, kind: t.Kind}]
@@ -436,15 +459,25 @@ func (r *Runner) executeTask(runCtx context.Context, t Task, h Handler) {
 
 	start := r.now()
 	res, runErr := h.Run(execCtx, t)
-	durMS := r.now().Sub(start).Milliseconds()
-	if durMS < 0 {
-		durMS = 0
+	dur := r.now().Sub(start)
+	if dur < 0 {
+		dur = 0
 	}
+	durMS := dur.Milliseconds()
 
 	hbCancel()
 	<-hbDone
 
 	if runErr != nil && runCtx.Err() != nil {
+		r.logger.Warn("task.run_canceled",
+			"task_id", string(t.ID),
+			"module", t.Module,
+			"kind", t.Kind,
+			"attempt", t.Attempt,
+			"max_attempts", t.MaxAttempts,
+			"duration_ms", durMS,
+			"error", runErr,
+		)
 		return
 	}
 
@@ -456,7 +489,17 @@ func (r *Runner) executeTask(runCtx context.Context, t Task, h Handler) {
 		if resultBytes != nil && !json.Valid(resultBytes) {
 			runErr = fmt.Errorf("task: handler returned invalid JSON result")
 		} else {
-			_ = r.markSuccess(opCtx, t, r.workerID, resultBytes, durMS)
+			if err := r.markSuccess(opCtx, t, r.workerID, resultBytes, durMS); err != nil {
+				r.logger.Error("task.mark_success_error",
+					"task_id", string(t.ID),
+					"module", t.Module,
+					"kind", t.Kind,
+					"attempt", t.Attempt,
+					"error", err,
+				)
+			}
+			r.stats.recordSuccess(t.Kind, dur)
+			r.emitTaskRunEvent(t, "success", durMS, nil)
 			return
 		}
 	}
@@ -465,17 +508,69 @@ func (r *Runner) executeTask(runCtx context.Context, t Task, h Handler) {
 	if !isTerminal {
 		backoff := r.computeBackoff(t.Attempt)
 		nextRunNS := r.nowNS() + backoff.Nanoseconds()
-		if err := r.markRetryPending(opCtx, t, r.workerID, runErr.Error(), nextRunNS, durMS); err == nil {
+		if err := r.markRetryPending(opCtx, t, r.workerID, runErr.Error(), nextRunNS, durMS); err != nil {
+			r.logger.Error("task.mark_retry_pending_error",
+				"task_id", string(t.ID),
+				"module", t.Module,
+				"kind", t.Kind,
+				"attempt", t.Attempt,
+				"error", err,
+			)
+		} else {
 			if backoff == 0 {
 				r.triggerWake()
 			} else {
 				time.AfterFunc(backoff, r.triggerWake)
 			}
 		}
+		r.stats.recordRetry(t.Kind, dur)
+		r.emitTaskRunEvent(t, "retry", durMS, runErr)
 		return
 	}
 
 	r.finalizeTerminalFailure(runCtx, t, r.workerID, h, runErr, durMS)
+	r.stats.recordFailed(t.Kind, dur)
+	r.emitTaskRunEvent(t, "failed", durMS, runErr)
+}
+
+func (r *Runner) emitTaskRunEvent(t Task, status string, durMS int64, runErr error) {
+	attrs := []any{
+		slog.String("event", "task.run"),
+		slog.String("task_id", string(t.ID)),
+		slog.String("module", t.Module),
+		slog.String("kind", t.Kind),
+		slog.Int("attempt", t.Attempt),
+		slog.Int("max_attempts", t.MaxAttempts),
+		slog.String("status", status),
+		slog.Int64("duration_ms", durMS),
+	}
+	if traceID := extractPayloadTraceID(t.Payload); traceID != "" {
+		attrs = append(attrs, slog.String("trace_id", traceID))
+	}
+	if runErr != nil {
+		attrs = append(attrs, slog.String("error", runErr.Error()))
+	}
+	switch status {
+	case "failed":
+		r.logger.Error("task.run", attrs...)
+	case "retry":
+		r.logger.Warn("task.run", attrs...)
+	default:
+		r.logger.Info("task.run", attrs...)
+	}
+}
+
+func extractPayloadTraceID(payload json.RawMessage) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var meta struct {
+		TraceID string `json:"trace_id"`
+	}
+	if err := json.Unmarshal(payload, &meta); err != nil {
+		return ""
+	}
+	return meta.TraceID
 }
 
 func (r *Runner) heartbeatLoop(
@@ -505,8 +600,21 @@ func (r *Runner) heartbeatLoop(
 			err := r.extendLease(opCtx, id, workerID, attempt, r.leaseTTL)
 			cancel()
 			if errors.Is(err, ErrLeaseLost) {
+				r.logger.Warn("task.lease_lost",
+					"task_id", string(id),
+					"worker_id", workerID,
+					"attempt", attempt,
+				)
 				cancelExec()
 				return
+			}
+			if err != nil && hbCtx.Err() == nil {
+				r.logger.Warn("task.heartbeat_error",
+					"task_id", string(id),
+					"worker_id", workerID,
+					"attempt", attempt,
+					"error", err,
+				)
 			}
 		}
 	}
@@ -543,14 +651,35 @@ func (r *Runner) finalizeTerminalFailure(
 	err := r.extendLease(leaseCtx, t.ID, workerID, t.Attempt, r.terminalLeaseTTL())
 	leaseCancel()
 	if err != nil {
+		r.logger.Warn("task.terminal_lease_extend_error",
+			"task_id", string(t.ID),
+			"module", t.Module,
+			"kind", t.Kind,
+			"worker_id", workerID,
+			"attempt", t.Attempt,
+			"error", err,
+		)
 		return
 	}
 
 	if h.OnTerminalFailure != nil {
 		cbErr := h.OnTerminalFailure(runCtx, t, cause)
 		if cbErr != nil {
+			r.logger.Error("task.on_terminal_failure_error",
+				"task_id", string(t.ID),
+				"module", t.Module,
+				"kind", t.Kind,
+				"attempt", t.Attempt,
+				"error", cbErr,
+			)
 			logCtx, logCancel := context.WithTimeout(context.Background(), dbOpTimeout)
-			_ = r.appendLog(logCtx, t.ID, t.Attempt, StatusProcessing, workerID, "on_terminal_failure error: "+cbErr.Error(), nil, 0)
+			if logErr := r.appendLog(logCtx, t.ID, t.Attempt, StatusProcessing, workerID, "on_terminal_failure error: "+cbErr.Error(), nil, 0); logErr != nil {
+				r.logger.Error("task.append_log_error",
+					"task_id", string(t.ID),
+					"attempt", t.Attempt,
+					"error", logErr,
+				)
+			}
 			logCancel()
 			return
 		}
@@ -558,7 +687,15 @@ func (r *Runner) finalizeTerminalFailure(
 
 	failCtx, failCancel := context.WithTimeout(context.Background(), dbOpTimeout)
 	defer failCancel()
-	_ = r.markFailed(failCtx, t, workerID, cause.Error(), durMS)
+	if err := r.markFailed(failCtx, t, workerID, cause.Error(), durMS); err != nil {
+		r.logger.Error("task.mark_failed_error",
+			"task_id", string(t.ID),
+			"module", t.Module,
+			"kind", t.Kind,
+			"attempt", t.Attempt,
+			"error", err,
+		)
+	}
 }
 
 func (r *Runner) terminalLeaseTTL() time.Duration {
@@ -743,13 +880,19 @@ func (r *Runner) reclaimOnce(
 	handlers map[handlerKey]Handler,
 ) {
 	requeued, err := r.reclaimRetryable(claimCtx, modules, kinds)
-	if err == nil && requeued > 0 {
+	if err != nil && claimCtx.Err() == nil {
+		r.logger.Warn("task.reclaim_retryable_error", "worker_id", r.workerID, "error", err)
+	} else if err == nil && requeued > 0 {
+		r.logger.Warn("task.reclaimed_expired", "worker_id", r.workerID, "count", requeued)
 		r.triggerWake()
 	}
 
 	reclaimerID := r.workerID + ":reclaim:" + uuid.NewString()
 	terminalTasks, err := r.claimExpiredTerminal(claimCtx, reclaimerID, modules, kinds)
 	if err != nil {
+		if claimCtx.Err() == nil {
+			r.logger.Warn("task.reclaim_terminal_error", "worker_id", r.workerID, "error", err)
+		}
 		return
 	}
 	for _, t := range terminalTasks {
@@ -761,6 +904,13 @@ func (r *Runner) reclaimOnce(
 		if t.LastError == "" {
 			cause = errors.New("lease expired after max attempts")
 		}
+		r.logger.Warn("task.reclaimed_terminal",
+			"task_id", string(t.ID),
+			"module", t.Module,
+			"kind", t.Kind,
+			"attempt", t.Attempt,
+			"max_attempts", t.MaxAttempts,
+		)
 		r.finalizeTerminalFailure(runCtx, t, reclaimerID, h, cause, 0)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -42,6 +43,8 @@ type proxyConfig struct {
 	CA                   *EphemeralCA
 	Audit                AuditSink
 	UpstreamTLSConfig    *tls.Config
+	Logger               *slog.Logger
+	Stats                *managerStats
 	MaxConcurrentTunnels int
 	TLSHandshakeTimeout  time.Duration
 	ConnectPeekTimeout   time.Duration
@@ -178,6 +181,8 @@ type sandboxProxy struct {
 	ca                *EphemeralCA
 	audit             AuditSink
 	upstreamTLSConfig *tls.Config
+	logger            *slog.Logger
+	stats             *managerStats
 
 	snapshot atomic.Pointer[runtimeSnapshot]
 
@@ -243,6 +248,11 @@ func newSandboxProxy(cfg proxyConfig) (*sandboxProxy, error) {
 		maxLifetime = defaultMaxTunnelLifetime
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
 	p := &sandboxProxy{
 		sandboxID:           cfg.SandboxID,
 		policyID:            cfg.PolicyID,
@@ -251,6 +261,8 @@ func newSandboxProxy(cfg proxyConfig) (*sandboxProxy, error) {
 		ca:                  ca,
 		audit:               cfg.Audit,
 		upstreamTLSConfig:   cfg.UpstreamTLSConfig,
+		logger:              logger,
+		stats:               cfg.Stats,
 		tunnelSem:           make(chan struct{}, maxTunnels),
 		tlsHandshakeTimeout: tlsHandshakeTimeout,
 		connectPeekTimeout:  peekTimeout,
@@ -1069,6 +1081,20 @@ func (p *sandboxProxy) upstreamTLSForHost(host string) *tls.Config {
 }
 
 func (p *sandboxProxy) recordAudit(ctx context.Context, snap *runtimeSnapshot, ev AuditEvent) {
+	if p.stats != nil {
+		switch ev.Decision {
+		case ActionAllow:
+			p.stats.requestsAllow.Add(1)
+		case ActionDeny:
+			p.stats.requestsDeny.Add(1)
+		}
+		if ev.BytesSent > 0 {
+			p.stats.bytesSent.Add(ev.BytesSent)
+		}
+		if ev.BytesReceived > 0 {
+			p.stats.bytesReceived.Add(ev.BytesReceived)
+		}
+	}
 	if p.audit == nil {
 		return
 	}
@@ -1079,7 +1105,20 @@ func (p *sandboxProxy) recordAudit(ctx context.Context, snap *runtimeSnapshot, e
 	redacted := RedactAuditEvent(ev, secretVals)
 	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = p.audit.Record(auditCtx, redacted)
+	start := time.Now()
+	err := p.audit.Record(auditCtx, redacted)
+	elapsed := time.Since(start)
+	if p.stats != nil {
+		p.stats.auditDur.observe(elapsed)
+	}
+	if err != nil {
+		if p.stats != nil {
+			p.stats.auditErrors.Add(1)
+		}
+		if p.logger != nil {
+			p.logger.Warn("egress.audit_record_failed", "sandbox_id", p.sandboxID, "error", err)
+		}
+	}
 }
 
 func writeRawHTTPResponse(w io.Writer, status int, statusText, body string) {

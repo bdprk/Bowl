@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -41,6 +42,7 @@ type ManagerOptions struct {
 	AuditSink         AuditSink
 	DialTimeout       time.Duration
 	UpstreamTLSConfig *tls.Config
+	Logger            *slog.Logger
 }
 
 type Manager interface {
@@ -65,10 +67,18 @@ type manager struct {
 	memAudit          *MemoryAuditSink
 	dialTimeout       time.Duration
 	upstreamTLSConfig *tls.Config
+	logger            *slog.Logger
+	stats             managerStats
 
 	mu       sync.Mutex
 	closed   bool
 	attached map[string]*attachedSandbox
+}
+
+var _ StatsProvider = (*manager)(nil)
+
+func (m *manager) Stats() Stats {
+	return m.stats.snapshot()
 }
 
 func NewManager(ctx context.Context, opts ManagerOptions) (Manager, error) {
@@ -104,6 +114,11 @@ func NewManager(ctx context.Context, opts ManagerOptions) (Manager, error) {
 		memAudit = ms
 	}
 
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
 	return &manager{
 		store:             store,
 		isolator:          opts.Isolator,
@@ -112,6 +127,7 @@ func NewManager(ctx context.Context, opts ManagerOptions) (Manager, error) {
 		memAudit:          memAudit,
 		dialTimeout:       opts.DialTimeout,
 		upstreamTLSConfig: opts.UpstreamTLSConfig,
+		logger:            logger,
 		attached:          make(map[string]*attachedSandbox),
 	}, nil
 }
@@ -177,6 +193,8 @@ func (m *manager) Attach(ctx context.Context, opts AttachOptions) (Attachment, e
 		Dialer:            dialer,
 		Audit:             m.auditSink,
 		UpstreamTLSConfig: m.upstreamTLSConfig,
+		Logger:            m.logger,
+		Stats:             &m.stats,
 	})
 	if err != nil {
 		_ = m.isolator.Teardown(context.Background(), opts.SandboxID)

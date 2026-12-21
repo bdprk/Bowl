@@ -83,6 +83,7 @@ type ImageCache struct {
 	cacheDir string
 	maxIdle  int
 	seq      atomic.Uint64
+	ioStats  IOStats
 
 	mu       sync.Mutex
 	closed   bool
@@ -372,6 +373,20 @@ func (c *ImageCache) Stats() (total int, idle int) {
 	return len(c.entries), c.lru.Len()
 }
 
+func (c *ImageCache) IOStats() IOStatsSnapshot {
+	if c == nil {
+		return IOStatsSnapshot{}
+	}
+	return c.ioStats.Snapshot()
+}
+
+func (c *ImageCache) IOStatsPtr() *IOStats {
+	if c == nil {
+		return nil
+	}
+	return &c.ioStats
+}
+
 type SharedImage struct {
 	cache    *ImageCache
 	entry    *cachedImage
@@ -448,6 +463,9 @@ func (s *SharedImage) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 			if err != nil {
 				return done + n, err
 			}
+			if s.cache != nil {
+				s.cache.ioStats.readMetaCacheHitOps.Add(1)
+			}
 			done += int(take)
 			continue
 		}
@@ -470,6 +488,9 @@ func (s *SharedImage) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 
 	if err := s.executeExtentBatch(ctx, batch); err != nil {
 		return 0, err
+	}
+	if len(batch) > 0 && s.cache != nil {
+		s.cache.ioStats.readObjectStoreMissOps.Add(int64(len(batch)))
 	}
 	return len(req), eofErr
 }

@@ -9,6 +9,9 @@ import (
 func (h *httpServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	resp, err := h.svc.Health(r.Context())
 	if err != nil {
+		if rec, ok := w.(errorRecorder); ok {
+			rec.recordError(err, api.CodeInternal)
+		}
 		writeJSON(w, http.StatusServiceUnavailable, api.ErrorResponse{
 			Error: api.ErrorBody{
 				Code:    api.CodeInternal,

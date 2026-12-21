@@ -132,6 +132,16 @@ var envBindings = []envBinding{
 	{key: "ingress.idle_conn_timeout", envNames: []string{"BOWL_INGRESS_IDLE_CONN_TIMEOUT"}, kind: kindDuration},
 	{key: "ingress.max_response_header_bytes", envNames: []string{"BOWL_INGRESS_MAX_RESPONSE_HEADER_BYTES"}, kind: kindInt64},
 
+	{key: "logging.level", envNames: []string{"BOWL_LOG_LEVEL", "BOWL_LOGGING_LEVEL"}, kind: kindString},
+	{key: "logging.format", envNames: []string{"BOWL_LOG_FORMAT", "BOWL_LOGGING_FORMAT"}, kind: kindString},
+
+	{key: "observability.admin_addr", envNames: []string{"BOWL_ADMIN_ADDR", "BOWL_OBSERVABILITY_ADMIN_ADDR"}, kind: kindString},
+	{key: "observability.slow_fuse_threshold", envNames: []string{"BOWL_OBSERVABILITY_SLOW_FUSE_THRESHOLD"}, kind: kindDuration},
+	{key: "observability.slow_block_threshold", envNames: []string{"BOWL_OBSERVABILITY_SLOW_BLOCK_THRESHOLD"}, kind: kindDuration},
+	{key: "observability.flight_recorder_enabled", envNames: []string{"BOWL_OBSERVABILITY_FLIGHT_RECORDER_ENABLED"}, kind: kindBool},
+	{key: "observability.flight_recorder_min_age", envNames: []string{"BOWL_OBSERVABILITY_FLIGHT_RECORDER_MIN_AGE"}, kind: kindDuration},
+	{key: "observability.flight_recorder_max_bytes", envNames: []string{"BOWL_OBSERVABILITY_FLIGHT_RECORDER_MAX_BYTES"}, kind: kindInt64},
+
 	{key: "client.host", envNames: []string{"BOWL_HOST", "BOWL_CLIENT_HOST"}, kind: kindString},
 	{key: "client.socket", envNames: []string{"BOWL_SOCKET", "BOWL_CLIENT_SOCKET"}, kind: kindString},
 	{key: "client.json", envNames: []string{"BOWL_JSON", "BOWL_CLIENT_JSON"}, kind: kindBool},
@@ -412,6 +422,16 @@ func setDefaults(v *viper.Viper, d Config) {
 	v.SetDefault("ingress.response_header_timeout", d.Ingress.ResponseHeaderTimeout)
 	v.SetDefault("ingress.idle_conn_timeout", d.Ingress.IdleConnTimeout)
 	v.SetDefault("ingress.max_response_header_bytes", d.Ingress.MaxResponseHeaderBytes)
+
+	v.SetDefault("logging.level", d.Logging.Level)
+	v.SetDefault("logging.format", d.Logging.Format)
+
+	v.SetDefault("observability.admin_addr", d.Observability.AdminAddr)
+	v.SetDefault("observability.slow_fuse_threshold", d.Observability.SlowFUSEThreshold)
+	v.SetDefault("observability.slow_block_threshold", d.Observability.SlowBlockThreshold)
+	v.SetDefault("observability.flight_recorder_enabled", d.Observability.FlightRecorderEnabled)
+	v.SetDefault("observability.flight_recorder_min_age", d.Observability.FlightRecorderMinAge)
+	v.SetDefault("observability.flight_recorder_max_bytes", d.Observability.FlightRecorderMaxBytes)
 
 	v.SetDefault("client.host", d.Client.Host)
 	v.SetDefault("client.socket", d.Client.Socket)

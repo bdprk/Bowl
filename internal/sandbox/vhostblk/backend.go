@@ -3,7 +3,9 @@ package vhostblk
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
+	"time"
 )
 
 const (
@@ -45,12 +47,14 @@ type Server interface {
 }
 
 type driverConfig struct {
-	numQueues    uint32
-	maxQueueSize uint16
-	iopsPerSec   int64
-	bytesPerSec  int64
-	socketMode   os.FileMode
-	socketGID    int
+	numQueues          uint32
+	maxQueueSize       uint16
+	iopsPerSec         int64
+	bytesPerSec        int64
+	socketMode         os.FileMode
+	socketGID          int
+	logger             *slog.Logger
+	slowBlockThreshold time.Duration
 }
 
 type Option func(*driverConfig)
@@ -98,6 +102,22 @@ func WithSocketGID(gid int) Option {
 	}
 }
 
+func WithLogger(logger *slog.Logger) Option {
+	return func(cfg *driverConfig) {
+		if logger != nil {
+			cfg.logger = logger
+		}
+	}
+}
+
+func WithSlowBlockThreshold(d time.Duration) Option {
+	return func(cfg *driverConfig) {
+		if d >= 0 {
+			cfg.slowBlockThreshold = d
+		}
+	}
+}
+
 func NewDriver(opts ...Option) Driver {
 	cfg := driverConfig{
 		numQueues:    DefaultNumQueues,
@@ -109,6 +129,9 @@ func NewDriver(opts ...Option) Driver {
 		if opt != nil {
 			opt(&cfg)
 		}
+	}
+	if cfg.logger == nil {
+		cfg.logger = slog.New(slog.DiscardHandler)
 	}
 	return &udsDriver{
 		cfg:   cfg,

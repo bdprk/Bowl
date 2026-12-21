@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"runtime"
 
 	"github.com/starsrc/bowl/internal/sandbox/egress"
@@ -22,7 +23,7 @@ func resolveDriverMode(cfg Config) (string, error) {
 	}
 }
 
-func resolveDrivers(cfg Config) (DriverBundle, error) {
+func resolveDrivers(cfg Config, _ *slog.Logger) (DriverBundle, error) {
 	mode, err := resolveDriverMode(cfg)
 	if err != nil {
 		return DriverBundle{}, err
