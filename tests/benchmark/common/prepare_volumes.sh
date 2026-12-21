@@ -5,7 +5,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-BASE_IMAGE="${BASE_IMAGE:-docker.io/library/ubuntu:24.04}"
+detect_base_image() {
+  local os_id="" ver_id=""
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    os_id="${ID:-}"
+    ver_id="${VERSION_ID:-}"
+  fi
+  case "${os_id}:${ver_id}" in
+    debian:13*) echo "docker.io/library/debian:13-slim" ;;
+    debian:12*) echo "docker.io/library/debian:12-slim" ;;
+    ubuntu:*)   echo "docker.io/library/ubuntu:${ver_id:-24.04}" ;;
+    *)          echo "docker.io/library/ubuntu:24.04" ;;
+  esac
+}
+
+BASE_IMAGE="${BASE_IMAGE:-$(detect_base_image)}"
 PJDFSTEST_DIR="${PJDFSTEST_DIR:-/opt/bench/pjdfstest}"
 GUEST_BUNDLE_TAR="/tmp/bowl-bench-guest-bundle.tar.gz"
 
@@ -70,6 +86,9 @@ populate_rootfs_volume() {
     --vcpu "${BENCH_SB_VCPU}" \
     --mem 8192 >/dev/null
 
+  local mpi_flags
+  mpi_flags="$(detect_mpi_flags)"
+
   sb_exec "${sb_id}" '
     set -eu
     tar -xzf /opt/bench-guest-bundle.tar.gz -C /
@@ -90,15 +109,15 @@ populate_rootfs_volume() {
     ip addr add 127.0.0.1/8 dev lo 2>/dev/null || true
     ip link set lo up 2>/dev/null || true
     hostname bowl-sandbox 2>/dev/null || true
-    grep -q 'bowl-sandbox' /etc/hosts 2>/dev/null || echo '127.0.0.1 localhost bowl-sandbox' >> /etc/hosts
+    grep -q bowl-sandbox /etc/hosts 2>/dev/null || echo "127.0.0.1 localhost bowl-sandbox" >> /etc/hosts
     fio --version
-    mpirun --allow-run-as-root --mca btl self,vader,tcp --mca oob_tcp_if_include lo --mca btl_tcp_if_include lo -np 2 mdtest -n 1 -d /tmp/mdtest-smoke >/dev/null
+    mpirun '"${mpi_flags}"' -np 2 mdtest -n 1 -d /tmp/mdtest-smoke >/dev/null
     rm -rf /tmp/mdtest-smoke
     juicefs --version
     prove --version
     test -x /opt/bench/pjdfstest/pjdfstest
     python3 --version
-    python3 -c 'import hashlib, pathlib, random'
+    python3 -c "import hashlib, pathlib, random"
   '
 
   bowl_cmd sandbox commit "${sb_id}" -m "install benchmark tools in rootfs" --wait >/dev/null
@@ -184,6 +203,9 @@ run_smoke_test() {
   host_fio="$(fio --version | head -n1)"
   host_jfs="$(juicefs --version | head -n1)"
 
+  local mpi_flags
+  mpi_flags="$(detect_mpi_flags)"
+
   sb_exec "${sb_id}" '
     set -eu
     uname -a
@@ -192,7 +214,7 @@ run_smoke_test() {
     mountpoint -q /tmp
     test "$(stat -c %d /bench/work)" = "$(stat -c %d /)"
     test "$(stat -c %a /bench/work)" = "755"
-    mpirun --allow-run-as-root --mca btl self,vader,tcp --mca oob_tcp_if_include lo --mca btl_tcp_if_include lo -np 2 mdtest -n 10 -d /bench/work/smoke-md >/dev/null
+    mpirun '"${mpi_flags}"' -np 2 mdtest -n 10 -d /bench/work/smoke-md >/dev/null
     rm -rf /bench/work/smoke-md
   '
 

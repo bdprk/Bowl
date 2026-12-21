@@ -14,6 +14,7 @@ PJDFSTEST_DIR="${PJDFSTEST_DIR:-/opt/bench/pjdfstest}"
 PJDFSTEST_REF="${PJDFSTEST_REF:-master}"
 BENCH_DATA_DEV="${BENCH_DATA_DEV:-}"
 BENCH_MIN_DATA_DISK_BYTES="${BENCH_MIN_DATA_DISK_BYTES:-500000000000}"
+BENCH_USE_ROOT_FS="${BENCH_USE_ROOT_FS:-auto}"
 
 require_root() {
   if [[ "$(id -u)" -ne 0 ]]; then
@@ -77,13 +78,26 @@ setup_data_disk() {
   mkdir -p "${BENCH_DATA_DIR}"
   if mountpoint -q "${BENCH_DATA_DIR}"; then
     log_info "${BENCH_DATA_DIR} is already mounted ($(findmnt -no SOURCE,FSTYPE,OPTIONS "${BENCH_DATA_DIR}"))"
+  elif [[ "${BENCH_USE_ROOT_FS}" == "1" ]]; then
+    log_info "using root filesystem for ${BENCH_DATA_DIR} ($(findmnt -no SOURCE,FSTYPE,OPTIONS --target "${BENCH_DATA_DIR}"))"
   else
-    local dev
-    dev="$(detect_data_disk)"
-    log_info "formatting dedicated data cloud disk ${dev} with ext4 (lazy_itable_init=0,lazy_journal_init=0)"
-    mkfs.ext4 -F -E lazy_itable_init=0,lazy_journal_init=0 "${dev}"
-    mount -o rw,relatime "${dev}" "${BENCH_DATA_DIR}"
-    log_info "mounted ${dev} at ${BENCH_DATA_DIR}"
+    local dev=""
+    if dev="$(detect_data_disk 2>/dev/null)"; then
+      log_info "formatting dedicated data disk ${dev} with ext4 (lazy_itable_init=0,lazy_journal_init=0)"
+      mkfs.ext4 -F -E lazy_itable_init=0,lazy_journal_init=0 "${dev}"
+      mount -o rw,relatime "${dev}" "${BENCH_DATA_DIR}"
+      log_info "mounted ${dev} at ${BENCH_DATA_DIR}"
+    elif [[ "${BENCH_USE_ROOT_FS}" == "auto" ]]; then
+      local root_avail_bytes
+      root_avail_bytes="$(df -B1 --output=avail / | tail -n1 | tr -d '[:space:]')"
+      if [[ -n "${root_avail_bytes}" && "${root_avail_bytes}" -ge "${BENCH_MIN_DATA_DISK_BYTES}" ]]; then
+        log_info "no separate data disk found; using root filesystem for ${BENCH_DATA_DIR} ($(findmnt -no SOURCE,FSTYPE,OPTIONS --target "${BENCH_DATA_DIR}"), avail=${root_avail_bytes} bytes)"
+      else
+        detect_data_disk >/dev/null
+      fi
+    else
+      detect_data_disk >/dev/null
+    fi
   fi
 
   chmod 0755 "${BENCH_DATA_DIR}"
@@ -102,7 +116,7 @@ tune_cpu_governor() {
 }
 
 install_apt_packages() {
-  log_info "installing Ubuntu build/runtime packages"
+  log_info "installing build/runtime packages"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq \

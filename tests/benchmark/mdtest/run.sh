@@ -7,13 +7,8 @@ source "${SCRIPT_DIR}/../common/lib.sh"
 MDTEST_BIN="${MDTEST_BIN:-/usr/local/bin/mdtest}"
 MDTEST_ITERS="${MDTEST_ITERS:-3}"
 MDTEST_NP_MAX="${MDTEST_NP_MAX:-${BENCH_SB_VCPU}}"
-MPI_COMMON_FLAGS=(
-  --allow-run-as-root
-  --oversubscribe
-  --mca btl self,vader,tcp
-  --mca oob_tcp_if_include lo
-  --mca btl_tcp_if_include lo
-)
+MPI_FLAGS_STR="${MPI_FLAGS_STR:-$(detect_mpi_flags)}"
+read -r -a MPI_COMMON_FLAGS <<< "${MPI_FLAGS_STR}"
 
 RAW_WORK="${BENCH_RAW_DIR}/mdtest"
 SB_WORK="/bench/work/mdtest"
@@ -71,10 +66,7 @@ run_case_sandbox() {
     ip link set lo up 2>/dev/null || true
     mountpoint -q /dev/shm || mount -t tmpfs -o size=512M tmpfs /dev/shm
     rm -rf '${dir}' && mkdir -p '${dir}'
-    mpirun --allow-run-as-root --oversubscribe \
-      --mca btl self,vader,tcp \
-      --mca oob_tcp_if_include lo \
-      --mca btl_tcp_if_include lo \
+    mpirun ${MPI_FLAGS_STR} \
       -np '${np}' '${MDTEST_BIN}' -d '${dir}' -i '${MDTEST_ITERS}'${extra_args} \
       > '/tmp/mdtest-${case_id}.txt' 2>&1
     rm -rf '${dir}'
