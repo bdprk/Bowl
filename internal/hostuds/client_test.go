@@ -40,6 +40,46 @@ func startTestUDSServer(t *testing.T, handler http.Handler) string {
 	return sockPath
 }
 
+func TestClientRejectsMissingSuccessPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"empty", http.StatusOK, ""},
+		{"no content", http.StatusNoContent, ""},
+		{"null", http.StatusOK, " null\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket := startTestUDSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				if tc.body != "" {
+					_, _ = w.Write([]byte(tc.body))
+				}
+			}))
+			client := hostuds.NewClient(socket)
+			t.Cleanup(client.CloseIdleConnections)
+
+			_, err := client.AttachBlock(t.Context(), hostuds.BlkAttachRequest{DiskID: "disk-1"})
+			require.Error(t, err)
+			_, err = client.ListMounts(t.Context())
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestClientAcceptsEmptyMountList(t *testing.T) {
+	socket := startTestUDSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"mounts":[]}`))
+	}))
+	client := hostuds.NewClient(socket)
+	t.Cleanup(client.CloseIdleConnections)
+
+	mounts, err := client.ListMounts(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, mounts)
+}
+
 func TestResolveSocketPath_GivenFlagEnvAndDefault_ThenRespectsPrecedence(t *testing.T) {
 	t.Setenv(hostuds.EnvHostSocket, "")
 	require.Equal(t, hostuds.DefaultSocketPath, hostuds.ResolveSocketPath(""))

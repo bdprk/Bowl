@@ -152,8 +152,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respB
 		return apiErr
 	}
 
-	if respBody == nil || len(limited) == 0 {
-		return nil
+	payload := bytes.TrimSpace(limited)
+	if len(payload) == 0 || bytes.Equal(payload, []byte("null")) {
+		return fmt.Errorf("decode hostmount response for %s %s: missing JSON object (HTTP %d)", method, path, httpResp.StatusCode)
 	}
 	if err := json.Unmarshal(limited, respBody); err != nil {
 		return fmt.Errorf("decode hostmount response: %w", err)
