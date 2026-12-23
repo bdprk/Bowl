@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="./README.md">English</a> · 中文 &nbsp;|&nbsp;
+  <a href="#安装">安装</a> ·
   <a href="#四个核心概念">核心概念</a> ·
   <a href="#快速体验">快速体验</a> ·
   <a href="#性能">性能</a> ·
@@ -47,58 +48,75 @@ Bowl 把这些能力收敛为一套自包含的控制面与命令行工具。你
 
 在阿里云弹性裸金属（`ecs.ebmc9i.48xlarge` + `2,000 GiB` ESSD PL2，单沙箱 `8 vCPU / 16 GiB RAM`）的实测基线上，Bowl 在 `pjdfstest` 套件中达成 `8,799 / 8,799` 项 POSIX 断言零失败、零回归通过（总耗时 `166.20 s`，对比裸盘 `171.15 s`）。基于 `654.96 MiB` 基准工作区启动 `100` 个并发可写沙箱（逻辑总容量 `66.15 GiB`），物理磁盘增量仅 `5.47 MiB`（单沙箱 `57.6 KiB`，零拷贝压缩比 `100.14×`）；分支创建约 `8.3 ms`，热启动约 `409 ms`，在 `50` 层历史深度与 `200` 个分支规模下保持平稳，16 路并行分叉（`2 vCPU / 512 MiB` 规格）达 `62.89 sandboxes/s`；32 GiB 冷顺序读达到裸盘吞吐的 `99.8%`（`749.56 MiB/s`），QD1 4K 冷随机读仅增加 `+18–20 µs` 延迟开销。完整环境规范、全部套件数据与一键复现脚本见[基准测试报告（中文）](./tests/benchmark/README_ZH.md)与 [Benchmark Report (EN)](./tests/benchmark/README.md)。
 
-## 快速体验
+## 安装
 
-先从源码构建控制面守护进程 `bowld` 与命令行工具 `bowl`：
+在 64 位 Linux 宿主机（`x86_64` 或 `aarch64`）上，通过一行命令安装 Bowl 及 `bowl` CLI：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/starsrc/Bowl/main/install.sh | bash
+```
+
+[`install.sh`](./install.sh) 会按顺序完成以下步骤：
+
+- **硬件与环境预检** — 在修改系统前优先检测 Linux（内核 `>= 4.14`）、CPU 架构（`x86_64` / `aarch64`）、KVM（`/dev/kvm`）、TUN/TAP（`/dev/net/tun`）、FUSE（`/dev/fuse`）及 eBPF 支持；不满足条件时立即失败并给出明确排查指引。
+- **自动补齐缺失依赖** — 自动识别 `apt-get`、`dnf` 或 `yum` 并安装缺失系统包（`fuse3`、`openssl` 等），同时下载安装 Go `1.26.5+`、Firecracker `v1.11.0` + Jailer、客体内核 `vmlinux` 及本地 PostgreSQL（若已设置 `BOWL_DATABASE_URL` 则跳过本地数据库配置）。
+- **安装 Bowl 与 `bowl` CLI** — 编译并安装 `bowld`、`bowl` 与 `bowl-agent` 至 `/usr/local/bin`，放置客体内核至 `/var/lib/bowl/vmlinux`、准备数据目录 `/var/lib/bowl/data`，并生成统一配置文件 `/etc/bowl/bowl.yaml`（如已存在则保留原配置）。
+
+可传入 `--check-only`（`... | bash -s -- --check-only`）仅运行环境兼容性检测，或通过 `BOWL_DATABASE_URL` 连接已有 PostgreSQL（全部可选环境变量见 [`install.sh`](./install.sh)）。
+
+### 从源码构建（或在 macOS 上使用 mock 模式）
+
+如需从本地源码构建，或在 macOS 及无 KVM 环境的机器上以 `--driver mock` 体验控制面与卷命令：
 
 ```bash
 go build -o ./bin/bowld ./cmd/bowld
 go build -o ./bin/bowl ./cmd/bowl
-```
-
-配置 PostgreSQL 连接串并在 Linux 上启动守护进程（完整统一配置项见 [bowl.example.yaml](./bowl.example.yaml)）：
-
-```bash
 export BOWL_DATABASE_URL="postgres://bowl:bowl@127.0.0.1:5432/bowl?sslmode=disable"
 export BOWL_EGRESS_MASTER_KEY="$(openssl rand -hex 32)"
-./bin/bowld --data-dir ./data --driver firecracker --firecracker-bin /usr/local/bin/firecracker --kernel-image /var/lib/bowl/vmlinux
+./bin/bowld --data-dir ./data --driver mock
 ```
 
-如果在 macOS 或无虚拟化权限的机器上体验控制面与卷命令，可改用 `./bin/bowld --data-dir ./data --driver mock` 启动本地开发模式。
+## 快速体验
 
-另开终端确认服务就绪，并拉取一个基础镜像：
+安装完成后，直接启动守护进程（`bowld` 会自动加载 `/etc/bowl/bowl.yaml`，完整配置模板见 [bowl.example.yaml](./bowl.example.yaml)）：
 
 ```bash
-./bin/bowl health
-./bin/bowl image pull alpine:latest
+sudo bowld
+```
+
+另开终端确认服务就绪，并拉取一个基础镜像（由于 `/tmp/bowl/bowld.sock` 权限为 `0600`，需与 `bowld` 相同用户身份执行 `bowl`，如使用 `sudo`）：
+
+```bash
+sudo bowl health
+sudo bowl image pull alpine:latest
 ```
 
 基于镜像一步创建持久化卷并启动沙箱，随后在沙箱内执行命令：
 
 ```bash
-./bin/bowl sandbox create --id demo --image alpine:latest
-./bin/bowl sandbox exec demo -- uname -a
+sudo bowl sandbox create --id demo --image alpine:latest
+sudo bowl sandbox exec demo -- uname -a
 ```
 
 沙箱运行期间，随时将文件系统改动热提交为不可变快照，再基于新分支派生出一个平行沙箱继续实验，互不干扰：
 
 ```bash
-./bin/bowl sandbox commit demo -m "initial change" --wait
-./bin/bowl sandbox fork demo --branch exp --id demo-exp
+sudo bowl sandbox commit demo -m "initial change" --wait
+sudo bowl sandbox fork demo --branch exp --id demo-exp
 ```
 
 即使不进入沙箱，也可以直接从宿主机查看或读写卷中的文件（Linux 上还可用 `bowl volume mount` 将分支挂载到本地目录）：
 
 ```bash
-./bin/bowl volume ls
-./bin/bowl volume fs ls <vol-id> /etc --ref main
+sudo bowl volume ls
+sudo bowl volume fs ls <vol-id> /etc --ref main
 ```
 
 演示结束后销毁沙箱。销毁不会自动提交尚未保存的文件改动，如需保留请先执行 `sandbox commit`：
 
 ```bash
-./bin/bowl sandbox rm demo-exp
-./bin/bowl sandbox rm demo
+sudo bowl sandbox rm demo-exp
+sudo bowl sandbox rm demo
 ```
 
 ## 组成部分与运行环境

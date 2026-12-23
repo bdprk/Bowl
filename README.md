@@ -14,6 +14,7 @@
 
 <p align="center">
   English · <a href="./README_ZH.md">中文</a> &nbsp;|&nbsp;
+  <a href="#install">Install</a> ·
   <a href="#the-four-primitives">Primitives</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#performance">Performance</a> ·
@@ -47,58 +48,75 @@ Images set the baseline, volumes hold durable state and history, sandboxes run t
 
 On a bare-metal baseline (`ecs.ebmc9i.48xlarge` with a `2,000 GiB` ESSD PL2, `8 vCPU / 16 GiB RAM` sandboxes), Bowl passes `8,799 / 8,799` POSIX assertions in `pjdfstest` with zero failures and zero regressions (`166.20 s` vs. `171.15 s` on raw disk). Booting `100` concurrent writable sandboxes from a `654.96 MiB` workspace (`66.15 GiB` logical) adds only `5.47 MiB` of disk delta (`57.6 KiB` per sandbox, a `100.14×` zero-copy ratio). Branch creation takes `~8.3 ms` and warm boot takes `~409 ms` with flat latency across `50` commits of history and `200` branches; 16-way parallel fork (`2 vCPU / 512 MiB` sandboxes) reaches `62.89 sandboxes/s`. Cold 32 GiB sequential reads hit `99.8%` of bare disk throughput (`749.56 MiB/s`), and QD1 4K cold random reads add `+18–20 µs`. See the full benchmark suite and report in [English](./tests/benchmark/README.md) or [中文](./tests/benchmark/README_ZH.md).
 
-## Quick start
+## Install
 
-Build the daemon `bowld` and CLI `bowl` from source:
+On a 64-bit Linux host (`x86_64` or `aarch64`), install Bowl and the `bowl` CLI with a single command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/starsrc/Bowl/main/install.sh | bash
+```
+
+What [`install.sh`](./install.sh) does:
+
+- **Checks hardware & OS compatibility first** — verifies Linux (`>= 4.14`), CPU architecture (`x86_64` / `aarch64`), KVM (`/dev/kvm`), TUN/TAP (`/dev/net/tun`), FUSE (`/dev/fuse`), and eBPF support, failing fast with actionable diagnostics before making any changes.
+- **Auto-installs missing dependencies** — uses `apt-get`, `dnf`, or `yum` and official releases to install missing packages (`fuse3`, `openssl`, etc.), Go `1.26.5+`, Firecracker `v1.11.0` + Jailer, a guest `vmlinux` kernel, and local PostgreSQL (skipped if `BOWL_DATABASE_URL` is set).
+- **Installs Bowl and the `bowl` CLI** — builds and installs `bowld`, `bowl`, and `bowl-agent` into `/usr/local/bin`, places the guest kernel at `/var/lib/bowl/vmlinux`, prepares `/var/lib/bowl/data`, and writes `/etc/bowl/bowl.yaml` (preserving any existing config).
+
+Pass `--check-only` (`... | bash -s -- --check-only`) to run compatibility checks without installing, or set `BOWL_DATABASE_URL` to use an existing PostgreSQL instance (see [`install.sh`](./install.sh) for all environment overrides).
+
+### Build from source (or mock mode on macOS)
+
+If you prefer building from a local checkout—or want to develop against `--driver mock` on macOS or hosts without KVM:
 
 ```bash
 go build -o ./bin/bowld ./cmd/bowld
 go build -o ./bin/bowl ./cmd/bowl
-```
-
-Point `bowld` at PostgreSQL and start it on Linux (see [bowl.example.yaml](./bowl.example.yaml) for the unified configuration file shared by `bowld` and `bowl`):
-
-```bash
 export BOWL_DATABASE_URL="postgres://bowl:bowl@127.0.0.1:5432/bowl?sslmode=disable"
 export BOWL_EGRESS_MASTER_KEY="$(openssl rand -hex 32)"
-./bin/bowld --data-dir ./data --driver firecracker --firecracker-bin /usr/local/bin/firecracker --kernel-image /var/lib/bowl/vmlinux
+./bin/bowld --data-dir ./data --driver mock
 ```
 
-On macOS or hosts without hardware virtualization, run `./bin/bowld --data-dir ./data --driver mock` to exercise the control plane and volume commands locally.
+## Quick start
 
-In another terminal, verify the daemon is healthy and pull a base image:
+After running the installer, start the daemon (`bowld` automatically loads `/etc/bowl/bowl.yaml`; see [bowl.example.yaml](./bowl.example.yaml) for the full unified configuration):
 
 ```bash
-./bin/bowl health
-./bin/bowl image pull alpine:latest
+sudo bowld
+```
+
+In another terminal, verify the daemon is healthy and pull a base image (run `bowl` with `sudo` or as the same user running `bowld`, since `/tmp/bowl/bowld.sock` is `0600`):
+
+```bash
+sudo bowl health
+sudo bowl image pull alpine:latest
 ```
 
 Create a durable volume from the image, boot a sandbox, and run a command inside it:
 
 ```bash
-./bin/bowl sandbox create --id demo --image alpine:latest
-./bin/bowl sandbox exec demo -- uname -a
+sudo bowl sandbox create --id demo --image alpine:latest
+sudo bowl sandbox exec demo -- uname -a
 ```
 
 Snapshot the running sandbox into an immutable commit, then fork a parallel sandbox onto a new branch `exp` without interrupting `demo`:
 
 ```bash
-./bin/bowl sandbox commit demo -m "initial change" --wait
-./bin/bowl sandbox fork demo --branch exp --id demo-exp
+sudo bowl sandbox commit demo -m "initial change" --wait
+sudo bowl sandbox fork demo --branch exp --id demo-exp
 ```
 
 Inspect or edit files on a volume directly from the host without entering a sandbox (on Linux you can also mount a branch locally with `bowl volume mount`):
 
 ```bash
-./bin/bowl volume ls
-./bin/bowl volume fs ls <vol-id> /etc --ref main
+sudo bowl volume ls
+sudo bowl volume fs ls <vol-id> /etc --ref main
 ```
 
 Clean up when finished. Removing a sandbox does not auto-commit unsaved writes—run `sandbox commit` first if you want to keep them:
 
 ```bash
-./bin/bowl sandbox rm demo-exp
-./bin/bowl sandbox rm demo
+sudo bowl sandbox rm demo-exp
+sudo bowl sandbox rm demo
 ```
 
 ## The programs
