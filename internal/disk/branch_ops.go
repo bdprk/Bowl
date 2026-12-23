@@ -1623,6 +1623,15 @@ func (d *DiskStore) WriteWithOptions(ctx context.Context, branch string, ino uin
 		if ovErr != nil {
 			return ovErr
 		}
+		var freedCap uint64
+		if shouldKillPriv {
+			var capErr error
+			freedCap, capErr = clearSecurityCapability(batch, dk, work, cursor, inode.Ino)
+			if capErr != nil {
+				return capErr
+			}
+			quota.release(freedCap)
+		}
 		netDelta := int64(len(data)) - int64(overwrittenWork)
 		if netDelta > 0 {
 			if resErr := quota.reserve(uint64(netDelta)); resErr != nil {
@@ -1658,14 +1667,6 @@ func (d *DiskStore) WriteWithOptions(ctx context.Context, branch string, ino uin
 			return encErr
 		}
 
-		var freedCap uint64
-		if shouldKillPriv {
-			var capErr error
-			freedCap, capErr = clearSecurityCapability(batch, dk, work, cursor, inode.Ino)
-			if capErr != nil {
-				return capErr
-			}
-		}
 		if setErr := batch.Set(dk.LayerInodeKey(work, inode.Ino), EncodeLiveEnvelope(encoded), nil); setErr != nil {
 			return setErr
 		}
@@ -1678,9 +1679,6 @@ func (d *DiskStore) WriteWithOptions(ctx context.Context, branch string, ino uin
 		}
 		if workOwnedDelta < 0 {
 			quota.release(uint64(-workOwnedDelta))
-		}
-		if freedCap > 0 {
-			quota.release(freedCap)
 		}
 		outInode = inode
 		return nil
